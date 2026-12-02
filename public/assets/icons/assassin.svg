@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="as-bg" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#231233"/>
+      <stop offset="100%" stop-color="#0f0b17"/>
+    </linearGradient>
+    <linearGradient id="as-blade" x1="14" y1="14" x2="50" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f0abfc"/>
+      <stop offset="55%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#6b21a8"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="12" fill="url(#as-bg)" stroke="#090b10" stroke-width="3"/>
+  <rect x="6" y="6" width="52" height="52" rx="10" stroke="#c084fc" stroke-opacity="0.55" stroke-width="1.5"/>
+  <!-- Crossed Neon Cyber Daggers -->
+  <path d="M14 14L38 30L30 38L14 14Z" fill="url(#as-blade)" stroke="#090b10" stroke-width="2.8" stroke-linejoin="round"/>
+  <path d="M50 14L34 38L26 30L50 14Z" fill="url(#as-blade)" stroke="#090b10" stroke-width="2.8" stroke-linejoin="round"/>
+  <!-- Hilts -->
+  <path d="M35 35L47 47M40 32L32 40M29 35L17 47M24 32L32 40" stroke="#e9d5ff" stroke-width="3" stroke-linecap="round"/>
+  <path d="M35 35L47 47M29 35L17 47" stroke="#090b10" stroke-width="1.4" stroke-linecap="round"/>
+  <!-- Slash Flare -->
+  <circle cx="32" cy="31" r="4" fill="#fae8ff" stroke="#090b10" stroke-width="2"/>
+</svg>

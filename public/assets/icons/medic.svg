@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="md-bg" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10271b"/>
+      <stop offset="100%" stop-color="#0b1312"/>
+    </linearGradient>
+    <linearGradient id="md-cross" x1="16" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4ade80"/>
+      <stop offset="100%" stop-color="#16a34a"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="12" fill="url(#md-bg)" stroke="#090b10" stroke-width="3"/>
+  <rect x="6" y="6" width="52" height="52" rx="10" stroke="#22c55e" stroke-opacity="0.55" stroke-width="1.5"/>
+  <!-- Bio-tech Hex Ring -->
+  <circle cx="32" cy="32" r="20" stroke="#22c55e" stroke-opacity="0.4" stroke-width="2" stroke-dasharray="5 3"/>
+  <!-- Bold Comic-Ink Medic Cross -->
+  <path d="M26 14H38V26H50V38H38V50H26V38H14V26H26V14Z" fill="url(#md-cross)" stroke="#090b10" stroke-width="3" stroke-linejoin="round"/>
+  <!-- Inner Circuit Accent -->
+  <path d="M32 21V43M21 32H43" stroke="#dcfce7" stroke-width="2.6" stroke-linecap="round"/>
+  <circle cx="32" cy="32" r="3.5" fill="#090b10" stroke="#bbf7d0" stroke-width="1.8"/>
+</svg>

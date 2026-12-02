@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="mc-bg" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22252c"/>
+      <stop offset="100%" stop-color="#101318"/>
+    </linearGradient>
+    <linearGradient id="mc-metal" x1="16" y1="12" x2="48" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="55%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="12" fill="url(#mc-bg)" stroke="#090b10" stroke-width="3"/>
+  <rect x="6" y="6" width="52" height="52" rx="10" stroke="#facc15" stroke-opacity="0.55" stroke-width="1.5"/>
+  <!-- Heavy Tower Shield -->
+  <path d="M16 14L32 10L48 14V32C48 42.5 40.5 50 32 54C23.5 50 16 42.5 16 32V14Z" fill="url(#mc-metal)" stroke="#090b10" stroke-width="3" stroke-linejoin="round"/>
+  <!-- Inner armor bevel -->
+  <path d="M21 18L32 15L43 18V31.5C43 39 37.5 44.8 32 48C26.5 44.8 21 39 21 31.5V18Z" fill="#1e242d" stroke="#090b10" stroke-width="2.2"/>
+  <!-- Neon Amber Reactor Core & Visor Slits -->
+  <polygon points="32,21 39,28 32,39 25,28" fill="#facc15" stroke="#090b10" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M20 26H25M39 26H44M32 15V21M32 39V48" stroke="#fde047" stroke-width="2.2" stroke-linecap="round"/>
+</svg>

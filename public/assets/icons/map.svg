@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <!-- Tactical Folded Arena Map -->
+  <polygon points="8,18 24,13 40,19 56,14 56,48 40,53 24,47 8,52" fill="#1e293b" stroke="#090b10" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M24 13V47M40 19V53" stroke="#090b10" stroke-width="2.4"/>
+  <!-- Neon Cyber Grid & Pin -->
+  <path d="M12 29L24 25L40 31L52 27" stroke="#22d3ee" stroke-width="2" stroke-dasharray="3 2"/>
+  <path d="M32 10C26.5 10 22 14.5 22 20C22 27.5 32 37 32 37C32 37 42 27.5 42 20C42 14.5 37.5 10 32 10Z" fill="#22d3ee" stroke="#090b10" stroke-width="2.8" stroke-linejoin="round"/>
+  <circle cx="32" cy="20" r="3.5" fill="#090b10"/>
+</svg>

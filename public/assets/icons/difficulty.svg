@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <!-- Tactical Gear / Gauge -->
+  <path d="M27 8H37L39 14L44 16L50 13L55 20L50 25L51 31L57 34L54 43L48 43L44 48L46 54L38 57L34 51H28L24 57L16 54L18 48L14 43L8 43L6 34L12 31L13 25L8 20L13 13L19 16L24 14L27 8Z" fill="#334155" stroke="#090b10" stroke-width="3" stroke-linejoin="round"/>
+  <circle cx="32" cy="32" r="13" fill="#0f172a" stroke="#090b10" stroke-width="2.5"/>
+  <!-- Difficulty Bars -->
+  <rect x="23" y="34" width="4" height="6" rx="1" fill="#22c55e"/>
+  <rect x="30" y="29" width="4" height="11" rx="1" fill="#facc15"/>
+  <rect x="37" y="23" width="4" height="17" rx="1" fill="#f97316"/>
+</svg>

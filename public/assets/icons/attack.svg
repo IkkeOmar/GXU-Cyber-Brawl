@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <circle cx="32" cy="32" r="24" fill="#2a160c" stroke="#090b10" stroke-width="3"/>
+  <circle cx="32" cy="32" r="21" stroke="#ff7a18" stroke-width="2.2"/>
+  <circle cx="32" cy="32" r="14" stroke="#ffb347" stroke-opacity="0.7" stroke-width="1.6" stroke-dasharray="5 3"/>
+  <path d="M32 6V16M32 48V58M6 32H16M48 32H58" stroke="#090b10" stroke-width="4.5" stroke-linecap="round"/>
+  <path d="M32 6V16M32 48V58M6 32H16M48 32H58" stroke="#ff8c24" stroke-width="2.2" stroke-linecap="round"/>
+  <!-- Cyber Blade / Bolt Slash -->
+  <path d="M21 43L43 21M43 21L38 20L44 26L43 21Z" fill="#ffd166" stroke="#090b10" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M21 43L41 23" stroke="#fff7ed" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M23 35L29 41" stroke="#ff7a18" stroke-width="3" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <circle cx="32" cy="32" r="24" fill="#241e09" stroke="#090b10" stroke-width="3"/>
+  <circle cx="32" cy="32" r="21" stroke="#facc15" stroke-width="2.2"/>
+  <!-- Swirling Supernova Arcs -->
+  <path d="M32 13C41 13 48 19 49 27C44 22 38 21 32 24C29 19 29 15 32 13Z" fill="#fde047" stroke="#090b10" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M51 32C51 41 45 48 37 49C42 44 43 38 40 32C45 29 49 29 51 32Z" fill="#facc15" stroke="#090b10" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M32 51C23 51 16 45 15 37C20 42 26 43 32 40C35 45 35 49 32 51Z" fill="#fde047" stroke="#090b10" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M13 32C13 23 19 16 27 15C22 20 21 26 24 32C19 35 15 35 13 32Z" fill="#facc15" stroke="#090b10" stroke-width="2.2" stroke-linejoin="round"/>
+  <circle cx="32" cy="32" r="6" fill="#fef9c3" stroke="#090b10" stroke-width="2.4"/>
+</svg>

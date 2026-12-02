@@ -1,0 +1,734 @@
+import { synth } from '../audio/synth';
+import { CLASS_ORDER, CLASSES } from '../data/classes';
+import { MAP_ORDER, MAPS } from '../data/maps';
+import type {
+  BotComp,
+  BotDifficulty,
+  ClassId,
+  GameMode,
+  MapId,
+  MatchConfig,
+  TeamSize,
+} from '../types';
+import { hideTooltip, initCyberTooltips } from './tooltip';
+import './ui.css';
+
+export interface LobbyOptions {
+  parent: HTMLElement;
+  initialConfig?: Partial<MatchConfig>;
+  onPlay: (config: MatchConfig) => void;
+}
+
+const MAX_HP_REF = 7000;
+const MAX_DMG_REF = 1950;
+const MAX_RANGE_REF = 10.0;
+const MIN_RELOAD_REF = 0.85;
+const MAX_RELOAD_REF = 2.1;
+const MAX_AMMO_REF = 5;
+const MIN_FIRE_CD_REF = 0.18;
+const MAX_FIRE_CD_REF = 0.85;
+
+const MODE_TOOLTIPS: Record<GameMode, { title: string; desc: string }> = {
+  core_grab: {
+    title: 'Core Grab',
+    desc: 'Collect Energy Cores spawning at the center every 7s. Hold 10+ cores for 15s (or lead when time expires) to win. Eliminated carriers drop all held cores.',
+  },
+  bounty: {
+    title: 'Bounty',
+    desc: 'Team deathmatch: eliminate enemy brawlers to score points. First team to reach the target score or lead at timer zero wins.',
+  },
+};
+
+const DIFFICULTY_TOOLTIPS: Record<BotDifficulty, { title: string; desc: string }> = {
+  easy: {
+    title: 'Easy Bots',
+    desc: 'Relaxed reaction speed, basic aiming, and infrequent AOE dodging or Flash usage.',
+  },
+  normal: {
+    title: 'Normal Bots',
+    desc: 'Balanced tactical AI with steady EasyStar A* pathing, bush ambushes, and reactive Supers.',
+  },
+  hard: {
+    title: 'Hard Bots',
+    desc: 'Fast reactions, predictive target-lead aiming, active AOE dodging, and aggressive Flash/Super plays.',
+  },
+};
+
+const COMP_TOOLTIPS: Record<BotComp, { title: string; desc: string }> = {
+  balanced: {
+    title: 'Balanced Comp',
+    desc: 'Builds well-rounded teams with Frontline (Tank/Fighter), Support/Disruptor, and Damage/Sniper roles.',
+  },
+  random: {
+    title: 'Random Comp',
+    desc: 'Assigns varied random brawler classes to allied and enemy bots for unpredictable matchups.',
+  },
+};
+
+function speakerIconSvg(muted: boolean): string {
+  if (muted) {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4V5z"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`;
+  }
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
+}
+
+export class Lobby {
+  private readonly root: HTMLDivElement;
+  private readonly onPlay: (config: MatchConfig) => void;
+
+  private config: MatchConfig;
+
+  // Dynamic elements
+  private classCards = new Map<ClassId, HTMLButtonElement>();
+  private previewGlowEl!: HTMLDivElement;
+  private previewImgEl!: HTMLImageElement;
+  private previewRoleEl!: HTMLSpanElement;
+  private previewNameEl!: HTMLSpanElement;
+  private previewBadgeEl!: HTMLImageElement;
+
+  private statHpValEl!: HTMLSpanElement;
+  private statHpBarEl!: HTMLDivElement;
+  private statDmgValEl!: HTMLSpanElement;
+  private statDmgBarEl!: HTMLDivElement;
+  private statRangeValEl!: HTMLSpanElement;
+  private statRangeBarEl!: HTMLDivElement;
+  private statReloadValEl!: HTMLSpanElement;
+  private statReloadBarEl!: HTMLDivElement;
+  private statAmmoValEl!: HTMLSpanElement;
+  private statAmmoBarEl!: HTMLDivElement;
+  private statFireRateValEl!: HTMLSpanElement;
+  private statFireRateBarEl!: HTMLDivElement;
+
+  private autoTitleEl!: HTMLDivElement;
+  private autoDescEl!: HTMLDivElement;
+  private superTitleEl!: HTMLDivElement;
+  private superDescEl!: HTMLDivElement;
+
+  private teamButtons = new Map<TeamSize, HTMLButtonElement>();
+  private mapButtons = new Map<MapId, HTMLButtonElement>();
+  private mapPreviewImgEl!: HTMLImageElement;
+  private mapSubtitleEl!: HTMLDivElement;
+  private mapDescEl!: HTMLDivElement;
+  private modeButtons = new Map<GameMode, HTMLButtonElement>();
+  private difficultyButtons = new Map<BotDifficulty, HTMLButtonElement>();
+  private compButtons = new Map<BotComp, HTMLButtonElement>();
+  private muteBtn!: HTMLButtonElement;
+
+  constructor(options: LobbyOptions) {
+    initCyberTooltips();
+    this.onPlay = options.onPlay;
+    this.config = {
+      playerClassId: options.initialConfig?.playerClassId ?? 'hunter',
+      teamSize: options.initialConfig?.teamSize ?? 3,
+      mapId: options.initialConfig?.mapId ?? 'cavern',
+      mode: options.initialConfig?.mode ?? 'core_grab',
+      difficulty: options.initialConfig?.difficulty ?? 'normal',
+      botComp: options.initialConfig?.botComp ?? 'balanced',
+      playerName: options.initialConfig?.playerName ?? 'YOU',
+    };
+
+    this.root = document.createElement('div');
+    this.root.className = 'lobby-screen';
+    this.buildDom();
+    options.parent.appendChild(this.root);
+
+    this.syncAll();
+  }
+
+  public show(): void {
+    this.root.classList.remove('hidden');
+    this.syncMuteButton();
+  }
+
+  public hide(): void {
+    hideTooltip();
+    this.root.classList.add('hidden');
+  }
+
+  public getConfig(): MatchConfig {
+    return { ...this.config };
+  }
+
+  public syncMuteButton(): void {
+    const muted = synth.isMuted();
+    this.muteBtn.classList.toggle('is-muted', muted);
+    this.muteBtn.innerHTML = `${speakerIconSvg(muted)}<span>${muted ? 'Muted' : 'Audio'}</span>`;
+  }
+
+  public destroy(): void {
+    this.root.remove();
+  }
+
+  private buildDom(): void {
+    const frame = document.createElement('div');
+    frame.className = 'lobby-frame';
+
+    const shell = document.createElement('div');
+    shell.className = 'lobby-shell';
+
+    // ================= LEFT: CHARACTER SELECT =================
+    const charPanel = document.createElement('section');
+    charPanel.className = 'lobby-panel lobby-char-panel';
+
+    const header = document.createElement('header');
+    header.className = 'lobby-header';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'lobby-title-wrap';
+
+    const title = document.createElement('h1');
+    title.className = 'lobby-title';
+    title.textContent = 'CHARACTER SELECT';
+
+    const subtitle = document.createElement('span');
+    subtitle.className = 'lobby-subtitle';
+    subtitle.textContent = 'GXU CYBER BRAWL';
+
+    titleWrap.append(title, subtitle);
+
+    this.muteBtn = document.createElement('button');
+    this.muteBtn.type = 'button';
+    this.muteBtn.className = 'mute-btn';
+    this.muteBtn.title = 'Toggle Audio';
+    this.muteBtn.dataset.tooltipTitle = 'Audio Synth';
+    this.muteBtn.dataset.tooltip = 'Mute or unmute procedural cyber sound effects.';
+    this.muteBtn.addEventListener('click', () => {
+      synth.unlock();
+      synth.toggleMute();
+      this.syncMuteButton();
+      if (!synth.isMuted()) {
+        synth.play('uiClick');
+      }
+    });
+
+    header.append(titleWrap, this.muteBtn);
+
+    const charBody = document.createElement('div');
+    charBody.className = 'lobby-char-body';
+
+    // 2x4 Class Grid
+    const grid = document.createElement('div');
+    grid.className = 'class-grid';
+
+    for (const classId of CLASS_ORDER) {
+      const def = CLASSES[classId];
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'class-card';
+      card.dataset.classId = classId;
+
+      const portrait = document.createElement('img');
+      portrait.className = 'class-card__portrait';
+      portrait.src = `/assets/portraits/${classId}.png`;
+      portrait.alt = def.name;
+      portrait.draggable = false;
+
+      const scrim = document.createElement('div');
+      scrim.className = 'class-card__scrim';
+
+      const icon = document.createElement('img');
+      icon.className = 'class-card__icon';
+      icon.src = `/assets/icons/${classId}.svg`;
+      icon.alt = '';
+      icon.draggable = false;
+
+      const meta = document.createElement('div');
+      meta.className = 'class-card__meta';
+
+      const roleSpan = document.createElement('span');
+      roleSpan.className = 'class-card__role';
+      roleSpan.textContent = def.role;
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'class-card__name';
+      nameSpan.textContent = def.name;
+
+      meta.append(roleSpan, nameSpan);
+      card.append(portrait, scrim, icon, meta);
+
+      card.addEventListener('click', () => {
+        synth.unlock();
+        synth.play('uiClick');
+        this.config.playerClassId = classId;
+        this.syncClassSelection();
+      });
+
+      this.classCards.set(classId, card);
+      grid.appendChild(card);
+    }
+
+    // Selected Character Preview Panel
+    const preview = document.createElement('div');
+    preview.className = 'preview-panel';
+
+    const hero = document.createElement('div');
+    hero.className = 'preview-hero';
+
+    this.previewGlowEl = document.createElement('div');
+    this.previewGlowEl.className = 'preview-hero__glow';
+
+    this.previewImgEl = document.createElement('img');
+    this.previewImgEl.className = 'preview-hero__img';
+    this.previewImgEl.alt = 'Selected Brawler';
+    this.previewImgEl.draggable = false;
+
+    const banner = document.createElement('div');
+    banner.className = 'preview-hero__banner';
+
+    const titleGroup = document.createElement('div');
+    titleGroup.className = 'preview-hero__title-group';
+
+    this.previewRoleEl = document.createElement('span');
+    this.previewRoleEl.className = 'preview-hero__role';
+
+    this.previewNameEl = document.createElement('span');
+    this.previewNameEl.className = 'preview-hero__name';
+
+    titleGroup.append(this.previewRoleEl, this.previewNameEl);
+
+    this.previewBadgeEl = document.createElement('img');
+    this.previewBadgeEl.className = 'preview-hero__badge';
+    this.previewBadgeEl.alt = '';
+    this.previewBadgeEl.draggable = false;
+
+    banner.append(titleGroup, this.previewBadgeEl);
+    hero.append(this.previewGlowEl, this.previewImgEl, banner);
+
+    // 6 Stat Bars (HP, Damage, Range, Reload, Ammo Slots, Fire Rate)
+    const statsGrid = document.createElement('div');
+    statsGrid.className = 'preview-stats';
+
+    const hpStat = this.createStatRow(
+      'HP',
+      '#22f59a',
+      'Max Health',
+      'Maximum hit points. Higher HP tanks more burst damage before respawning.'
+    );
+    this.statHpValEl = hpStat.valEl;
+    this.statHpBarEl = hpStat.fillEl;
+
+    const dmgStat = this.createStatRow(
+      'DAMAGE',
+      '#ff7b29',
+      'Attack Damage',
+      'Base auto-attack damage per shot or melee strike at Level 1.'
+    );
+    this.statDmgValEl = dmgStat.valEl;
+    this.statDmgBarEl = dmgStat.fillEl;
+
+    const rangeStat = this.createStatRow(
+      'RANGE',
+      '#22e6ff',
+      'Attack Range',
+      'Maximum effective reach in arena tiles (1 tile = 48px).'
+    );
+    this.statRangeValEl = rangeStat.valEl;
+    this.statRangeBarEl = rangeStat.fillEl;
+
+    const reloadStat = this.createStatRow(
+      'RELOAD',
+      '#fbbf24',
+      'Reload Time',
+      'Seconds required to regenerate 1 ammo charge.'
+    );
+    this.statReloadValEl = reloadStat.valEl;
+    this.statReloadBarEl = reloadStat.fillEl;
+
+    const ammoStat = this.createStatRow(
+      'AMMO',
+      '#a855f7',
+      'Ammo Slots',
+      'Maximum stored ammo charges (1–5) available for burst combos.'
+    );
+    this.statAmmoValEl = ammoStat.valEl;
+    this.statAmmoBarEl = ammoStat.fillEl;
+
+    const fireRateStat = this.createStatRow(
+      'FIRE RATE',
+      '#f472b6',
+      'Fire Cooldown',
+      'Minimum cooldown delay (attackCooldownSec) between consecutive attacks.'
+    );
+    this.statFireRateValEl = fireRateStat.valEl;
+    this.statFireRateBarEl = fireRateStat.fillEl;
+
+    statsGrid.append(
+      hpStat.rowEl,
+      dmgStat.rowEl,
+      rangeStat.rowEl,
+      reloadStat.rowEl,
+      ammoStat.rowEl,
+      fireRateStat.rowEl
+    );
+
+    // Abilities (Auto-Attack & Super)
+    const abilities = document.createElement('div');
+    abilities.className = 'preview-abilities';
+
+    const autoBox = document.createElement('div');
+    autoBox.className = 'ability-info ability-info--auto';
+    const autoTag = document.createElement('div');
+    autoTag.className = 'ability-info__tag';
+    autoTag.textContent = 'AUTO-ATTACK';
+    this.autoTitleEl = document.createElement('div');
+    this.autoTitleEl.className = 'ability-info__title';
+    this.autoDescEl = document.createElement('div');
+    this.autoDescEl.className = 'ability-info__desc';
+    autoBox.append(autoTag, this.autoTitleEl, this.autoDescEl);
+
+    const superBox = document.createElement('div');
+    superBox.className = 'ability-info ability-info--super';
+    const superTag = document.createElement('div');
+    superTag.className = 'ability-info__tag';
+    superTag.textContent = 'SUPER ABILITY';
+    this.superTitleEl = document.createElement('div');
+    this.superTitleEl.className = 'ability-info__title';
+    this.superDescEl = document.createElement('div');
+    this.superDescEl.className = 'ability-info__desc';
+    superBox.append(superTag, this.superTitleEl, this.superDescEl);
+
+    abilities.append(autoBox, superBox);
+
+    preview.append(hero, statsGrid, abilities);
+    charBody.append(grid, preview);
+    charPanel.append(header, charBody);
+
+    // ================= RIGHT: MATCH CONFIG & PLAY =================
+    const configCol = document.createElement('aside');
+    configCol.className = 'lobby-config-col';
+
+    // 1. Team Size Card
+    const teamCard = this.createConfigCard('TEAM SIZE', '/assets/icons/team.svg');
+    const teamPills = document.createElement('div');
+    teamPills.className = 'pill-group';
+    for (const size of [1, 2, 3] as TeamSize[]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pill-btn';
+      btn.textContent = `${size}v${size}`;
+      btn.dataset.tooltipTitle = `${size}v${size} Arena`;
+      btn.dataset.tooltip =
+        size === 1
+          ? '1v1 Solo duel against an AI rival.'
+          : `Team skirmish with ${size} brawlers per side (you + ${size - 1} allied bot${size > 2 ? 's' : ''}).`;
+      btn.addEventListener('click', () => {
+        synth.unlock();
+        synth.play('uiClick');
+        this.config.teamSize = size;
+        this.syncMatchOptions();
+      });
+      this.teamButtons.set(size, btn);
+      teamPills.appendChild(btn);
+    }
+    teamCard.appendChild(teamPills);
+
+    // 2. Map Select Card (all 4 maps)
+    const mapCard = this.createConfigCard('MAP SELECT', '/assets/icons/map.svg');
+    const mapPills = document.createElement('div');
+    mapPills.className = 'pill-group pill-group--maps';
+    for (const mapId of MAP_ORDER) {
+      const mapDef = MAPS[mapId];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pill-btn';
+      btn.textContent = mapDef.name;
+      btn.dataset.tooltipTitle = mapDef.name;
+      btn.dataset.tooltip = mapDef.description;
+      btn.addEventListener('click', () => {
+        synth.unlock();
+        synth.play('uiClick');
+        this.config.mapId = mapId;
+        this.syncMatchOptions();
+      });
+      this.mapButtons.set(mapId, btn);
+      mapPills.appendChild(btn);
+    }
+    const mapFrame = document.createElement('div');
+    mapFrame.className = 'map-preview-frame';
+    this.mapPreviewImgEl = document.createElement('img');
+    this.mapPreviewImgEl.alt = 'Map Preview';
+    this.mapPreviewImgEl.draggable = false;
+    const mapMetaOverlay = document.createElement('div');
+    mapMetaOverlay.className = 'map-preview-caption';
+    this.mapSubtitleEl = document.createElement('div');
+    this.mapSubtitleEl.className = 'map-preview-subtitle';
+    this.mapDescEl = document.createElement('div');
+    this.mapDescEl.className = 'map-preview-desc';
+    mapMetaOverlay.append(this.mapSubtitleEl, this.mapDescEl);
+    mapFrame.append(this.mapPreviewImgEl, mapMetaOverlay);
+    mapCard.append(mapPills, mapFrame);
+
+    // 3. Mode Card
+    const modeCard = this.createConfigCard('GAME MODE', '/assets/icons/mode.svg');
+    const modePills = document.createElement('div');
+    modePills.className = 'pill-group';
+    const modes: Array<{ id: GameMode; label: string }> = [
+      { id: 'core_grab', label: 'Core Grab' },
+      { id: 'bounty', label: 'Bounty' },
+    ];
+    for (const m of modes) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pill-btn';
+      btn.textContent = m.label;
+      btn.dataset.tooltipTitle = MODE_TOOLTIPS[m.id].title;
+      btn.dataset.tooltip = MODE_TOOLTIPS[m.id].desc;
+      btn.addEventListener('click', () => {
+        synth.unlock();
+        synth.play('uiClick');
+        this.config.mode = m.id;
+        this.syncMatchOptions();
+      });
+      this.modeButtons.set(m.id, btn);
+      modePills.appendChild(btn);
+    }
+    modeCard.appendChild(modePills);
+
+    // 4. Bot Difficulty & Bot Comp Card
+    const botCard = this.createConfigCard(
+      'BOT SETTINGS',
+      '/assets/icons/difficulty.svg'
+    );
+
+    const diffRow = document.createElement('div');
+    diffRow.className = 'sub-row';
+    const diffLabel = document.createElement('span');
+    diffLabel.className = 'sub-row__label';
+    diffLabel.textContent = 'DIFFICULTY';
+    const diffPills = document.createElement('div');
+    diffPills.className = 'pill-group';
+    for (const diff of ['easy', 'normal', 'hard'] as BotDifficulty[]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pill-btn';
+      btn.textContent = diff.charAt(0).toUpperCase() + diff.slice(1);
+      btn.dataset.tooltipTitle = DIFFICULTY_TOOLTIPS[diff].title;
+      btn.dataset.tooltip = DIFFICULTY_TOOLTIPS[diff].desc;
+      btn.addEventListener('click', () => {
+        synth.unlock();
+        synth.play('uiClick');
+        this.config.difficulty = diff;
+        this.syncMatchOptions();
+      });
+      this.difficultyButtons.set(diff, btn);
+      diffPills.appendChild(btn);
+    }
+    diffRow.append(diffLabel, diffPills);
+
+    const compRow = document.createElement('div');
+    compRow.className = 'sub-row';
+    const compLabel = document.createElement('span');
+    compLabel.className = 'sub-row__label';
+    compLabel.textContent = 'BOT COMP';
+    const compPills = document.createElement('div');
+    compPills.className = 'pill-group';
+    for (const comp of ['balanced', 'random'] as BotComp[]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pill-btn';
+      btn.textContent = comp === 'balanced' ? 'Balanced' : 'Random';
+      btn.dataset.tooltipTitle = COMP_TOOLTIPS[comp].title;
+      btn.dataset.tooltip = COMP_TOOLTIPS[comp].desc;
+      btn.addEventListener('click', () => {
+        synth.unlock();
+        synth.play('uiClick');
+        this.config.botComp = comp;
+        this.syncMatchOptions();
+      });
+      this.compButtons.set(comp, btn);
+      compPills.appendChild(btn);
+    }
+    compRow.append(compLabel, compPills);
+
+    botCard.append(diffRow, compRow);
+
+    // 5. PLAY CTA
+    const playWrap = document.createElement('div');
+    playWrap.className = 'play-cta-wrap';
+
+    const playBtn = document.createElement('button');
+    playBtn.type = 'button';
+    playBtn.className = 'play-cta-btn';
+    playBtn.innerHTML = `<span class="play-cta-chevrons">«</span><span>PLAY</span><span class="play-cta-chevrons">»</span>`;
+    playBtn.addEventListener('click', () => {
+      synth.unlock();
+      synth.play('uiClick');
+      this.onPlay({ ...this.config });
+    });
+
+    playWrap.appendChild(playBtn);
+
+    configCol.append(teamCard, mapCard, modeCard, botCard, playWrap);
+    shell.append(charPanel, configCol);
+
+    // Bottom Controls Strip
+    const controlsBar = document.createElement('footer');
+    controlsBar.className = 'lobby-controls-bar';
+    controlsBar.innerHTML = [
+      '<span><b>WASD</b> Move</span>',
+      '<span><b>Mouse</b> Aim</span>',
+      '<span><b>LMB</b> Attack (Tap = Auto-Aim)</span>',
+      '<span><b>RMB / E</b> Super</span>',
+      '<span><b>Space / Shift</b> Flash</span>',
+      '<span><b>Esc</b> Menu</span>',
+      '<span><b>F3</b> Debug</span>',
+    ].join('<span class="controls-dot">•</span>');
+
+    frame.append(shell, controlsBar);
+    this.root.appendChild(frame);
+  }
+
+  private createStatRow(
+    label: string,
+    color: string,
+    tooltipTitle: string,
+    tooltipDesc: string
+  ): {
+    rowEl: HTMLDivElement;
+    valEl: HTMLSpanElement;
+    fillEl: HTMLDivElement;
+  } {
+    const rowEl = document.createElement('div');
+    rowEl.className = 'stat-row';
+    rowEl.tabIndex = 0;
+    rowEl.dataset.tooltipTitle = tooltipTitle;
+    rowEl.dataset.tooltip = tooltipDesc;
+
+    const head = document.createElement('div');
+    head.className = 'stat-row__head';
+
+    const labelEl = document.createElement('span');
+    labelEl.textContent = label;
+
+    const valEl = document.createElement('span');
+    valEl.className = 'stat-row__val';
+
+    head.append(labelEl, valEl);
+
+    const bar = document.createElement('div');
+    bar.className = 'stat-bar';
+
+    const fillEl = document.createElement('div');
+    fillEl.className = 'stat-bar__fill';
+    fillEl.style.background = `linear-gradient(90deg, ${color}, #ffffff)`;
+    fillEl.style.boxShadow = `0 0 10px ${color}`;
+
+    bar.appendChild(fillEl);
+    rowEl.append(head, bar);
+
+    return { rowEl, valEl, fillEl };
+  }
+
+  private createConfigCard(title: string, iconSrc: string): HTMLElement {
+    const card = document.createElement('section');
+    card.className = 'lobby-panel config-card';
+
+    const head = document.createElement('div');
+    head.className = 'config-card__head';
+
+    const label = document.createElement('div');
+    label.className = 'config-card__label';
+
+    const icon = document.createElement('img');
+    icon.className = 'config-card__icon';
+    icon.src = iconSrc;
+    icon.alt = '';
+    icon.draggable = false;
+
+    const span = document.createElement('span');
+    span.textContent = title;
+
+    label.append(icon, span);
+    head.appendChild(label);
+    card.appendChild(head);
+
+    return card;
+  }
+
+  private syncAll(): void {
+    this.syncClassSelection();
+    this.syncMatchOptions();
+    this.syncMuteButton();
+  }
+
+  private syncClassSelection(): void {
+    const selectedId = this.config.playerClassId;
+    const def = CLASSES[selectedId];
+
+    for (const [id, btn] of this.classCards.entries()) {
+      btn.classList.toggle('is-selected', id === selectedId);
+    }
+
+    this.previewGlowEl.style.background = `radial-gradient(circle at 50% 40%, ${def.colorHex}, transparent 70%)`;
+    this.previewImgEl.src = `/assets/portraits/${selectedId}.png`;
+    this.previewImgEl.alt = def.name;
+    this.previewRoleEl.textContent = `${def.role}:`;
+    this.previewRoleEl.style.color = def.colorHex;
+    this.previewNameEl.textContent = def.name;
+    this.previewBadgeEl.src = `/assets/icons/${selectedId}.svg`;
+
+    const hpPct = Math.round((def.hp / MAX_HP_REF) * 100);
+    const dmgPct = Math.round((def.baseDmg / MAX_DMG_REF) * 100);
+    const rangePct = Math.round((def.rangeTiles / MAX_RANGE_REF) * 100);
+    const reloadSpeedRatio =
+      1 -
+      (def.reloadSec - MIN_RELOAD_REF) /
+        Math.max(0.2, MAX_RELOAD_REF - MIN_RELOAD_REF);
+    const reloadPct = Math.max(18, Math.min(100, Math.round(reloadSpeedRatio * 100)));
+    const ammoPct = Math.max(20, Math.min(100, Math.round((def.maxAmmo / MAX_AMMO_REF) * 100)));
+    const fireRateRatio =
+      1 -
+      (def.attackCooldownSec - MIN_FIRE_CD_REF) /
+        Math.max(0.2, MAX_FIRE_CD_REF - MIN_FIRE_CD_REF);
+    const fireRatePct = Math.max(18, Math.min(100, Math.round(fireRateRatio * 100)));
+
+    this.statHpValEl.textContent = `${def.hp}`;
+    this.statHpBarEl.style.width = `${Math.min(100, hpPct)}%`;
+
+    this.statDmgValEl.textContent = `${def.baseDmg}`;
+    this.statDmgBarEl.style.width = `${Math.min(100, dmgPct)}%`;
+
+    this.statRangeValEl.textContent = `${def.rangeTiles.toFixed(1)}t`;
+    this.statRangeBarEl.style.width = `${Math.min(100, rangePct)}%`;
+
+    this.statReloadValEl.textContent = `${def.reloadSec.toFixed(2)}s`;
+    this.statReloadBarEl.style.width = `${reloadPct}%`;
+
+    this.statAmmoValEl.textContent = `${def.maxAmmo}`;
+    this.statAmmoBarEl.style.width = `${ammoPct}%`;
+
+    this.statFireRateValEl.textContent = `${def.attackCooldownSec.toFixed(2)}s`;
+    this.statFireRateBarEl.style.width = `${fireRatePct}%`;
+
+    this.autoTitleEl.textContent = `${def.autoTitle} (${def.maxAmmo} Ammo • ${def.attackCooldownSec.toFixed(2)}s CD)`;
+    this.autoDescEl.textContent = def.autoDesc;
+    this.superTitleEl.textContent = def.superTitle;
+    this.superDescEl.textContent = def.superDesc;
+  }
+
+  private syncMatchOptions(): void {
+    for (const [size, btn] of this.teamButtons.entries()) {
+      btn.classList.toggle('is-active--magenta', size === this.config.teamSize);
+    }
+
+    for (const [mapId, btn] of this.mapButtons.entries()) {
+      btn.classList.toggle('is-active--cyan', mapId === this.config.mapId);
+    }
+    const mapDef = MAPS[this.config.mapId];
+    this.mapPreviewImgEl.src = `/assets/maps/${this.config.mapId}_preview.png`;
+    this.mapSubtitleEl.textContent = mapDef.subtitle;
+    this.mapDescEl.textContent = mapDef.description;
+
+    for (const [mode, btn] of this.modeButtons.entries()) {
+      btn.classList.toggle('is-active--cyan', mode === this.config.mode);
+    }
+
+    for (const [diff, btn] of this.difficultyButtons.entries()) {
+      btn.classList.toggle('is-active--gold', diff === this.config.difficulty);
+    }
+
+    for (const [comp, btn] of this.compButtons.entries()) {
+      btn.classList.toggle('is-active--magenta', comp === this.config.botComp);
+    }
+  }
+}

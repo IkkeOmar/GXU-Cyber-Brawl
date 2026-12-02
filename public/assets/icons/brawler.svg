@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="br-bg" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2a1d17"/>
+      <stop offset="100%" stop-color="#11131a"/>
+    </linearGradient>
+    <linearGradient id="br-glow" x1="16" y1="14" x2="48" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffb347"/>
+      <stop offset="50%" stop-color="#ff6b1a"/>
+      <stop offset="100%" stop-color="#c23600"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="12" fill="url(#br-bg)" stroke="#090b10" stroke-width="3"/>
+  <rect x="6" y="6" width="52" height="52" rx="10" stroke="#ff7a18" stroke-opacity="0.55" stroke-width="1.5"/>
+  <!-- Cyber-Brawler Spiked Power Gauntlet -->
+  <path d="M18 32V23C18 20.5 20 19 22.5 19H24V16C24 14.3 25.3 13 27 13H29C30.7 13 32 14.3 32 16V15C32 13.3 33.3 12 35 12H37C38.7 12 40 13.3 40 15V17H42.5C44.5 17 46 18.5 46 20.5V35.5C46 41.5 41.5 46.5 35.5 48L33 52H23L21.5 46.5C19.2 44.2 18 41 18 37.5V32Z" fill="url(#br-glow)" stroke="#090b10" stroke-width="3" stroke-linejoin="round"/>
+  <!-- Knuckle plates & spikes -->
+  <path d="M22 25H42M24 19V25M32 16V25M40 17V25" stroke="#090b10" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M14 27L18 25V31L14 27ZM46 25L51 27L46 31V25Z" fill="#ff9e44" stroke="#090b10" stroke-width="2" stroke-linejoin="round"/>
+  <!-- Glowing fist core -->
+  <polygon points="32,29 38,34 35,41 29,41 26,34" fill="#ffe082" stroke="#090b10" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M23 47H40" stroke="#ffb347" stroke-width="2" stroke-linecap="round"/>
+</svg>

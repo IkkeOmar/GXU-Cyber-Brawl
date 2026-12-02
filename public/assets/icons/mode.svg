@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <!-- Energy Core Diamond Emblem for Mode -->
+  <polygon points="32,8 52,24 44,52 20,52 12,24" fill="#1e1b4b" stroke="#090b10" stroke-width="3" stroke-linejoin="round"/>
+  <polygon points="32,14 45,25 39,46 25,46 19,25" fill="#7c3aed" stroke="#090b10" stroke-width="2.4" stroke-linejoin="round"/>
+  <polygon points="32,19 39,27 32,41 25,27" fill="#e879f9" stroke="#090b10" stroke-width="2" stroke-linejoin="round"/>
+  <circle cx="32" cy="28" r="3.5" fill="#fef08a"/>
+</svg>

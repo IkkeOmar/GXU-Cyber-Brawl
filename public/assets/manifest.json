@@ -1,0 +1,100 @@
+{
+  "version": "1.0.0",
+  "style": "dark-cyberpunk-comic-ink",
+  "spriteMeta": {
+    "size": [128, 128],
+    "facingAngle": "front-three-quarter",
+    "facingNote": "Sprites face front-three-quarter toward camera (matching concept art); mirror horizontally (scale.x = -1) for left/right movement."
+  },
+  "portraitMeta": {
+    "size": [256, 256]
+  },
+  "tileMeta": {
+    "size": [96, 96],
+    "worldTileSize": 48,
+    "projection": "2.5d-top-down"
+  },
+  "mapPreviewMeta": {
+    "size": [320, 180]
+  },
+  "sprites": {
+    "brawler": { "path": "/assets/sprites/brawler.png", "width": 128, "height": 128, "facingAngle": "front-three-quarter" },
+    "mech": { "path": "/assets/sprites/mech.png", "width": 128, "height": 128, "facingAngle": "front-three-quarter" },
+    "medic": { "path": "/assets/sprites/medic.png", "width": 128, "height": 128, "facingAngle": "front-three-quarter" },
+    "assassin": { "path": "/assets/sprites/assassin.png", "width": 128, "height": 128, "facingAngle": "front-three-quarter" },
+    "hunter": { "path": "/assets/sprites/hunter.png", "width": 128, "height": 128, "facingAngle": "front-three-quarter" },
+    "hazard": { "path": "/assets/sprites/hazard.png", "width": 128, "height": 128, "facingAngle": "front-three-quarter" },
+    "jester": { "path": "/assets/sprites/jester.png", "width": 128, "height": 128, "facingAngle": "front-three-quarter" },
+    "glitcher": { "path": "/assets/sprites/glitcher.png", "width": 128, "height": 128, "facingAngle": "front-three-quarter" }
+  },
+  "portraits": {
+    "brawler": { "path": "/assets/portraits/brawler.png", "width": 256, "height": 256 },
+    "mech": { "path": "/assets/portraits/mech.png", "width": 256, "height": 256 },
+    "medic": { "path": "/assets/portraits/medic.png", "width": 256, "height": 256 },
+    "assassin": { "path": "/assets/portraits/assassin.png", "width": 256, "height": 256 },
+    "hunter": { "path": "/assets/portraits/hunter.png", "width": 256, "height": 256 },
+    "hazard": { "path": "/assets/portraits/hazard.png", "width": 256, "height": 256 },
+    "jester": { "path": "/assets/portraits/jester.png", "width": 256, "height": 256 },
+    "glitcher": { "path": "/assets/portraits/glitcher.png", "width": 256, "height": 256 }
+  },
+  "tiles": {
+    "cavern": {
+      "floor": "/assets/tiles/cavern_floor.png",
+      "wall": "/assets/tiles/cavern_wall.png",
+      "crate": "/assets/tiles/cavern_crate.png",
+      "bush": "/assets/tiles/cavern_bush.png",
+      "core": "/assets/tiles/cavern_core.png"
+    },
+    "void": {
+      "floor": "/assets/tiles/void_floor.png",
+      "wall": "/assets/tiles/void_wall.png",
+      "crate": "/assets/tiles/void_crate.png",
+      "bush": "/assets/tiles/void_bush.png",
+      "core": "/assets/tiles/void_core.png"
+    },
+    "foundry": {
+      "floor": "/assets/tiles/foundry_floor.png",
+      "wall": "/assets/tiles/foundry_wall.png",
+      "crate": "/assets/tiles/foundry_crate.png",
+      "bush": "/assets/tiles/foundry_bush.png",
+      "core": "/assets/tiles/foundry_core.png"
+    },
+    "nexus": {
+      "floor": "/assets/tiles/nexus_floor.png",
+      "wall": "/assets/tiles/nexus_wall.png",
+      "crate": "/assets/tiles/nexus_crate.png",
+      "bush": "/assets/tiles/nexus_bush.png",
+      "core": "/assets/tiles/nexus_core.png"
+    },
+    "shared": {
+      "energy_core": "/assets/tiles/energy_core.png"
+    }
+  },
+  "maps": {
+    "cavern": { "path": "/assets/maps/cavern_preview.png", "width": 320, "height": 180 },
+    "void": { "path": "/assets/maps/void_preview.png", "width": 320, "height": 180 },
+    "foundry": { "path": "/assets/maps/foundry_preview.png", "width": 320, "height": 180 },
+    "nexus": { "path": "/assets/maps/nexus_preview.png", "width": 320, "height": 180 }
+  },
+  "icons": {
+    "classes": {
+      "brawler": "/assets/icons/brawler.svg",
+      "mech": "/assets/icons/mech.svg",
+      "medic": "/assets/icons/medic.svg",
+      "assassin": "/assets/icons/assassin.svg",
+      "hunter": "/assets/icons/hunter.svg",
+      "hazard": "/assets/icons/hazard.svg",
+      "jester": "/assets/icons/jester.svg",
+      "glitcher": "/assets/icons/glitcher.svg"
+    },
+    "ui": {
+      "attack": "/assets/icons/attack.svg",
+      "super": "/assets/icons/super.svg",
+      "flash": "/assets/icons/flash.svg",
+      "team": "/assets/icons/team.svg",
+      "map": "/assets/icons/map.svg",
+      "difficulty": "/assets/icons/difficulty.svg",
+      "mode": "/assets/icons/mode.svg"
+    }
+  }
+}
