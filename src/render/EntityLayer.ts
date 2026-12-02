@@ -1,5 +1,6 @@
 import { Container, Graphics, Sprite, Text, Texture } from 'pixi.js';
 import { CLASSES } from '../data/classes';
+import { GADGETS } from '../data/gadgets';
 import { TILE_SIZE } from '../data/maps';
 import type { BrawlerState, ClassId, JesterBoxOutcome, TeamId } from '../types';
 
@@ -953,6 +954,73 @@ export class EntityLayer {
         .fill({ color: 0x38bdf8, alpha: 0.14 * alpha })
         .circle(0, -30, 32 + pulse * 2)
         .stroke({ color: 0x7dd3fc, width: 2, alpha: (0.65 + pulse * 0.25) * alpha });
+    }
+
+    // ---- Gadget auras ----------------------------------------------------
+    const gdef = GADGETS[b.gadgetId];
+
+    // Aegis Bulwark: a directional shield arc in front of the mech.
+    if (b.gadgetId === 'mech_bulwark' && b.gadget.active) {
+      const pulse = 0.5 + 0.5 * Math.sin(elapsed * 8);
+      const facing = b.gadget.aimAngle;
+      const halfArc = Math.PI / 3;
+      const arcR = 34 + pulse * 2;
+      const segs = 12;
+      for (let k = 0; k <= segs; k++) {
+        const a = facing - halfArc + (k / segs) * halfArc * 2;
+        const px = Math.cos(a) * arcR;
+        const py = -30 + Math.sin(a) * arcR;
+        if (k === 0) {
+          g.moveTo(px, py);
+        } else {
+          g.lineTo(px, py);
+        }
+      }
+      g.stroke({ color: 0x93c5fd, width: 4.5, alpha: (0.7 + pulse * 0.25) * alpha });
+      g.circle(0, -30, arcR)
+        .stroke({ color: 0xbfdbfe, width: 1.2, alpha: 0.28 * alpha });
+    }
+
+    // Damage Bank: a violet charge aura while banking.
+    if (b.gadgetId === 'mech_damagebank' && b.gadget.active) {
+      const pulse = 0.5 + 0.5 * Math.sin(elapsed * 6);
+      g.circle(0, -30, 30 + pulse * 3)
+        .fill({ color: 0xa78bfa, alpha: 0.16 * alpha })
+        .circle(0, -30, 30 + pulse * 3)
+        .stroke({ color: 0xc4b5fd, width: 2, alpha: 0.6 * alpha });
+    }
+
+    // Cyber Scope: a targeting reticle around the hunter.
+    if (b.gadgetId === 'hunter_scope' && b.gadget.active) {
+      const rot = elapsed * 2.4;
+      g.circle(0, -30, 36).stroke({ color: 0x38bdf8, width: 1.6, alpha: 0.55 * alpha });
+      for (let k = 0; k < 4; k++) {
+        const a = rot + (k * Math.PI) / 2;
+        g.moveTo(Math.cos(a) * 30, -30 + Math.sin(a) * 30)
+          .lineTo(Math.cos(a) * 42, -30 + Math.sin(a) * 42)
+          .stroke({ color: 0xbae6fd, width: 2.2, alpha: 0.8 * alpha });
+      }
+    }
+
+    // Frenzy / surge auras: a colored ring tinted by the gadget.
+    if (
+      b.gadget.active &&
+      (b.gadgetId === 'assassin_dashfrenzy' ||
+        b.gadgetId === 'assassin_poisonfrenzy' ||
+        b.gadgetId === 'brawler_adrenaline' ||
+        b.gadgetId === 'jester_luckydraw')
+    ) {
+      const pulse = 0.5 + 0.5 * Math.sin(elapsed * 9);
+      const gc = parseHex(gdef.colorHex);
+      g.circle(0, -30, 28 + pulse * 3)
+        .stroke({ color: gc, width: 2.4, alpha: (0.5 + pulse * 0.35) * alpha });
+    }
+
+    // Proximity Mines: show the hunter's remaining charges above their head.
+    if (b.gadgetId === 'hunter_mines' && b.gadget.charges > 0) {
+      for (let k = 0; k < b.gadget.charges; k++) {
+        g.circle(-10 + k * 10, -72, 3.4).fill({ color: 0xfb923c, alpha: 0.9 * alpha });
+      }
     }
 
     // Stun spinning stars above head

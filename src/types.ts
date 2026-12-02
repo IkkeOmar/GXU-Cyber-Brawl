@@ -16,6 +16,68 @@ export type BotComp = 'balanced' | 'random';
 export type TeamSize = 1 | 2 | 3;
 
 /**
+ * Every gadget in the game. Each class owns exactly three; a player equips
+ * one per match (see GADGETS_BY_CLASS in src/data/gadgets.ts).
+ */
+export type GadgetId =
+  // Fighter / Cyber-Brawler
+  | 'brawler_grapple'
+  | 'brawler_wavebreak'
+  | 'brawler_adrenaline'
+  // Tank / Defender Mech
+  | 'mech_bulwark'
+  | 'mech_damagebank'
+  | 'mech_taunt'
+  // Support / Cyber-Medic
+  | 'medic_globalheal'
+  | 'medic_redgun'
+  | 'medic_nanobarrier'
+  // Rogue / Neon Assassin
+  | 'assassin_dashfrenzy'
+  | 'assassin_poisonfrenzy'
+  | 'assassin_toxicflask'
+  // Sniper / Cyber-Hunter
+  | 'hunter_mines'
+  | 'hunter_scope'
+  | 'hunter_spotter'
+  // AOE Bomber / Hazard
+  | 'hazard_concussion'
+  | 'hazard_burnmode'
+  | 'hazard_thermite'
+  // Trickster / Jester
+  | 'jester_luckydraw'
+  | 'jester_mirrorshot'
+  | 'jester_twinchaos'
+  // Disruptor / Glitcher
+  | 'glitcher_systemcrash'
+  | 'glitcher_datawipe'
+  | 'glitcher_firewall';
+
+/**
+ * Runtime state of the equipped gadget on a single brawler.
+ * Kept flat (not per-gadget unions) so the renderer and AI can read any
+ * field without narrowing.
+ */
+export interface GadgetState {
+  /** Cooldown remaining, in seconds. 0 = ready. */
+  cooldown: number;
+  /** Duration of the gadget's active effect, in seconds. */
+  activeTimer: number;
+  /** Generic effect magnitude used by several gadgets (e.g. stored damage). */
+  charge: number;
+  /** Secondary magnitude (e.g. the mechanic's secondary value). */
+  charge2: number;
+  /** Mines / ammo-like charges remaining (Sniper gadget 1). */
+  charges: number;
+  /** Seconds until the next charge regenerates (Sniper gadget 1). */
+  chargeRegen: number;
+  /** Direction the gadget is currently pointing (radians), if applicable. */
+  aimAngle: number;
+  /** Whether the gadget's active effect is currently running. */
+  active: boolean;
+}
+
+/**
  * Tile encoding for the 21x33 arena grid:
  * 0 = walkable floor
  * 1 = indestructible wall (blocks movement & non-lobbed projectiles)
@@ -154,6 +216,9 @@ export interface BrawlerState {
   poisonTickTimer: number;
   poisonDamagePerTick: number;
   poisonSourceId: string | null;
+  /** The gadget this brawler has equipped, and its live runtime state. */
+  gadgetId: GadgetId;
+  gadget: GadgetState;
   aiDebug?: BotDebugInfo;
   /** Optional combat/animation helper timers */
   radius?: number;
@@ -180,7 +245,15 @@ export type ProjectileKind =
   | 'cluster_bomblet'
   | 'jester_shot'
   | 'jester_slash'
-  | 'shock_mine_throw';
+  | 'shock_mine_throw'
+  // Gadget projectiles
+  | 'grapple_hook'
+  | 'wave_breaker'
+  | 'damage_bank_bolt'
+  | 'toxic_flask'
+  | 'spotter_slug'
+  | 'thermite_charge'
+  | 'mirror_card';
 
 export interface ProjectileState {
   id: string;
@@ -225,7 +298,12 @@ export type ZoneType =
   | 'gravity_well'
   | 'whirlwind'
   | 'cluster_telegraph'
-  | 'cyber_box';
+  | 'cyber_box'
+  | 'gadget_burn_field'
+  | 'gadget_mine'
+  | 'gadget_toxic_flask'
+  | 'gadget_firewall'
+  | 'gadget_nano_barrier';
 
 export interface ZoneState {
   id: string;
@@ -304,6 +382,8 @@ export interface ParticleState {
 
 export interface MatchConfig {
   playerClassId: ClassId;
+  /** Which of the class's three gadgets the player brings. */
+  playerGadgetId: GadgetId;
   teamSize: TeamSize;
   mapId: MapId;
   mode: GameMode;
@@ -373,6 +453,7 @@ export interface InputState {
   superPressed: boolean;
   superJustPressed: boolean;
   flashJustPressed: boolean;
+  gadgetJustPressed: boolean;
   autoAim: boolean;
 }
 
@@ -414,6 +495,7 @@ export interface SimulationEvent {
     | 'kill'
     | 'crateBreak'
     | 'crate_respawn'
+    | 'gadget'
     | 'victory'
     | 'defeat';
   x?: number;

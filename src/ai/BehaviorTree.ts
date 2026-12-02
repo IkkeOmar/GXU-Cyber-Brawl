@@ -81,6 +81,7 @@ export interface BotDecision {
   wantAttack: boolean;
   wantSuper: boolean;
   wantFlash: boolean;
+  wantGadget: boolean;
   btStatus: string;
   activeNode: string;
   intent: string;
@@ -205,6 +206,7 @@ export class BotBehaviorAgent {
       wantAttack: false,
       wantSuper: false,
       wantFlash: false,
+      wantGadget: false,
       btStatus: 'READY',
       activeNode: 'combatEngage',
       intent: 'initializing',
@@ -251,6 +253,7 @@ export class BotBehaviorAgent {
     this.decision.wantAttack = false;
     this.decision.wantSuper = false;
     this.decision.wantFlash = false;
+    this.decision.wantGadget = false;
     this.decision.steering.path = [];
   }
 
@@ -266,6 +269,7 @@ export class BotBehaviorAgent {
     this.decision.wantAttack = false;
     this.decision.wantSuper = false;
     this.decision.wantFlash = false;
+    this.decision.wantGadget = false;
 
     if (!bot.alive || bot.stunTimer > 0) {
       if (!bot.alive) {
@@ -896,6 +900,13 @@ export class BotBehaviorAgent {
     // Avoid wasting ammo/Supers into a 5s spawn-protected enemy
     const targetProtected = target.spawnProtectTimer > 0;
 
+    // Evaluate gadget usage (each class has its own logic + trigger rules)
+    if (this.shouldUseGadget(bot, target, dist, targetProtected)) {
+      this.decision.aimAngle = this.computeAimAngle(bot, target, classDef.projectileSpeed);
+      this.decision.wantGadget = true;
+      return;
+    }
+
     // Evaluate Super trigger (Hunter Laser Pierce capped at 10.5 tiles)
     const superCapPx = bot.classId === 'hunter' ? 10.5 * TILE_SIZE : maxRangePx * 1.3;
     if (
@@ -956,6 +967,102 @@ export class BotBehaviorAgent {
       this.fireGateTimer =
         Math.max(classDef.attackCooldownSec, classDef.attackCooldownSec * this.profile.fireDelayMultiplier) +
         this.profile.firePauseSec;
+    }
+  }
+
+  /**
+   * Decides whether a bot should fire its gadget right now.
+   * Each gadget has its own sensible trigger, so bots use their gadget
+   * roughly as often as a decent human would.
+   */
+  private shouldUseGadget(
+    bot: BrawlerState,
+    target: BrawlerState | null,
+    dist: number,
+    targetProtected: boolean
+  ): boolean {
+    const g = bot.gadget;
+    if (g.cooldown > 0) return false;
+    if (!bot.alive || bot.stunTimer > 0) return false;
+
+    // Damage Bank needs a second press to release; bots release when hurt.
+    if (bot.gadgetId === 'mech_damagebank') {
+      if (g.active) {
+        return g.charge > 200 && target !== null && !targetProtected;
+      }
+      return bot.hp < bot.maxHp * 0.85 && dist < 6.0 * TILE_SIZE;
+    }
+
+    // Random gate so bots do not fire the instant the cooldown ends.
+    if (Math.random() > 0.35) return false;
+
+    switch (bot.gadgetId) {
+      case 'brawler_grapple':
+        return (
+          target !== null &&
+          !targetProtected &&
+          dist > 2.0 * TILE_SIZE &&
+          dist < 7.0 * TILE_SIZE
+        );
+      case 'brawler_wavebreak':
+        return target !== null && !targetProtected && dist > 3.0 * TILE_SIZE;
+      case 'brawler_adrenaline':
+        return dist < 4.0 * TILE_SIZE && bot.hp < bot.maxHp * 0.8;
+
+      case 'mech_bulwark':
+        return bot.hp < bot.maxHp * 0.75 && dist < 5.0 * TILE_SIZE;
+      case 'mech_taunt':
+        return (
+          target !== null &&
+          !targetProtected &&
+          dist < 4.5 * TILE_SIZE &&
+          dist > 1.5 * TILE_SIZE
+        );
+
+      case 'medic_globalheal':
+        return this.countInjuredAllies(this.currentMatch, bot) >= 1;
+      case 'medic_redgun':
+        return target !== null && !targetProtected;
+      case 'medic_nanobarrier':
+        return this.countInjuredAllies(this.currentMatch, bot) >= 1;
+
+      case 'assassin_dashfrenzy':
+        return target !== null && !targetProtected && dist < 6.0 * TILE_SIZE;
+      case 'assassin_poisonfrenzy':
+        return target !== null && !targetProtected && dist < 5.0 * TILE_SIZE;
+      case 'assassin_toxicflask':
+        return target !== null && !targetProtected && dist > 3.0 * TILE_SIZE;
+
+      case 'hunter_mines':
+        return g.charges > 0 && g.chargeRegen === 0;
+      case 'hunter_scope':
+        return target !== null && !targetProtected;
+      case 'hunter_spotter':
+        return target !== null && !targetProtected && dist > 4.0 * TILE_SIZE;
+
+      case 'hazard_concussion':
+        return target !== null && !targetProtected && dist < 3.0 * TILE_SIZE;
+      case 'hazard_burnmode':
+        return target !== null && !targetProtected && dist < 4.0 * TILE_SIZE;
+      case 'hazard_thermite':
+        return target !== null && !targetProtected && dist > 2.5 * TILE_SIZE;
+
+      case 'jester_luckydraw':
+        return true;
+      case 'jester_mirrorshot':
+        return target !== null && !targetProtected;
+      case 'jester_twinchaos':
+        return target !== null && !targetProtected;
+
+      case 'glitcher_systemcrash':
+        return target !== null && !targetProtected && dist < 6.0 * TILE_SIZE;
+      case 'glitcher_datawipe':
+        return target !== null && !targetProtected && dist < 7.0 * TILE_SIZE;
+      case 'glitcher_firewall':
+        return target !== null && !targetProtected && dist < 6.0 * TILE_SIZE;
+
+      default:
+        return false;
     }
   }
 

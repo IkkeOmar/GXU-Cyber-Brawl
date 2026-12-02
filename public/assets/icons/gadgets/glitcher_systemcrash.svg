@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <circle cx="32" cy="32" r="24" fill="#151d0d" stroke="#090b10" stroke-width="3"/>
+  <circle cx="32" cy="32" r="21" stroke="#bef264" stroke-width="2.2"/>
+  <polygon points="32,14 50,46 14,46" fill="#bef264" stroke="#090b10" stroke-width="2.8" stroke-linejoin="round"/>
+  <rect x="25" y="25" width="6" height="11" fill="#090b10"/>
+  <rect x="33" y="28" width="6" height="11" fill="#090b10"/>
+  <rect x="28" y="35" width="8" height="6" rx="1.5" fill="#090b10"/>
+  <rect x="26.5" y="28" width="3" height="3" fill="#bef264"/>
+  <rect x="34.5" y="31" width="3" height="3" fill="#bef264"/>
+  <rect x="36" y="40" width="3" height="3" fill="#090b10"/>
+  <rect x="9" y="25" width="10" height="3" fill="#ecfccb"/>
+  <rect x="9" y="32" width="9" height="3" fill="#bef264"/>
+  <rect x="10" y="39" width="7" height="3" fill="#ecfccb"/>
+  <rect x="45" y="27" width="8" height="3" fill="#ecfccb"/>
+  <rect x="47" y="34" width="8" height="3" fill="#bef264"/>
+  <rect x="47" y="41" width="6" height="3" fill="#ecfccb"/>
+  <rect x="16" y="18" width="3" height="3" fill="#ecfccb"/>
+  <rect x="43" y="12" width="3" height="3" fill="#bef264"/>
+  <rect x="48" y="48" width="3" height="3" fill="#ecfccb"/>
+  <rect x="12" y="44" width="3" height="3" fill="#bef264"/>
+</svg>

@@ -2,6 +2,8 @@
 
 A fast-paced 2.5D top-down cyberpunk arena brawler built with **TypeScript**, **PixiJS v8**, **Yuka**, **EasyStarJS**, and **Mistreevous**.
 
+![GXU Cyber Brawl gameplay](docs/screenshots/gameplay.jpg)
+
 ---
 
 ## 🎮 Play it — one click
@@ -63,6 +65,79 @@ node scripts/launch.mjs --no-browser   # do not open a browser window
 
 ---
 
+## 🔧 Gadgets
+
+Every class carries **three** gadgets. You pick **one** in the lobby and bring it into the match.
+All gadgets have a **10 second cooldown** (Proximity Mines uses a per-mine recharge instead).
+
+![Gadget picker in the lobby](docs/screenshots/lobby-gadgets.jpg)
+
+### Fighter — Cyber-Brawler
+
+| Gadget | Effect |
+| :--- | :--- |
+| **Grapple Hook** | A Blitzcrank-style hook that yanks the first enemy it touches into melee range and locks them down for 0.5s (they cannot move or shoot). A tank with an active shield **cannot** be hooked. |
+| **Wave Breaker** | A long-range heavy slug that deals heavy damage and shatters crates in its path. |
+| **Adrenal Surge** | 4s of +40% movement speed and +30% attack speed. Pure aggression. |
+
+### Tank — Defender Mech
+
+| Gadget | Effect |
+| :--- | :--- |
+| **Aegis Bulwark** | A 3s directional shield that blocks **ALL** damage arriving from the direction you face, while healing you 500 HP per second. |
+| **Damage Bank** | For 5s you take 30% less damage and bank 40% of every hit you take (measured before mitigation). You cannot auto-attack while banking. Press again to discharge the stored damage at an enemy. |
+| **Taunt Roar** | Drags every enemy within 5 tiles toward you and stuns them for 0.8s. Lets you pick the fight instead of running from one. |
+
+### Support — Cyber-Medic
+
+| Gadget | Effect |
+| :--- | :--- |
+| **Global Pulse** | Instantly restores 40% of max HP to **every** ally on the field, including you. |
+| **Red Circuit** | For 7s your weapon turns red: every damage you deal to an enemy is redirected as healing to your most wounded ally (or the nearest one). With no ally close, you heal yourself instead. |
+| **Nano Barrier** | A 4-tile nanite barrier for 5s that grants every ally inside it a 1200 HP shield. |
+
+### Rogue — Neon Assassin
+
+| Gadget | Effect |
+| :--- | :--- |
+| **Dash Frenzy** | For 5s **all** of your attacks become dashes instead of your normal slash mix — you blink straight through enemies and deal dash damage on every shot. |
+| **Venom Frenzy** | For 5s **all** of your attacks become slashes that apply Venom, burning 10-20% of the target's health over time. The percentage scales up against high-max-HP targets. |
+| **Toxic Flask** | Lobs a flask that bursts into a 3.5-tile toxic pool for 5s, applying Venom Poison to anything standing in it. |
+
+### Sniper — Cyber-Hunter
+
+| Gadget | Effect |
+| :--- | :--- |
+| **Proximity Mines** | You carry 3 mines; each takes 15s to recharge and you need 3s between plants. Mines cannot stack on the same spot and stay invisible to every enemy class **except the Neon Assassin**. |
+| **Cyber Scope** | For 5s your scope zooms out to reveal more of the arena and your shots punch through walls. Enemies can see the bullet direction and it leaves a fading trail. |
+| **Spotter Rounds** | A heavy slug that splits into 3 sub-rounds on impact, each dealing damage and leaving a brief 30% slow. |
+
+### AOE Bomber — Hazard
+
+| Gadget | Effect |
+| :--- | :--- |
+| **Concussion Wave** | A concussive blast for 500 damage that shoves every enemy in melee range out to your optimal attack range. The blast pushes **over walls**. |
+| **Burn Mode** | A 3.5-tile burn field for 5s dealing 80% of your damage (592) per tick to everything inside. The field **stays behind even if you die** during it. |
+| **Thermite Charge** | A charge that burns straight through walls, dealing heavy damage in a 3-tile blast and igniting everything it touches. |
+
+### Trickster — Jester
+
+| Gadget | Effect |
+| :--- | :--- |
+| **Lucky Draw** | Rolls the dice: 35% instant 1500 HP heal, 35% a 3s damage surge (+60%), 30% a shock burst that damages and stuns nearby enemies. You never know which one you get. |
+| **Mirror Shot** | A card that sails out, deals damage, then returns to you and strikes again on the way back. |
+| **Twin Chaos** | Your next 3 attacks fire twice — once as your normal random mode and once as a bonus shot at 60% damage. |
+
+### Disruptor — Glitcher
+
+| Gadget | Effect |
+| :--- | :--- |
+| **System Crash** | Every enemy within 6 tiles is glitch-stunned for 1.2s and takes 400 damage. Stunned enemies cannot act or shoot. |
+| **Data Wipe** | Erases 35% of every enemy's super charge within 7 tiles and converts half of it into your own. |
+| **Firewall** | A 4-tile firewall for 6s that absorbs every enemy projectile crossing it and blocks movement through it. |
+
+![Firing a gadget in the arena](docs/screenshots/gadget-action.jpg)
+
 ## 🔧 Modifying the game
 
 The game is plain TypeScript — no build step to fight, no proprietary tooling. Change anything in `src/`, save, and the browser hot-reloads instantly.
@@ -81,6 +156,12 @@ The game is plain TypeScript — no build step to fight, no proprietary tooling.
 
 ---
 
+### Using your gadget
+
+Gadgets fire on **Q** (or **G**), or by clicking the **GADGET** button in the HUD. On touch devices the GADGET button is a dedicated pad. The HUD ring shows the cooldown, and the sniper's mines show how many you have left.
+
+---
+
 ## Controls
 
 ### Desktop (Keyboard + Mouse)
@@ -89,11 +170,12 @@ The game is plain TypeScript — no build step to fight, no proprietary tooling.
 - **Primary Attack / Auto-Aim:** `Left Click` (or `Space`)
 - **Super Ability:** `E` or `Right Click`
 - **Flash (3.5-tile Blink, 16s CD):** `F` or `Shift`
+- **Gadget (10s CD):** `Q` or `G`
 
 ### Mobile / Touch
 - **Left Pad:** Virtual movement joystick
 - **Right Pad:** Drag to aim & release to fire (tap for smart Auto-Aim)
-- **Ability Cluster:** Dedicated **Super** charge ring & **Flash** radial cooldown buttons
+- **Ability Cluster:** Dedicated **Super** charge ring, **Flash** radial cooldown & **Gadget** buttons
 
 ---
 

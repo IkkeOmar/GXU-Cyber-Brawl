@@ -106,6 +106,8 @@ export class GameRenderer {
   private viewWidth = 1280;
   private viewHeight = 720;
   private zoom = 1;
+  /** Base camera zoom from the viewport size; the scope multiplies it. */
+  private baseZoom = 1;
 
   // Camera world position (center of viewport in world coordinates)
   private camX = WORLD_WIDTH * 0.5;
@@ -379,7 +381,8 @@ export class GameRenderer {
     // Anti-Zoom-Cheat Fixed FOV: never reveal more than 19x12 tiles regardless of browser zoom or window size
     const minZoomW = this.viewWidth / (TARGET_VISIBLE_TILES_W * TILE_SIZE);
     const minZoomH = this.viewHeight / (TARGET_VISIBLE_TILES_H * TILE_SIZE);
-    this.zoom = Math.max(minZoomW, minZoomH);
+    this.baseZoom = Math.max(minZoomW, minZoomH);
+    this.zoom = this.baseZoom;
     this.worldContainer.scale.set(this.zoom, this.zoom);
   }
 
@@ -446,13 +449,29 @@ export class GameRenderer {
       snapshot.popups,
       clampedAlpha,
       this.animElapsed,
-      dt
+      dt,
+      snapshot.brawlers,
+      viewerTeam,
+      player?.classId ?? 'brawler'
     );
 
     this.debugOverlay.update(snapshot, clampedAlpha, dt, poolCounts);
   }
 
   private updateCamera(snapshot: SimulationSnapshot, alpha: number, dt: number): void {
+    // Cyber Scope: the Sniper's gadget zooms the camera out for 5s so you
+    // can see further and shoot through walls.
+    const scopingPlayer = snapshot.player;
+    const scoped =
+      scopingPlayer !== null &&
+      scopingPlayer.gadgetId === 'hunter_scope' &&
+      scopingPlayer.gadget.active;
+    const targetZoom = this.baseZoom * (scoped ? 0.82 : 1);
+    if (Math.abs(targetZoom - this.zoom) > 0.0001) {
+      this.zoom += (targetZoom - this.zoom) * (1 - Math.exp(-8 * dt));
+      this.worldContainer.scale.set(this.zoom, this.zoom);
+    }
+
     const player = snapshot.player;
 
     let targetX = WORLD_WIDTH * 0.5;

@@ -1,10 +1,12 @@
 import { synth } from '../audio/synth';
 import { CLASS_ORDER, CLASSES } from '../data/classes';
+import { DEFAULT_GADGET_BY_CLASS, GADGETS, GADGETS_BY_CLASS } from '../data/gadgets';
 import { MAP_ORDER, MAPS } from '../data/maps';
 import type {
   BotComp,
   BotDifficulty,
   ClassId,
+  GadgetId,
   GameMode,
   MapId,
   MatchConfig,
@@ -113,12 +115,19 @@ export class Lobby {
   private difficultyButtons = new Map<BotDifficulty, HTMLButtonElement>();
   private compButtons = new Map<BotComp, HTMLButtonElement>();
   private muteBtn!: HTMLButtonElement;
+  private gadgetButtons = new Map<GadgetId, HTMLButtonElement>();
+  private gadgetTitleEl!: HTMLDivElement;
+  private gadgetDescEl!: HTMLDivElement;
+  private gadgetCooldownEl!: HTMLSpanElement;
 
   constructor(options: LobbyOptions) {
     initCyberTooltips();
     this.onPlay = options.onPlay;
     this.config = {
       playerClassId: options.initialConfig?.playerClassId ?? 'hunter',
+      playerGadgetId:
+        options.initialConfig?.playerGadgetId ??
+        DEFAULT_GADGET_BY_CLASS[options.initialConfig?.playerClassId ?? 'hunter'],
       teamSize: options.initialConfig?.teamSize ?? 3,
       mapId: options.initialConfig?.mapId ?? 'cavern',
       mode: options.initialConfig?.mode ?? 'core_grab',
@@ -250,12 +259,80 @@ export class Lobby {
         synth.unlock();
         synth.play('uiClick');
         this.config.playerClassId = classId;
+        // Gadgets are class-specific: fall back to the new class's default.
+        if (!GADGETS_BY_CLASS[classId].includes(this.config.playerGadgetId)) {
+          this.config.playerGadgetId = DEFAULT_GADGET_BY_CLASS[classId];
+        }
         this.syncClassSelection();
+        this.syncGadgetSelection();
       });
 
       this.classCards.set(classId, card);
       grid.appendChild(card);
     }
+
+    // ---- Gadget Picker (choose 1 of 3 for the selected class) ----
+    const gadgetSection = document.createElement('div');
+    gadgetSection.className = 'gadget-section';
+
+    const gadgetHead = document.createElement('div');
+    gadgetHead.className = 'gadget-section__head';
+
+    const gadgetTitle = document.createElement('div');
+    gadgetTitle.className = 'gadget-section__title';
+    gadgetTitle.textContent = 'GADGET';
+    gadgetHead.appendChild(gadgetTitle);
+
+    this.gadgetCooldownEl = document.createElement('span');
+    this.gadgetCooldownEl.className = 'gadget-section__cooldown';
+    gadgetHead.appendChild(this.gadgetCooldownEl);
+
+    const gadgetRow = document.createElement('div');
+    gadgetRow.className = 'gadget-row';
+
+    for (const gadgetId of Object.keys(GADGETS) as GadgetId[]) {
+      const gdef = GADGETS[gadgetId];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'gadget-card';
+      btn.dataset.gadgetId = gadgetId;
+      btn.style.setProperty('--gadget-color', gdef.colorHex);
+
+      const icon = document.createElement('img');
+      icon.className = 'gadget-card__icon';
+      icon.src = `/assets/icons/gadgets/${gdef.icon}`;
+      icon.alt = gdef.name;
+      icon.draggable = false;
+
+      const name = document.createElement('div');
+      name.className = 'gadget-card__name';
+      name.textContent = gdef.name;
+
+      const short = document.createElement('div');
+      short.className = 'gadget-card__short';
+      short.textContent = gdef.shortDesc;
+
+      btn.append(icon, name, short);
+      btn.addEventListener('click', () => {
+        synth.unlock();
+        synth.play('uiClick');
+        this.config.playerGadgetId = gadgetId;
+        this.syncGadgetSelection();
+      });
+
+      this.gadgetButtons.set(gadgetId, btn);
+      gadgetRow.appendChild(btn);
+    }
+
+    const gadgetInfo = document.createElement('div');
+    gadgetInfo.className = 'gadget-info';
+    this.gadgetTitleEl = document.createElement('div');
+    this.gadgetTitleEl.className = 'gadget-info__title';
+    this.gadgetDescEl = document.createElement('div');
+    this.gadgetDescEl.className = 'gadget-info__desc';
+    gadgetInfo.append(this.gadgetTitleEl, this.gadgetDescEl);
+
+    gadgetSection.append(gadgetHead, gadgetRow, gadgetInfo);
 
     // Selected Character Preview Panel
     const preview = document.createElement('div');
@@ -391,7 +468,7 @@ export class Lobby {
 
     preview.append(hero, statsGrid, abilities);
     charBody.append(grid, preview);
-    charPanel.append(header, charBody);
+    charPanel.append(header, gadgetSection, charBody);
 
     // ================= RIGHT: MATCH CONFIG & PLAY =================
     const configCol = document.createElement('aside');
@@ -647,8 +724,26 @@ export class Lobby {
 
   private syncAll(): void {
     this.syncClassSelection();
+    this.syncGadgetSelection();
     this.syncMatchOptions();
     this.syncMuteButton();
+  }
+
+  /** Highlights the equipped gadget and shows its description. */
+  private syncGadgetSelection(): void {
+    const selected = this.config.playerGadgetId;
+    const def = GADGETS[selected];
+
+    for (const [id, btn] of this.gadgetButtons.entries()) {
+      const isSel = id === selected;
+      btn.classList.toggle('is-selected', isSel);
+      // Only the current class's three gadgets are offered.
+      btn.classList.toggle('is-hidden', !GADGETS_BY_CLASS[this.config.playerClassId].includes(id));
+    }
+
+    this.gadgetTitleEl.textContent = def.name;
+    this.gadgetDescEl.textContent = def.desc;
+    this.gadgetCooldownEl.textContent = `${def.cooldownSec}s COOLDOWN`;
   }
 
   private syncClassSelection(): void {

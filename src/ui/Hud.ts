@@ -1,9 +1,11 @@
 import { synth } from '../audio/synth';
 import { CLASSES } from '../data/classes';
+import { GADGETS } from '../data/gadgets';
 import type { AbilityPadElements } from '../input/InputManager';
 import type {
   BrawlerState,
   ClassId,
+  GadgetId,
   KillFeedEntry,
   SimulationSnapshot,
 } from '../types';
@@ -92,6 +94,10 @@ export class Hud {
   private flashBtn!: HTMLButtonElement;
   private flashRingCircle!: SVGCircleElement;
   private flashCdTextEl!: HTMLSpanElement;
+  private gadgetBtn!: HTMLButtonElement;
+  private gadgetRingCircle!: SVGCircleElement;
+  private gadgetIconEl!: HTMLImageElement;
+  private gadgetCdTextEl!: HTMLSpanElement;
 
   // Match End overlay
   private matchEndOverlayEl!: HTMLDivElement;
@@ -107,6 +113,8 @@ export class Hud {
   private lastCountdownText = '';
   private lastKillFeedKey = '';
   private lastFlashSecText = '';
+  private lastGadgetSecText = '';
+  private lastGadgetId: GadgetId | null = null;
   private lastAbilityClassId: ClassId | null = null;
   private lastAttackModeKey = '';
   private gameOverRendered = false;
@@ -151,6 +159,7 @@ export class Hud {
       attackEl: this.attackBtn,
       superEl: this.superBtn,
       flashEl: this.flashBtn,
+      gadgetEl: this.gadgetBtn,
     };
   }
 
@@ -284,6 +293,44 @@ export class Hud {
       this.lastFlashSecText = secText;
       this.flashCdTextEl.textContent = secText;
       this.flashCdTextEl.classList.toggle('hidden', !onCooldown);
+    }
+
+    this.updateGadgetButton(player);
+  }
+
+  /** Gadget button: icon, cooldown ring and numeric countdown. */
+  private updateGadgetButton(player: BrawlerState): void {
+    const gdef = GADGETS[player.gadgetId];
+    if (this.lastGadgetId !== player.gadgetId) {
+      this.lastGadgetId = player.gadgetId;
+      this.gadgetIconEl.src = `/assets/icons/gadgets/${gdef.icon}`;
+      this.gadgetBtn.dataset.tooltipTitle = `${gdef.name} (Q)`;
+      this.gadgetBtn.dataset.tooltip = gdef.desc;
+      this.gadgetRingCircle.style.stroke = gdef.colorHex;
+      this.gadgetBtn.style.setProperty('--gadget-color', gdef.colorHex);
+    }
+
+    const cd = Math.max(0, player.gadget.cooldown);
+    const onCooldown = cd > 0.05;
+    this.gadgetBtn.classList.toggle('is-cooldown', onCooldown);
+    this.gadgetBtn.classList.toggle('is-ready', !onCooldown && player.alive);
+
+    const total = Math.max(0.1, gdef.cooldownSec);
+    const progress = 1 - Math.min(1, cd / total);
+    const offset = RING_CIRCUMFERENCE * (1 - progress);
+    this.gadgetRingCircle.style.strokeDashoffset = offset.toFixed(2);
+
+    const txt = onCooldown ? `${Math.ceil(cd)}s` : '';
+    if (txt !== this.lastGadgetSecText) {
+      this.lastGadgetSecText = txt;
+      this.gadgetCdTextEl.textContent = txt;
+      this.gadgetCdTextEl.classList.toggle('hidden', !onCooldown);
+    }
+
+    // Sniper mines show their remaining charges.
+    if (player.gadgetId === 'hunter_mines') {
+      const charges = player.gadget.charges;
+      this.gadgetBtn.dataset.tooltipTitle = `${gdef.name} (Q) - ${charges} mines`;
     }
   }
 
@@ -584,7 +631,32 @@ export class Hud {
     this.flashBtn.prepend(flashRing.svg);
     this.flashBtn.appendChild(this.flashCdTextEl);
 
-    cluster.append(this.attackBtn, this.superBtn, this.flashBtn);
+    // Gadget Button (radial cooldown ring, per-class icon)
+    this.gadgetBtn = document.createElement('button');
+    this.gadgetBtn.type = 'button';
+    this.gadgetBtn.className = 'ability-btn ability-btn--gadget';
+    this.gadgetBtn.setAttribute('data-hud-interactive', 'true');
+    const gadgetRing = createRingSvg('#a3e635');
+    this.gadgetRingCircle = gadgetRing.progressCircle;
+    this.gadgetIconEl = document.createElement('img');
+    this.gadgetIconEl.className = 'ability-btn__icon';
+    this.gadgetIconEl.alt = 'Gadget';
+    this.gadgetIconEl.draggable = false;
+    this.gadgetBtn.appendChild(this.gadgetIconEl);
+    const gadgetKeyHint = document.createElement('span');
+    gadgetKeyHint.className = 'ability-key-hint';
+    gadgetKeyHint.textContent = 'Q';
+    this.gadgetBtn.appendChild(gadgetKeyHint);
+    const gadgetLabel = document.createElement('span');
+    gadgetLabel.className = 'ability-btn__label';
+    gadgetLabel.textContent = 'GADGET';
+    this.gadgetBtn.appendChild(gadgetLabel);
+    this.gadgetCdTextEl = document.createElement('span');
+    this.gadgetCdTextEl.className = 'flash-cooldown-text hidden';
+    this.gadgetBtn.prepend(gadgetRing.svg);
+    this.gadgetBtn.appendChild(this.gadgetCdTextEl);
+
+    cluster.append(this.attackBtn, this.superBtn, this.flashBtn, this.gadgetBtn);
 
     // ================= PAUSE MODAL =================
     this.pauseOverlayEl = document.createElement('div');

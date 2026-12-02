@@ -132,6 +132,7 @@ function createIdleInput(aimAngle = -Math.PI * 0.5): InputState {
     superPressed: false,
     superJustPressed: false,
     flashJustPressed: false,
+    gadgetJustPressed: false,
     autoAim: false,
   };
 }
@@ -280,6 +281,7 @@ export class BotManager {
         superPressed: decision.wantSuper,
         superJustPressed: decision.wantSuper,
         flashJustPressed: decision.wantFlash,
+        gadgetJustPressed: decision.wantGadget,
         autoAim: false,
       };
       this.inputs.set(brawler.id, input);

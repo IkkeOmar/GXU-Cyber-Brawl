@@ -1,4 +1,5 @@
 import { CLASS_ORDER, CLASSES } from '../data/classes';
+import { GADGETS_BY_CLASS } from '../data/gadgets';
 import {
   BLUE_SPAWNS,
   GRID_HEIGHT,
@@ -15,11 +16,13 @@ import {
   pickRandomJesterMode,
   triggerJesterCyberBox,
 } from '../entities/ClassAbilities';
+import { executeGadget } from '../entities/GadgetAbilities';
 import type {
   BrawlerState,
   ClassId,
   CrateRespawnEntry,
   DamagePopup,
+  GadgetId,
   InputState,
   ISimulationEngine,
   KillFeedEntry,
@@ -47,6 +50,14 @@ import { ObjectPool, type PoolStats } from './Pool';
 import { SpatialGrid } from './SpatialGrid';
 
 export const FIXED_DT = 1 / 60;
+
+/** Smallest signed difference between two angles, in radians. */
+function normalizeAngleDiff(a: number, b: number): number {
+  let diff = a - b;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return diff;
+}
 const CORE_SPAWN_INTERVAL_SEC = 7.0;
 const CORE_WIN_COUNT = 10;
 const CORE_COUNTDOWN_SEC = 15.0;
@@ -273,6 +284,7 @@ function pickSpawnIndices(teamSize: TeamSize): number[] {
 function createDefaultConfig(): MatchConfig {
   return {
     playerClassId: 'brawler',
+    playerGadgetId: 'brawler_grapple',
     teamSize: 3,
     mapId: 'cavern',
     mode: 'core_grab',
@@ -294,6 +306,7 @@ const NEUTRAL_INPUT: InputState = {
   superPressed: false,
   superJustPressed: false,
   flashJustPressed: false,
+  gadgetJustPressed: false,
   autoAim: false,
 };
 
@@ -345,6 +358,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   private readonly projectileGroupById = new Map<string, string>();
   private readonly barrageTargetDmg = new Map<string, number>();
   private botInputs: Map<string, InputState> = new Map();
+  /** The player's input for the current step (gadget firing needs it). */
+  private pendingPlayerInput: InputState = NEUTRAL_INPUT;
   private idSeq = 1;
   private snapshot: SimulationSnapshot;
 
@@ -536,7 +551,10 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         isPlayer,
         blueTile.x * TILE_SIZE + TILE_SIZE * 0.5,
         blueTile.y * TILE_SIZE + TILE_SIZE * 0.5,
-        -Math.PI / 2
+        -Math.PI / 2,
+        isPlayer
+          ? config.playerGadgetId
+          : this.pickBotGadget(blueClasses[i])
       );
       this.state.brawlers.push(blueBrawler);
       this.brawlerById.set(blueId, blueBrawler);
@@ -553,7 +571,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         false,
         redTile.x * TILE_SIZE + TILE_SIZE * 0.5,
         redTile.y * TILE_SIZE + TILE_SIZE * 0.5,
-        Math.PI / 2
+        Math.PI / 2,
+        this.pickBotGadget(redClasses[i])
       );
       this.state.brawlers.push(redBrawler);
       this.brawlerById.set(redId, redBrawler);
@@ -571,7 +590,6 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     if (isBlue) {
       result.push(playerClassId);
     }
-
     if (botComp === 'balanced') {
       const frontline: ClassId[] = ['mech', 'brawler'];
       const support: ClassId[] = ['medic', 'glitcher'];
@@ -599,6 +617,12 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     return result;
   }
 
+  /** Bots pick a random gadget from their class's three options. */
+  private pickBotGadget(classId: ClassId): GadgetId {
+    const options = GADGETS_BY_CLASS[classId];
+    return options[Math.floor(Math.random() * options.length)];
+  }
+
   private createBrawler(
     id: string,
     name: string,
@@ -607,7 +631,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     isPlayer: boolean,
     x: number,
     y: number,
-    aimAngle: number
+    aimAngle: number,
+    gadgetId: GadgetId
   ): BrawlerState {
     const def = CLASSES[classId];
     return {
@@ -667,6 +692,17 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       poisonTickTimer: 0,
       poisonDamagePerTick: 0,
       poisonSourceId: null,
+      gadgetId,
+      gadget: {
+        cooldown: 0,
+        activeTimer: 0,
+        charge: 0,
+        charge2: 0,
+        charges: gadgetId === 'hunter_mines' ? 3 : 0,
+        chargeRegen: 0,
+        aimAngle,
+        active: false,
+      },
       radius: BRAWLER_RADIUS,
       dashTimer: 0,
       dashVx: 0,
@@ -690,6 +726,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     }
 
     const stepDt = Math.max(0, Math.min(dt, 1 / 30));
+    this.pendingPlayerInput = playerInput;
     if (this.state.phase === 'lobby' || this.state.phase === 'gameover') {
       this.updatePopups(stepDt);
       this.updateParticles(stepDt);
@@ -741,6 +778,9 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       this.updateBrawler(b, input, stepDt);
     }
 
+    // Gadget cooldowns / active effects
+    this.updateGadgets(stepDt);
+
     // Re-sync spatial grid after brawler movement before projectiles & stealth
     this.spatialGrid.rebuild(this.state.brawlers);
 
@@ -761,6 +801,66 @@ export class Simulation implements ISimulationEngine, AbilityContext {
 
     this.syncSnapshot();
     return this.events;
+  }
+
+  /**
+   * Ticks gadget cooldowns and active effects for every brawler, and fires
+   * the gadget when the player (or a bot) requests it.
+   */
+  private updateGadgets(dt: number): void {
+    const brawlers = this.state.brawlers;
+    for (let i = 0; i < brawlers.length; i++) {
+      const b = brawlers[i];
+      const g = b.gadget;
+
+      if (g.cooldown > 0) {
+        g.cooldown = Math.max(0, g.cooldown - dt);
+      }
+      if (g.activeTimer > 0) {
+        g.activeTimer = Math.max(0, g.activeTimer - dt);
+        if (g.activeTimer === 0) {
+          g.active = false;
+          if (b.gadgetId === 'mech_damagebank') {
+            // Bank expired with un-released damage: drop it.
+            g.charge = 0;
+          }
+          if (b.gadgetId === 'jester_twinchaos') {
+            g.charges = 0;
+          }
+        }
+      }
+
+      // Sniper mines recharge one at a time; 15s per mine, 3s between plants.
+      if (b.gadgetId === 'hunter_mines') {
+        if (g.chargeRegen > 0) {
+          g.chargeRegen = Math.max(0, g.chargeRegen - dt);
+        }
+        if (g.charges < 3 && g.chargeRegen === 0) {
+          g.charges += 1;
+          g.chargeRegen = 15;
+        }
+      }
+
+      // Aegis Bulwark regenerates 500 HP/s while the shield is up.
+      if (b.gadgetId === 'mech_bulwark' && g.active && b.alive) {
+        g.charge2 += 500 * dt;
+        if (g.charge2 >= 1) {
+          const whole = Math.floor(g.charge2);
+          g.charge2 -= whole;
+          this.applyHeal(b, whole, b, false);
+        }
+      }
+
+      // Fire the gadget when requested.
+      const input = b.isPlayer
+        ? this.pendingPlayerInput
+        : this.botInputs.get(b.id);
+      if (!input || !input.gadgetJustPressed) continue;
+      if (!b.alive || b.stunTimer > 0) continue;
+
+      const angle = this.resolveCastAngle(b, input);
+      executeGadget(this, b, input, angle);
+    }
   }
 
   private updateBrawler(
@@ -912,13 +1012,23 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     }
 
     // Auto-Attack trigger
-    if (input.attackJustPressed && b.ammo >= 1.0 && b.fireCooldown <= 0) {
+    // Damage Bank locks out auto-attacks while it is banking.
+    const banking = b.gadgetId === 'mech_damagebank' && b.gadget.active;
+    if (
+      input.attackJustPressed &&
+      b.ammo >= 1.0 &&
+      b.fireCooldown <= 0 &&
+      !banking
+    ) {
       const castAngle = this.resolveCastAngle(b, input);
       const ammoSlotBefore = Math.floor(b.ammo);
       b.ammo = Math.max(0, b.ammo - 1.0);
       const frac = b.ammo - Math.floor(b.ammo);
       b.reloadTimer = (1 - frac) * def.reloadSec;
-      b.fireCooldown = def.attackCooldownSec;
+      // Adrenal Surge: +30% attack speed while active.
+      const adrenaline =
+        b.gadgetId === 'brawler_adrenaline' && b.gadget.active ? 0.7 : 1;
+      b.fireCooldown = def.attackCooldownSec * adrenaline;
       b.attackAnimAngle = castAngle;
       b.attackAnimTimer = Math.max(
         0.24,
@@ -927,6 +1037,49 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       b.outOfCombatTimer = 0;
       b.isRegenerating = false;
       executeAutoAttack(this, b, input, castAngle, ammoSlotBefore);
+
+      // Twin Chaos: the next 3 attacks fire a bonus shot at 60% damage.
+      if (b.gadgetId === 'jester_twinchaos' && b.gadget.charges > 0) {
+        b.gadget.charges -= 1;
+        if (b.gadget.charges === 0) {
+          b.gadget.active = false;
+          b.gadget.activeTimer = 0;
+        }
+        this.fireTwinChaosBonus(this, b, castAngle);
+      }
+    }
+  }
+
+  /** Twin Chaos: a bonus shot fired alongside the Jester's normal attack. */
+  private fireTwinChaosBonus(
+    ctx: AbilityContext,
+    caster: BrawlerState,
+    angle: number
+  ): void {
+    const def = CLASSES[caster.classId];
+    const speed = 700;
+    const range = 5.0 * TILE_SIZE;
+    const spread = [-0.2, 0, 0.2];
+    for (let i = 0; i < spread.length; i++) {
+      const a = angle + spread[i];
+      ctx.spawnProjectile({
+        ownerId: caster.id,
+        team: caster.team,
+        classId: caster.classId,
+        kind: 'jester_shot',
+        x: caster.x + Math.cos(a) * 18,
+        y: caster.y + Math.sin(a) * 18,
+        vx: Math.cos(a) * speed,
+        vy: Math.sin(a) * speed,
+        angle: a,
+        radius: 7,
+        damage: Math.round(def.baseDmg * 0.6),
+        speed,
+        maxRange: range,
+        falloffExp: 2.2,
+        minDamageRatio: 0.15,
+        colorHex: def.accentHex,
+      });
     }
   }
 
@@ -1091,6 +1244,52 @@ export class Simulation implements ISimulationEngine, AbilityContext {
 
       const owner = this.brawlerById.get(p.ownerId);
 
+      // Mirror Shot: the card flies out, then returns to its owner and
+      // strikes again on the way back.
+      if (p.kind === 'mirror_card') {
+        const half = p.flightDuration * 0.5;
+        if (p.elapsed < half) {
+          // Outbound: normal flight.
+        } else {
+          // Inbound: steer back toward the owner.
+          if (owner && owner.alive) {
+            const dx = owner.x - p.x;
+            const dy = owner.y - p.y;
+            const dist = Math.hypot(dx, dy) || 1;
+            const speed = p.speed;
+            p.vx = (dx / dist) * speed;
+            p.vy = (dy / dist) * speed;
+            p.angle = Math.atan2(dy, dx);
+          }
+          // Inbound damage: hit anything the card passes on the way back.
+          if (owner) {
+            const hitR = p.radius + BRAWLER_RADIUS;
+            const near = this.spatialGrid.queryRadius(p.x, p.y, hitR + 6);
+            for (const t of near) {
+              if (!t.alive || t.team === p.team) continue;
+              if (p.hitIds.includes(t.id)) continue;
+              if (Math.hypot(t.x - p.x, t.y - p.y) > hitR) continue;
+              p.hitIds.push(t.id);
+              this.applyDamage(t, Math.round(p.damage * 0.6), owner, false);
+              this.spawnParticles(t.x, t.y, 6, p.colorHex, 'spark', 150, 5, 0.22);
+            }
+          }
+          if (owner && Math.hypot(owner.x - p.x, owner.y - p.y) < 22) {
+            p.alive = false;
+            this.cleanupProjectileMeta(p.id);
+            this.projectilePool.releaseAt(i);
+            continue;
+          }
+        }
+        if (p.elapsed >= p.flightDuration * 1.8) {
+          p.alive = false;
+          this.cleanupProjectileMeta(p.id);
+          this.projectilePool.releaseAt(i);
+          continue;
+        }
+        continue;
+      }
+
       // Lobbed projectiles detonate upon completing flightDuration
       if (p.lobbed) {
         if (p.elapsed >= p.flightDuration) {
@@ -1221,6 +1420,26 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       // Enemy hit
       p.hitIds.push(target.id);
       if (owner) {
+        // Grapple Hook: pull the target in and lock them down. A target
+        // with an active shield cannot be hooked.
+        if (p.kind === 'grapple_hook') {
+          if (target.shieldTimer > 0 && target.shieldHp > 0) {
+            this.spawnPopup(target.x, target.y, 'HOOKED?', 0, 'shield', '#93c5fd');
+            this.spawnParticles(target.x, target.y, 8, '#93c5fd', 'spark', 170, 6, 0.28);
+            p.alive = false;
+            return;
+          }
+          const pullDist = Math.hypot(target.x - owner.x, target.y - owner.y);
+          this.pullToward(target, owner.x, owner.y, pullDist);
+          target.stunTimer = Math.max(target.stunTimer, 0.5);
+          target.attackAnimTimer = 0;
+          this.spawnPopup(target.x, target.y, 'HOOKED', 0, 'status', '#22e6ff');
+          this.spawnParticles(target.x, target.y, 12, '#22e6ff', 'spark', 190, 7, 0.32);
+          this.addScreenShake(0.3);
+          p.alive = false;
+          return;
+        }
+
         let hitDmg = p.damage;
         if (p.falloffExp && p.falloffExp > 0) {
           const ratio = Math.min(1, p.traveled / Math.max(1, p.maxRange));
@@ -1239,6 +1458,12 @@ export class Simulation implements ISimulationEngine, AbilityContext {
             this.applyPoison(target, owner, 110, 3.0);
           } else if (p.kind === 'medic_bolt') {
             this.applyPoison(target, owner, 75, 3.0);
+          } else if (p.kind === 'spotter_slug') {
+            // Spotter Rounds: split into 3 sub-rounds around the impact.
+            this.splitSpotterRounds(p, owner, target);
+          } else if (p.kind === 'thermite_charge') {
+            this.applyBurn(target, owner, 90, 3.0);
+            this.spawnParticles(target.x, target.y, 12, '#facc15', 'circle', 170, 8, 0.35);
           }
         }
       }
@@ -1307,6 +1532,40 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         tickTimer: 0.5,
         damagePerTick: 80,
         slowFactor: 0.35,
+        colorHex: p.colorHex,
+      });
+    }
+
+    // Toxic Flask: the burst leaves a lingering venom pool.
+    if (p.kind === 'toxic_flask') {
+      this.spawnZone({
+        ownerId: p.ownerId,
+        team: p.team,
+        type: 'gadget_toxic_flask',
+        x: cx,
+        y: cy,
+        radius: 3.5 * TILE_SIZE,
+        duration: 5,
+        tickInterval: 0.5,
+        tickTimer: 0.5,
+        slowFactor: 0.75,
+        colorHex: p.colorHex,
+      });
+    }
+
+    // Thermite Charge: a wide burning blast that ignites what it catches.
+    if (p.kind === 'thermite_charge') {
+      this.spawnZone({
+        ownerId: p.ownerId,
+        team: p.team,
+        type: 'gadget_burn_field',
+        x: cx,
+        y: cy,
+        radius: 3 * TILE_SIZE,
+        duration: 2.5,
+        tickInterval: 0.5,
+        tickTimer: 0.5,
+        damagePerTick: 120,
         colorHex: p.colorHex,
       });
     }
@@ -1381,6 +1640,88 @@ export class Simulation implements ISimulationEngine, AbilityContext {
             }
           }
         }
+      }
+
+      // ---- Gadget zones ---------------------------------------------------
+      switch (z.type) {
+        case 'gadget_mine': {
+          // Proximity Mine: detonates once when an enemy walks into it.
+          if (!z.triggered && owner) {
+            const affected = this.spatialGrid.queryRadius(z.x, z.y, z.radius);
+            for (let j = 0; j < affected.length; j++) {
+              const target = affected[j];
+              if (!target.alive || target.team === z.team) continue;
+              z.triggered = true;
+              this.applyDamage(target, z.damagePerTick, owner, false);
+              this.spawnParticles(z.x, z.y, 22, z.colorHex, 'ring', 300, 12, 0.5);
+              this.addScreenShake(0.35);
+              this.emitEvent({ type: 'gadget', x: z.x, y: z.y, team: z.team });
+              break;
+            }
+          }
+          break;
+        }
+        case 'gadget_burn_field': {
+          // Burn Mode: the field burns everything inside. Damage is applied by
+          // the generic zone tick above; this adds the burn DoT. The field
+          // does not follow the owner, so it outlives the Hazard.
+          const affected = this.spatialGrid.queryRadius(z.x, z.y, z.radius);
+          for (let j = 0; j < affected.length; j++) {
+            const target = affected[j];
+            if (!target.alive || target.team === z.team) continue;
+            if (owner) {
+              this.applyBurn(target, owner, 60, 2.0);
+            }
+          }
+          break;
+        }
+        case 'gadget_toxic_flask': {
+          // Toxic Flask pool: applies poison and slows.
+          z.tickTimer -= dt;
+          if (z.tickTimer <= 0) {
+            z.tickTimer += z.tickInterval;
+            const affected = this.spatialGrid.queryRadius(z.x, z.y, z.radius);
+            for (let j = 0; j < affected.length; j++) {
+              const target = affected[j];
+              if (!target.alive || target.team === z.team) continue;
+              if (owner) {
+                this.applyPoison(target, owner, 80, 1.5);
+              }
+            }
+          }
+          break;
+        }
+        case 'gadget_nano_barrier': {
+          // Nano Barrier: grants a shield to allies standing inside.
+          const affected = this.spatialGrid.queryRadius(z.x, z.y, z.radius);
+          for (let j = 0; j < affected.length; j++) {
+            const target = affected[j];
+            if (!target.alive || target.team !== z.team) continue;
+            if (target.shieldHp < 1200) {
+              target.shieldHp = 1200;
+              target.shieldTimer = Math.max(target.shieldTimer, 0.5);
+            }
+          }
+          break;
+        }
+        case 'gadget_firewall': {
+          // Firewall: eats enemy projectiles that cross it.
+          const projectiles = this.projectilePool.active;
+          for (let j = projectiles.length - 1; j >= 0; j--) {
+            const proj = projectiles[j];
+            if (!proj.alive) continue;
+            if (proj.team === z.team) continue;
+            if (proj.kind === 'grapple_hook') continue;
+            const d = Math.hypot(proj.x - z.x, proj.y - z.y);
+            if (d <= z.radius) {
+              proj.alive = false;
+              this.spawnParticles(proj.x, proj.y, 6, z.colorHex, 'spark', 130, 5, 0.2);
+            }
+          }
+          break;
+        }
+        default:
+          break;
       }
 
       if (z.elapsed >= z.duration) {
@@ -1781,8 +2122,52 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       return { dealt: 0, killed: false };
     }
 
+    // ---- Red Circuit (Cyber-Medic) ---------------------------------------
+    // While the gadget is active, damage the medic deals to an enemy is
+    // redirected as healing to her most wounded ally (or the nearest one).
+    if (
+      attacker.gadgetId === 'medic_redgun' &&
+      attacker.gadget.active &&
+      target.team !== attacker.team
+    ) {
+      const beneficiary = this.findRedCircuitTarget(attacker);
+      if (beneficiary) {
+        this.applyHeal(beneficiary, amount, attacker, false);
+        this.spawnPopup(
+          beneficiary.x,
+          beneficiary.y,
+          `+${Math.round(amount)}`,
+          amount,
+          'heal',
+          '#ef4444'
+        );
+        this.spawnParticles(target.x, target.y, 7, '#ef4444', 'spark', 150, 6, 0.25);
+        return { dealt: 0, killed: false };
+      }
+    }
+
     let remaining = amount;
     let absorbed = 0;
+
+    // ---- Gadget modifiers on the incoming hit -----------------------------
+    // Aegis Bulwark: blocks ALL damage arriving from the shielded direction.
+    if (target.gadgetId === 'mech_bulwark' && target.gadget.active) {
+      const fromAngle = Math.atan2(attacker.y - target.y, attacker.x - target.x);
+      const diff = Math.abs(normalizeAngleDiff(fromAngle, target.gadget.aimAngle));
+      if (diff <= Math.PI / 3) {
+        this.spawnPopup(target.x, target.y, 'BLOCKED', 0, 'shield', '#93c5fd');
+        this.spawnParticles(target.x, target.y, 8, '#93c5fd', 'spark', 150, 6, 0.25);
+        return { dealt: 0, killed: false };
+      }
+    }
+
+    // Damage Bank: 30% damage reduction while banking, and 40% of the
+    // premitigated damage is stored for later discharge.
+    if (target.gadgetId === 'mech_damagebank' && target.gadget.active) {
+      const stored = amount * 0.4;
+      target.gadget.charge += stored;
+      remaining = amount * 0.7;
+    }
 
     if (target.shieldTimer > 0 && target.shieldHp > 0) {
       absorbed = Math.min(target.shieldHp, remaining);
@@ -2075,6 +2460,105 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         b.isRegenerating = false;
       }
     }
+  }
+
+  /**
+   * Spotter Rounds: the slug splits into three sub-rounds that fan out from
+   * the impact point. Each sub-round deals damage and leaves a short slow.
+   */
+  private splitSpotterRounds(
+    p: ProjectileState,
+    owner: BrawlerState,
+    impact: BrawlerState
+  ): void {
+    const spread = Math.PI / 7;
+    for (let i = -1; i <= 1; i++) {
+      const angle = p.angle + i * spread;
+      this.spawnProjectile({
+        ownerId: owner.id,
+        team: owner.team,
+        classId: owner.classId,
+        kind: 'spotter_slug',
+        x: impact.x,
+        y: impact.y,
+        vx: Math.cos(angle) * 620,
+        vy: Math.sin(angle) * 620,
+        angle,
+        radius: 12,
+        damage: Math.round(p.damage * 0.4),
+        speed: 620,
+        maxRange: 4.5 * TILE_SIZE,
+        flightDuration: (4.5 * TILE_SIZE) / 620,
+        colorHex: p.colorHex,
+      });
+    }
+    // Short slow field at the impact point.
+    this.spawnZone({
+      ownerId: owner.id,
+      team: owner.team,
+      type: 'gadget_toxic_flask',
+      x: impact.x,
+      y: impact.y,
+      radius: 1.6 * TILE_SIZE,
+      duration: 1.5,
+      tickInterval: 0.3,
+      slowFactor: 0.7,
+      colorHex: p.colorHex,
+    });
+    this.spawnParticles(impact.x, impact.y, 10, p.colorHex, 'spark', 180, 6, 0.28);
+  }
+
+  /**
+   * Picks who receives the Red Circuit healing: the most wounded ally that
+   * is still alive, preferring nearby ones. Falls back to the medic herself.
+   */
+  private findRedCircuitTarget(attacker: BrawlerState): BrawlerState | null {
+    let best: BrawlerState | null = null;
+    let bestRatio = Infinity;
+    let nearest: BrawlerState | null = null;
+    let nearestDist = Infinity;
+
+    const candidates = this.spatialGrid.queryRadius(
+      attacker.x,
+      attacker.y,
+      8 * TILE_SIZE
+    );
+    for (const ally of candidates) {
+      if (!ally.alive || ally.team !== attacker.team) continue;
+      const dist = Math.hypot(ally.x - attacker.x, ally.y - attacker.y);
+      if (dist < nearestDist) {
+        nearestDist = dist;
+        nearest = ally;
+      }
+      const ratio = ally.hp / Math.max(1, ally.maxHp);
+      if (ratio < bestRatio) {
+        bestRatio = ratio;
+        best = ally;
+      }
+    }
+
+    if (best) return best;
+    return nearest ?? attacker;
+  }
+
+  /**
+   * Drags a target toward a point, ignoring walls (gadgets that shove or
+   * hook are meant to move bodies through geometry).
+   */
+  public pullToward(
+    target: BrawlerState,
+    targetX: number,
+    targetY: number,
+    distancePx: number
+  ): void {
+    if (!target.alive || target.spawnProtectTimer > 0) return;
+    const dx = targetX - target.x;
+    const dy = targetY - target.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1e-3) return;
+    const step = Math.min(dist, distancePx);
+    target.x += (dx / dist) * step;
+    target.y += (dy / dist) * step;
   }
 
   public applyKnockback(

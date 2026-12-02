@@ -1,9 +1,12 @@
 import { Container, Graphics, Text } from 'pixi.js';
 import type {
+  BrawlerState,
+  ClassId,
   DamagePopup,
   ParticleState,
   ProjectileState,
   SimulationEvent,
+  TeamId,
   ZoneState,
 } from '../types';
 
@@ -45,6 +48,11 @@ export class VfxLayer {
   private textPool: Text[] = [];
   private readonly shurikenPts: number[] = new Array(16).fill(0);
   private readonly activePopupIds = new Set<string>();
+  /** Owner lookup for gadget projectiles that draw a chain back to their owner. */
+  private readonly ownerById = new Map<string, BrawlerState>();
+  /** The team and class of the local player, for visibility rules. */
+  private viewerTeam: TeamId = 'blue';
+  private viewerClassId: ClassId = 'brawler';
 
   constructor() {
     this.groundContainer.label = 'VfxGroundLayer';
@@ -238,8 +246,17 @@ export class VfxLayer {
     popups: DamagePopup[],
     alpha: number,
     elapsed: number,
-    dt: number
+    dt: number,
+    brawlers: readonly BrawlerState[] = [],
+    viewerTeam: TeamId = 'blue',
+    viewerClassId: ClassId = 'brawler'
   ): void {
+    this.ownerById.clear();
+    for (let i = 0; i < brawlers.length; i++) {
+      this.ownerById.set(brawlers[i].id, brawlers[i]);
+    }
+    this.viewerTeam = viewerTeam;
+    this.viewerClassId = viewerClassId;
     this.drawZones(zones, elapsed);
     this.drawProjectiles(projectiles, alpha, elapsed);
     this.drawParticles(particles);
@@ -394,6 +411,99 @@ export class VfxLayer {
           break;
         }
 
+        case 'gadget_burn_field': {
+          // Burn Mode: a churning fire field.
+          const r = z.radius;
+          const color = parseHex(z.colorHex, 0xf97316);
+          g.circle(z.x, z.y, r)
+            .fill({ color, alpha: 0.16 * fade })
+            .circle(z.x, z.y, r)
+            .stroke({ color: 0xfde047, width: 2.4, alpha: 0.8 * fade });
+          for (let k = 0; k < 7; k++) {
+            const a = elapsed * 2.2 + (k * Math.PI * 2) / 7;
+            const wob = 0.55 + 0.3 * Math.sin(elapsed * 5 + k);
+            const fx = z.x + Math.cos(a) * r * 0.55 * wob;
+            const fy = z.y + Math.sin(a) * r * 0.55 * wob;
+            g.circle(fx, fy, r * 0.16).fill({ color: 0xfb923c, alpha: 0.4 * fade });
+          }
+          break;
+        }
+
+        case 'gadget_mine': {
+          // Proximity Mine: a small pulsing disc.
+          // Mines are invisible to the enemy team — only the Neon Assassin
+          // (Rogue) can spot them.
+          if (z.team !== this.viewerTeam && this.viewerClassId !== 'assassin') {
+            break;
+          }
+          const color = parseHex(z.colorHex, 0xfb923c);
+          const pulse = 0.5 + 0.5 * Math.sin(elapsed * 6);
+          g.circle(z.x, z.y, 13)
+            .fill({ color, alpha: (z.triggered ? 0.5 : 0.3) * fade })
+            .circle(z.x, z.y, 13)
+            .stroke({ color: 0xfdba74, width: 2, alpha: 0.85 * fade });
+          g.circle(z.x, z.y, 4 + pulse * 3).fill({
+            color: 0xfef3c7,
+            alpha: (z.triggered ? 0.2 : 0.6 + pulse * 0.35) * fade,
+          });
+          break;
+        }
+
+        case 'gadget_toxic_flask': {
+          // Toxic Flask pool: bubbling venom.
+          const r = z.radius;
+          const color = parseHex(z.colorHex, 0xa3e635);
+          g.circle(z.x, z.y, r)
+            .fill({ color, alpha: 0.18 * fade })
+            .circle(z.x, z.y, r)
+            .stroke({ color: 0x84cc16, width: 2.2, alpha: 0.7 * fade });
+          for (let k = 0; k < 5; k++) {
+            const a = elapsed * 1.6 + (k * Math.PI * 2) / 5;
+            const rr = r * (0.25 + 0.4 * ((k + Math.floor(elapsed * 2)) % 3) / 3);
+            g.circle(z.x + Math.cos(a) * rr, z.y + Math.sin(a) * rr, 4).fill({
+              color: 0xd9f99d,
+              alpha: 0.35 * fade,
+            });
+          }
+          break;
+        }
+
+        case 'gadget_nano_barrier': {
+          // Nano Barrier: a translucent hex shield field.
+          const r = z.radius;
+          const color = parseHex(z.colorHex, 0x34d399);
+          g.circle(z.x, z.y, r)
+            .fill({ color, alpha: 0.09 * fade })
+            .circle(z.x, z.y, r)
+            .stroke({ color, width: 2, alpha: 0.5 * fade });
+          const hexR = r * 0.42;
+          const pts: number[] = [];
+          for (let k = 0; k < 6; k++) {
+            const a = elapsed * 0.6 + (k * Math.PI) / 3;
+            pts.push(z.x + Math.cos(a) * hexR, z.y + Math.sin(a) * hexR);
+          }
+          g.poly(pts).stroke({ color: 0x6ee7b7, width: 2.4, alpha: 0.75 * fade });
+          break;
+        }
+
+        case 'gadget_firewall': {
+          // Firewall: a vertical-ish energy barrier.
+          const r = z.radius;
+          const color = parseHex(z.colorHex, 0x4ade80);
+          g.circle(z.x, z.y, r)
+            .fill({ color, alpha: 0.08 * fade });
+          for (let k = 0; k < 3; k++) {
+            const off = (k - 1) * r * 0.28;
+            const wob = Math.sin(elapsed * 4 + k) * 4;
+            g.rect(z.x + off - 3, z.y - r * 0.8 + wob, 6, r * 1.6).fill({
+              color: k === 1 ? 0xbbf7d0 : color,
+              alpha: 0.42 * fade,
+            });
+          }
+          g.circle(z.x, z.y, r * 0.85).stroke({ color: 0x86efac, width: 1.6, alpha: 0.4 * fade });
+          break;
+        }
+
         case 'cyber_box': {
           const r = z.radius;
           const isSmokeNova =
@@ -452,6 +562,96 @@ export class VfxLayer {
       const color = parseHex(p.colorHex, 0x22e6ff);
 
       switch (p.kind) {
+        case 'grapple_hook': {
+          // Grapple Hook: a chain from the owner to the hook head.
+          const owner = this.ownerById.get(p.ownerId);
+          const color = parseHex(p.colorHex, 0x22e6ff);
+          if (owner) {
+            g.moveTo(owner.x, owner.y)
+              .lineTo(rx, ry)
+              .stroke({ color: 0x64748b, width: 2.6, alpha: 0.85, cap: 'round' });
+            g.moveTo(owner.x, owner.y)
+              .lineTo(rx, ry)
+              .stroke({ color: 0xa5f3fc, width: 1.2, alpha: 0.6, cap: 'round' });
+          }
+          g.circle(rx, ry, 7).fill({ color, alpha: 0.95 });
+          g.circle(rx, ry, 4).fill({ color: 0xf0f9ff, alpha: 0.95 });
+          break;
+        }
+
+        case 'wave_breaker': {
+          // Wave Breaker: a heavy slug with a wide shock ring.
+          const color = parseHex(p.colorHex, 0xf97316);
+          const tailLen = 40;
+          const tx = rx - Math.cos(p.angle) * tailLen;
+          const ty = ry - Math.sin(p.angle) * tailLen;
+          g.moveTo(tx, ty)
+            .lineTo(rx, ry)
+            .stroke({ color, width: 7, alpha: 0.9, cap: 'round' });
+          g.circle(rx, ry, 14).stroke({ color: 0xffedd5, width: 2.6, alpha: 0.8 });
+          g.circle(rx, ry, 6).fill({ color: 0xfff7ed, alpha: 0.95 });
+          break;
+        }
+
+        case 'damage_bank_bolt': {
+          // Damage Bank discharge: a violet beam.
+          const color = parseHex(p.colorHex, 0xa78bfa);
+          const tailLen = 46;
+          const tx = rx - Math.cos(p.angle) * tailLen;
+          const ty = ry - Math.sin(p.angle) * tailLen;
+          g.moveTo(tx, ty)
+            .lineTo(rx, ry)
+            .stroke({ color, width: 6, alpha: 0.9, cap: 'round' });
+          g.circle(rx, ry, 8).fill({ color: 0xede9fe, alpha: 0.95 });
+          break;
+        }
+
+        case 'toxic_flask': {
+          // Toxic Flask: a spinning green flask.
+          const color = parseHex(p.colorHex, 0xa3e635);
+          g.circle(rx, ry, 9).fill({ color, alpha: 0.9 });
+          g.circle(rx, ry, 5).fill({ color: 0xecfccb, alpha: 0.95 });
+          g.circle(rx, ry, 12).stroke({ color: 0x84cc16, width: 1.8, alpha: 0.6 });
+          break;
+        }
+
+        case 'spotter_slug': {
+          // Spotter Rounds: a small cyan tracer.
+          const color = parseHex(p.colorHex, 0x67e8f9);
+          const tailLen = 26;
+          const tx = rx - Math.cos(p.angle) * tailLen;
+          const ty = ry - Math.sin(p.angle) * tailLen;
+          g.moveTo(tx, ty)
+            .lineTo(rx, ry)
+            .stroke({ color, width: 3.4, alpha: 0.9, cap: 'round' });
+          g.circle(rx, ry, 4).fill({ color: 0xcffafe, alpha: 0.95 });
+          break;
+        }
+
+        case 'thermite_charge': {
+          // Thermite Charge: a burning white-hot core.
+          g.circle(rx, ry, 13).fill({ color: 0xf97316, alpha: 0.55 });
+          g.circle(rx, ry, 8).fill({ color: 0xfef9c3, alpha: 0.95 });
+          g.circle(rx, ry, 17).stroke({ color: 0xfde68a, width: 2, alpha: 0.7 });
+          break;
+        }
+
+        case 'mirror_card': {
+          // Mirror Shot: a spinning card.
+          const color = parseHex(p.colorHex, 0x22d3ee);
+          const spin = elapsed * 12;
+          const w = 11;
+          const h = 15;
+          g.moveTo(rx - w, ry - h)
+            .lineTo(rx + w, ry - h)
+            .lineTo(rx + w, ry + h)
+            .lineTo(rx - w, ry + h)
+            .closePath()
+            .fill({ color, alpha: 0.92 });
+          g.circle(rx, ry, 4 + Math.sin(spin) * 1.5).fill({ color: 0xf0f9ff, alpha: 0.9 });
+          break;
+        }
+
         case 'railgun': {
           const tailLen = 58;
           const tx = rx - Math.cos(p.angle) * tailLen;

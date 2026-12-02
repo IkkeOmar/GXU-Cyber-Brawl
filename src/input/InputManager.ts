@@ -4,6 +4,8 @@ export interface AbilityPadElements {
   attackEl: HTMLElement;
   superEl: HTMLElement;
   flashEl: HTMLElement;
+  /** Optional gadget button (mobile). Desktop uses the Q/G keys. */
+  gadgetEl?: HTMLElement;
 }
 
 export interface InputManagerOptions {
@@ -58,6 +60,7 @@ export class InputManager {
   private queuedAttackJustPressed = false;
   private queuedSuperJustPressed = false;
   private queuedFlashJustPressed = false;
+  private queuedGadgetJustPressed = false;
   private queuedAutoAim = false;
   private queuedAimAngle: number | null = null;
   private queuedAimRatio = 1;
@@ -223,6 +226,16 @@ export class InputManager {
       this.queuedFlashJustPressed = true;
     };
 
+    const onGadgetDown = (e: PointerEvent): void => {
+      if (!this.active) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.pointerType === 'touch') {
+        this.enableTouchFromGesture();
+      }
+      this.queuedGadgetJustPressed = true;
+    };
+
     const onPadMove = (e: PointerEvent): void => {
       if (!this.aimDrag || e.pointerId !== this.aimDrag.pointerId) return;
       e.preventDefault();
@@ -277,6 +290,7 @@ export class InputManager {
     pads.attackEl.addEventListener('pointerdown', onAttackDown);
     pads.superEl.addEventListener('pointerdown', onSuperDown);
     pads.flashEl.addEventListener('pointerdown', onFlashDown);
+    pads.gadgetEl?.addEventListener('pointerdown', onGadgetDown);
     window.addEventListener('pointermove', onPadMove, { passive: false });
     window.addEventListener('pointerup', onPadUp, { passive: false });
     window.addEventListener('pointercancel', onPadUp, { passive: false });
@@ -285,6 +299,7 @@ export class InputManager {
       pads.attackEl.removeEventListener('pointerdown', onAttackDown);
       pads.superEl.removeEventListener('pointerdown', onSuperDown);
       pads.flashEl.removeEventListener('pointerdown', onFlashDown);
+      pads.gadgetEl?.removeEventListener('pointerdown', onGadgetDown);
       window.removeEventListener('pointermove', onPadMove);
       window.removeEventListener('pointerup', onPadUp);
       window.removeEventListener('pointercancel', onPadUp);
@@ -355,12 +370,14 @@ export class InputManager {
     const attackJustPressed = consumeEdges ? this.queuedAttackJustPressed : false;
     const superJustPressed = consumeEdges ? this.queuedSuperJustPressed : false;
     const flashJustPressed = consumeEdges ? this.queuedFlashJustPressed : false;
+    const gadgetJustPressed = consumeEdges ? this.queuedGadgetJustPressed : false;
     const autoAim = consumeEdges ? this.queuedAutoAim : false;
 
     if (consumeEdges) {
       this.queuedAttackJustPressed = false;
       this.queuedSuperJustPressed = false;
       this.queuedFlashJustPressed = false;
+      this.queuedGadgetJustPressed = false;
       this.queuedAutoAim = false;
       this.queuedAimAngle = null;
       this.queuedAimRatio = 1;
@@ -381,6 +398,7 @@ export class InputManager {
         this.aimDrag?.kind === 'super',
       superJustPressed,
       flashJustPressed,
+      gadgetJustPressed,
       autoAim,
     };
   }
@@ -501,6 +519,8 @@ export class InputManager {
         e.code === 'ShiftRight'
       ) {
         this.queuedFlashJustPressed = true;
+      } else if (e.code === 'KeyQ' || e.code === 'KeyG') {
+        this.queuedGadgetJustPressed = true;
       }
     }
   };

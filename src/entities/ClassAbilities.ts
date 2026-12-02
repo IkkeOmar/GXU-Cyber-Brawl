@@ -362,7 +362,16 @@ export function executeAutoAttack(
     case 'assassin': {
       // Shadow Combo: 1st (ammoBefore === maxAmmo) & last (ammoBefore <= 1) shot dash (720 dmg);
       // middle shots (3 or 2) unleash a wide 100-deg dual-dagger melee slash (820 dmg).
-      const isDashShot = ammoBefore >= caster.maxAmmo || ammoBefore <= 1;
+      // Gadgets override the mix: Dash Frenzy = always dash, Venom Frenzy = always slash.
+      const dashFrenzy =
+        caster.gadgetId === 'assassin_dashfrenzy' && caster.gadget.active;
+      const poisonFrenzy =
+        caster.gadgetId === 'assassin_poisonfrenzy' && caster.gadget.active;
+      const isDashShot = dashFrenzy
+        ? true
+        : poisonFrenzy
+          ? false
+          : ammoBefore >= caster.maxAmmo || ammoBefore <= 1;
       const cos = Math.cos(angle);
       const sin = Math.sin(angle);
 
@@ -429,7 +438,17 @@ export function executeAutoAttack(
           }
           const res = ctx.applyDamage(target, 820, caster, false);
           if (target.alive && !res.killed) {
-            ctx.applyPoison(target, caster, 95, 3.0);
+            if (poisonFrenzy) {
+              // Venom Frenzy: poison that burns 10-20% of the TARGET's max HP,
+              // scaled up when the target is tankier than the assassin.
+              const ratio = target.maxHp / Math.max(1, caster.maxHp);
+              const pct = Math.min(0.2, Math.max(0.1, 0.1 * ratio));
+              const totalBurn = target.maxHp * pct;
+              // 4 ticks over 3s.
+              ctx.applyPoison(target, caster, totalBurn / 4, 3.0);
+            } else {
+              ctx.applyPoison(target, caster, 95, 3.0);
+            }
           }
         }
 
@@ -468,6 +487,8 @@ export function executeAutoAttack(
       const speed = def.projectileSpeed ?? 1120;
       const cos = Math.cos(angle);
       const sin = Math.sin(angle);
+      // Cyber Scope: while scoped, shots punch through walls.
+      const scoped = caster.gadgetId === 'hunter_scope' && caster.gadget.active;
       ctx.spawnProjectile({
         ownerId: caster.id,
         team: caster.team,
@@ -482,6 +503,7 @@ export function executeAutoAttack(
         damage: def.baseDmg,
         speed,
         maxRange: rangePx,
+        pierceWalls: scoped,
         colorHex: def.colorHex,
       });
       ctx.emitEvent({
@@ -540,6 +562,12 @@ export function executeAutoAttack(
       const mode = caster.jesterMode;
       const cos = Math.cos(angle);
       const sin = Math.sin(angle);
+      // Lucky Draw damage surge: +60% damage for 3s.
+      const surging =
+        caster.gadgetId === 'jester_luckydraw' &&
+        caster.gadget.active &&
+        caster.gadget.charge > 1;
+      const dmgMult = surging ? caster.gadget.charge : 1;
 
       if (mode === 'shotgun') {
         const shotgunRange = 5.0 * TILE_SIZE;
@@ -560,7 +588,7 @@ export function executeAutoAttack(
             vy: pSin * speed,
             angle: a,
             radius: 7,
-            damage: 300,
+            damage: Math.round(300 * dmgMult),
             speed,
             maxRange: shotgunRange,
             falloffExp: 2.2,
@@ -589,7 +617,7 @@ export function executeAutoAttack(
           vy: sin * speed,
           angle,
           radius: 9,
-          damage: 880,
+          damage: Math.round(880 * dmgMult),
           speed,
           maxRange: gunRange,
           colorHex: def.accentHex,
@@ -615,7 +643,7 @@ export function executeAutoAttack(
           x: caster.x,
           y: caster.y,
           angle,
-          damage: 980,
+          damage: Math.round(980 * dmgMult),
           maxRange: slashRange,
           aoeRadius: slashRange,
           flightDuration: 0.18,
@@ -638,7 +666,7 @@ export function executeAutoAttack(
           if (!ctx.map.hasLineOfSight(caster.x, caster.y, target.x, target.y)) {
             continue;
           }
-          ctx.applyDamage(target, 980, caster, false);
+          ctx.applyDamage(target, Math.round(980 * dmgMult), caster, false);
         }
 
         ctx.damageCratesInCone(

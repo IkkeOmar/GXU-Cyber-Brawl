@@ -272,6 +272,80 @@ on the class definition.
 
 ---
 
+## Gadgets (the second ability layer)
+
+Every class has **three** gadgets; the player picks one in the lobby and brings it into the match.
+All gadgets use a **10s cooldown** except `hunter_mines` (per-mine recharge).
+
+### Files
+
+| File | Role |
+| :--- | :--- |
+| `src/data/gadgets.ts` | The registry: `GADGETS` (all 24 defs), `GADGETS_BY_CLASS` (3 per class), `DEFAULT_GADGET_BY_CLASS` |
+| `src/entities/GadgetAbilities.ts` | `executeGadget(ctx, caster, input, angle)` — one `case` per gadget id |
+| `src/core/Simulation.ts` | `updateGadgets()` (cooldowns + firing), `pullToward()`, damage hooks, zone behaviours |
+| `src/ui/Lobby.ts` | The picker; `syncGadgetSelection()` |
+| `src/ui/Hud.ts` | `updateGadgetButton()` — icon, radial cooldown ring, seconds |
+
+### The data model
+
+`GadgetState` (`src/types.ts`) is **flat on purpose** so the renderer and AI can read any field
+without narrowing:
+
+```ts
+interface GadgetState {
+  cooldown: number;     // seconds until ready
+  activeTimer: number;  // duration of the active effect
+  charge: number;       // generic magnitude (stored damage, damage multiplier)
+  charge2: number;      // secondary magnitude (heal accumulator)
+  charges: number;      // ammo-like charges (sniper mines: 3)
+  chargeRegen: number;  // seconds until the next charge regenerates
+  aimAngle: number;     // direction the gadget is pointing
+  active: boolean;      // is the effect currently running
+}
+```
+
+`GadgetId` is a **string union** in `src/types.ts` — adding a gadget means adding the id there.
+
+### Adding a new gadget — every touch point
+
+1. `src/types.ts` — add the id to the `GadgetId` union.
+2. `src/data/gadgets.ts` — add the `GadgetDef` to `GADGETS` **and** the id to that class's
+   `GADGETS_BY_CLASS` array (3 per class). Both, or the lobby will not show it.
+3. `public/assets/icons/gadgets/<id>.svg` — the icon (64x64, house style: dark disc, coloured
+   ring, outlined glyph). See `public/assets/icons/flash.svg` for the template.
+4. `src/entities/GadgetAbilities.ts` — add a `case '<id>':` to `executeGadget`.
+5. `src/render/VfxLayer.ts` — if the gadget spawns a zone, add a `case '<zone type>':` to
+   `drawZones`; if it spawns a projectile, add a `case '<projectile kind>':` to `drawProjectiles`.
+6. `src/render/EntityLayer.ts` — `drawBodyAuras` for any aura around the caster.
+7. `src/ai/BehaviorTree.ts` — `shouldUseGadget()` needs a trigger rule for the new id, or bots
+   will never use it.
+
+### How the mechanics hook in
+
+- **Damage modifiers** live in `Simulation.applyDamage` (bulwark block, damage bank
+  storage + 30% reduction, red circuit redirect).
+- **Attack overrides** live in `ClassAbilities.executeAutoAttack` (assassin dash/poison
+  frenzy, jester damage surge, hunter scope pierce-walls).
+- **Zones** are simulated in `Simulation.updateZones`; the generic damage/heal tick applies
+  when `tickInterval > 0` and `damagePerTick`/`healPerTick` are set. Set `tickInterval: 0`
+  if the zone does its own work (like the proximity mine, which detonates once).
+- **Visibility rules** live in the render layer: `VfxLayer` tracks `viewerTeam` and
+  `viewerClassId` so mines can hide from enemies but not from the Neon Assassin.
+- **Camera** — the Cyber Scope zoom is in `Renderer.updateCamera` (`baseZoom * 0.82`).
+
+### Gotchas
+
+- `GADGETS` is a `Record<GadgetId, GadgetDef>` — TypeScript will fail the build if you add a
+  union member without adding the definition.
+- The Damage Bank is a **two-press** gadget: the first press starts banking, the second
+  releases the stored damage. `executeGadget` handles the second press internally.
+- Gadget projectiles need `ProjectileKind` entries in `src/types.ts` before they can spawn.
+- `InputState.gadgetJustPressed` is an edge trigger consumed by `InputManager.sample()`.
+
+
+---
+
 ## Rules for agents working on this repo
 
 1. **Run `npm run typecheck` before you say you are done.** It is the only automated gate.

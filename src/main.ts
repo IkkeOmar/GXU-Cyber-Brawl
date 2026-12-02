@@ -19,6 +19,7 @@ const NEUTRAL_INPUT: InputState = {
   superPressed: false,
   superJustPressed: false,
   flashJustPressed: false,
+  gadgetJustPressed: false,
   autoAim: false,
 };
 
