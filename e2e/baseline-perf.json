@@ -1,0 +1,23 @@
+{
+  "when": "2026-12-18T16:48:36.116Z",
+  "dist": "/workspace/baseline-dist",
+  "note": "headless Chromium, SwiftShader software GL, 1280x720",
+  "perf": {
+    "core_grab": {
+      "frames": 63,
+      "p50": 1.5,
+      "p95": 36.5,
+      "p99": 39.6999999997206,
+      "max": 39.6999999997206,
+      "intervalP50": 3.5
+    },
+    "horde": {
+      "frames": 72,
+      "p50": 1.5,
+      "p95": 5,
+      "p99": 40.39999999990687,
+      "max": 40.39999999990687,
+      "intervalP50": 3.7000000001862645
+    }
+  }
+}

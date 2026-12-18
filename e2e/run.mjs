@@ -104,23 +104,40 @@ async function startMatch(page, config) {
   );
 }
 
+/**
+ * Measures the time spent inside the game's rAF callback (simulation + PixiJS submission) plus the
+ * interval between frames. The callback time is what the regression gate uses: the interval is
+ * throttled by headless Chromium and says nothing about render cost.
+ */
 async function perfSample(page, seconds) {
   await page.evaluate(() => {
-    window.__perf = [];
+    window.__work = [];
+    window.__gaps = [];
+    const orig = window.requestAnimationFrame.bind(window);
     let last = performance.now();
-    const loop = (t) => {
-      window.__perf.push(t - last);
-      last = t;
-      window.__perfRaf = requestAnimationFrame(loop);
-    };
-    window.__perfRaf = requestAnimationFrame(loop);
+    window.__origRaf = orig;
+    window.requestAnimationFrame = (cb) =>
+      orig((t) => {
+        const s = performance.now();
+        window.__gaps.push(s - last);
+        last = s;
+        cb(t);
+        window.__work.push(performance.now() - s);
+      });
   });
   await page.waitForTimeout(seconds * 1000);
   return page.evaluate(() => {
-    cancelAnimationFrame(window.__perfRaf);
-    const d = window.__perf.slice(5).sort((a, b) => a - b);
-    const q = (p) => (d.length ? d[Math.min(d.length - 1, Math.floor(p * d.length))] : 0);
-    return { frames: d.length, p50: q(0.5), p95: q(0.95), p99: q(0.99), max: d[d.length - 1] || 0 };
+    window.requestAnimationFrame = window.__origRaf;
+    const q = (arr, p) => {
+      const d = arr.slice(5).sort((a, b) => a - b);
+      return d.length ? d[Math.min(d.length - 1, Math.floor(p * d.length))] : 0;
+    };
+    return {
+      frames: window.__work.length,
+      p50: q(window.__work, 0.5), p95: q(window.__work, 0.95), p99: q(window.__work, 0.99),
+      max: Math.max(0, ...window.__work.slice(5)),
+      intervalP50: q(window.__gaps, 0.5),
+    };
   });
 }
 
@@ -147,7 +164,7 @@ async function main() {
   const base = 'http://127.0.0.1:' + server.address().port;
   const browser = await chromium.launch({
     headless: true,
-    args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
+    args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'],
   });
 
   const want = (name) => !ONLY || ONLY.includes(name);
