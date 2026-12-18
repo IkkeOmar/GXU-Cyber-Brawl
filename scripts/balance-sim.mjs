@@ -134,12 +134,15 @@ async function runSingleMatch(mod, job) {
     mode: job.mode,
     difficulty: job.difficulty,
     botComp: job.botComp,
+    seed: job.seed,
   };
 
   const nanErrors = [];
   const stuckEvents = [];
   let crash = null;
   let ticks = 0;
+  // 500s Dead Circuit / 400s horde / 300s PvP safety caps
+  let maxTicks = 18000;
   let simMsTotal = 0;
   let aiMsTotal = 0;
   let peakHeapBytes = process.memoryUsage().heapUsed;
@@ -162,7 +165,8 @@ async function runSingleMatch(mod, job) {
       });
     }
 
-    const maxTicks = job.mode === 'horde' ? 24000 : 18000; // 400s horde / 300s PvP safety cap
+    // 500s Dead Circuit / 400s horde / 300s PvP safety caps
+    maxTicks = job.mode === 'outbreak' ? 30000 : job.mode === 'horde' ? 24000 : 18000;
     while (sim.state.phase !== 'gameover' && ticks < maxTicks) {
       const tAi0 = performance.now();
       const inputs = bm.update(sim, mod.FIXED_DT);
@@ -286,13 +290,18 @@ async function runSingleMatch(mod, job) {
     teamSize: job.teamSize,
     difficulty: job.difficulty,
     winner: sim.state.winner ?? 'draw',
-    endReason: sim.state.endReason || (ticks >= (job.mode === 'horde' ? 24000 : 18000) ? 'tick_cap' : 'unknown'),
+    endReason: sim.state.endReason || (ticks >= maxTicks ? 'tick_cap' : 'unknown'),
     durationSec: sim.state.elapsed,
     ticks,
     simMsTotal,
     aiMsTotal,
     peakHeapMB: peakHeapBytes / (1024 * 1024),
-    timedOut: ticks >= (job.mode === 'horde' ? 24000 : 18000) && sim.state.phase !== 'gameover',
+    timedOut: ticks >= maxTicks && sim.state.phase !== 'gameover',
+    outbreakRound: sim.state.outbreak?.round ?? 0,
+    outbreakDowns: sim.state.outbreak?.downsThisRun ?? 0,
+    outbreakRevives: sim.state.outbreak?.revivesThisRun ?? 0,
+    outbreakSalvage: sim.state.outbreak?.salvageEarned ?? 0,
+    outbreakWiped: sim.state.outbreak?.squadWiped ?? false,
     hordeWave: sim.state.horde?.wave ?? 0,
     hordeScore: sim.state.horde?.score ?? 0,
     sectorProgress: sim.state.horde?.sectorProgress ?? 0,
@@ -383,6 +392,7 @@ if (!isMainThread) {
         mode,
         difficulty: difficulties[i % difficulties.length],
         botComp: comps[i % comps.length],
+        seed: 1000 + i * 7,
       });
     }
 
@@ -498,7 +508,7 @@ if (!isMainThread) {
       const redClasses = new Set(
         r.brawlers.filter((b) => b.team === 'red').map((b) => b.classId)
       );
-      const isPvP = r.mode !== 'horde';
+      const isPvP = r.mode !== 'horde' && r.mode !== 'outbreak';
 
       for (const b of r.brawlers) {
         if (!isPvP) continue;
@@ -600,6 +610,33 @@ if (!isMainThread) {
           String(avgDmg).padStart(9) +
           String(avgHeal).padStart(9)
       );
+    }
+
+    // Dead Circuit: survival length, downs and revives per difficulty
+    const outbreakRuns = results.filter((r) => r.mode === 'outbreak' && !r.crash);
+    if (outbreakRuns.length > 0) {
+      console.log('\n--- DEAD CIRCUIT (outbreak) ---');
+      for (const diff of ['easy', 'normal', 'hard']) {
+        const rows = outbreakRuns.filter((r) => r.difficulty === diff);
+        if (rows.length === 0) continue;
+        const rounds = rows.map((r) => r.outbreakRound).sort((a, b) => a - b);
+        const avg = rounds.reduce((a, b) => a + b, 0) / rounds.length;
+        const med = rounds[Math.floor(rounds.length / 2)];
+        const downs = rows.reduce((a, r) => a + r.outbreakDowns, 0) / rows.length;
+        const revs = rows.reduce((a, r) => a + r.outbreakRevives, 0) / rows.length;
+        const wipes = rows.filter((r) => r.outbreakWiped).length / rows.length;
+        console.log(
+          diff.padEnd(7) +
+            ' runs ' + String(rows.length).padStart(3) +
+            '  avg round ' + avg.toFixed(1) +
+            '  median ' + med +
+            '  min ' + rounds[0] +
+            '  max ' + rounds[rounds.length - 1] +
+            '  downs/run ' + downs.toFixed(1) +
+            '  revives/run ' + revs.toFixed(1) +
+            '  wiped ' + (wipes * 100).toFixed(0) + '%'
+        );
+      }
     }
 
     console.log('\n--- MODE & MAP SUMMARY ---');
