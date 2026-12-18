@@ -7,6 +7,7 @@ import {
 import { GADGETS, GADGETS_BY_CLASS } from '../data/gadgets';
 import {
   BLUE_SPAWNS,
+  CENTRAL_CORE_TILE,
   GRID_HEIGHT,
   GRID_WIDTH,
   MAPS,
@@ -42,7 +43,6 @@ import {
   type KillFeedEntry,
   type MatchConfig,
   type MatchState,
-  type OutbreakPrompt,
   type OutbreakRoundType,
   type OutbreakState,
   type OutbreakStationKind,
@@ -129,7 +129,6 @@ const OUTBREAK_HIT_SALVAGE = 10;
 const OUTBREAK_KILL_SALVAGE = 50;
 const OUTBREAK_BRUTE_SALVAGE = 100;
 const OUTBREAK_BOSS_SALVAGE = 250;
-const OUTBREAK_PLANK_SALVAGE = 20;
 const OUTBREAK_BREACH_PLANKS = 6;
 const OUTBREAK_BREACH_MIN = 4;
 const OUTBREAK_BREACH_MAX = 6;
@@ -619,6 +618,10 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   private readonly secondWindTimers = new Map<string, number>();
   private readonly frenzyZombieIds = new Set<string>();
   private suppressSurgeCount = false;
+  private outbreakRoundActive = false;
+  private killThisStep = false;
+  private lastKillX = 0;
+  private lastKillY = 0;
 
   constructor() {
     this.map = new MapEngine('cavern');
@@ -782,6 +785,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.secondWindTimers.clear();
     this.frenzyZombieIds.clear();
     this.suppressSurgeCount = false;
+    this.outbreakRoundActive = false;
+    this.killThisStep = false;
 
     this.state.phase = 'countdown';
     this.state.elapsed = 0;
@@ -1559,6 +1564,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     botInputs?: Map<string, InputState>
   ): SimulationEvent[] {
     this.events.length = 0;
+    this.killThisStep = false;
     this.drainCallouts();
     if (botInputs) {
       this.botInputs = botInputs;
@@ -2326,6 +2332,10 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     b.gadget.charge = 0;
     b.gadget.charge2 = 0;
     b.alive = true;
+    b.downed = false;
+    b.bleedoutTimer = 0;
+    b.reviveProgress = 0;
+    b.reviveTargetId = null;
     b.respawnTimer = 0;
     b.coresHeld = 0;
     const damagers = this.recentDamagers.get(b.id);
@@ -2794,6 +2804,894 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         this.selectHordeAugment(choices[0]);
       }
     }
+  }
+
+  // ===========================================================================
+  // Dead Circuit ('outbreak') — round-based PvE survival
+  // ===========================================================================
+
+  private initOutbreakMode(config: MatchConfig): void {
+    const breaches = this.selectOutbreakBreaches();
+    const stations = this.selectOutbreakStations(breaches);
+    const outbreak: OutbreakState = {
+      round: 0,
+      roundType: 'normal',
+      roundTitle: '',
+      intermissionTimer: 0,
+      zombiesRemaining: 0,
+      totalRoundZombies: 0,
+      salvage: OUTBREAK_START_SALVAGE,
+      salvageEarned: 0,
+      breaches,
+      stations,
+      supplyDrops: [],
+      doubleSalvageTimer: 0,
+      overclockTimer: 0,
+      killsSinceSurge: 0,
+      surgePityAt: OUTBREAK_SURGE_PITY_KILLS,
+      prompt: null,
+      squadWiped: false,
+      downsThisRun: 0,
+      revivesThisRun: 0,
+    };
+    this.state.outbreak = outbreak;
+    this.outbreakBreachQueues = breaches.map(() => []);
+    this.outbreakRoundActive = false;
+    this.prepareOutbreakRound(1);
+    void config;
+  }
+
+  /** Perimeter floor tiles far from Blue spawns, spread around the arena. */
+  private selectOutbreakBreaches(): BreachPointState[] {
+    const grid = this.state.grid;
+    const candidates: { col: number; row: number }[] = [];
+    for (let row = 0; row < GRID_HEIGHT; row++) {
+      for (let col = 0; col < GRID_WIDTH; col++) {
+        const edge = row <= 1 || row >= GRID_HEIGHT - 2 || col <= 1 || col >= GRID_WIDTH - 2;
+        if (!edge || grid[row][col] !== 0) continue;
+        let nearSpawn = false;
+        for (const s of BLUE_SPAWNS) {
+          if (Math.hypot(col - s.x, row - s.y) < 10) nearSpawn = true;
+        }
+        if (!nearSpawn) candidates.push({ col, row });
+      }
+    }
+    const cx = (GRID_WIDTH - 1) / 2;
+    const cy = (GRID_HEIGHT - 1) / 2;
+    candidates.sort(
+      (a, b) => Math.atan2(a.row - cy, a.col - cx) - Math.atan2(b.row - cy, b.col - cx)
+    );
+    const chosen: { col: number; row: number }[] = [];
+    for (const spacing of [OUTBREAK_BREACH_MIN_SPACING_TILES, 4, 2]) {
+      for (const c of candidates) {
+        if (chosen.length >= OUTBREAK_BREACH_MAX) break;
+        if (chosen.some((o) => Math.hypot(o.col - c.col, o.row - c.row) < spacing)) continue;
+        chosen.push(c);
+      }
+      if (chosen.length >= OUTBREAK_BREACH_MIN) break;
+    }
+    return chosen.map((c, i) => {
+      const pos = tileToWorldCenter(c.col, c.row);
+      return {
+        id: `breach_${i}`,
+        col: c.col,
+        row: c.row,
+        x: pos.x,
+        y: pos.y,
+        planks: OUTBREAK_BREACH_PLANKS,
+        maxPlanks: OUTBREAK_BREACH_PLANKS,
+        tearProgress: 0,
+        queued: 0,
+        spawnCooldown: 0,
+        pulse: 0,
+      };
+    });
+  }
+
+  /** Walkable tiles against a wall, away from the core and the breaches, one per station kind. */
+  private selectOutbreakStations(breaches: BreachPointState[]): OutbreakStationState[] {
+    const grid = this.state.grid;
+    const candidates: { col: number; row: number; score: number }[] = [];
+    for (let row = 6; row < GRID_HEIGHT - 6; row++) {
+      for (let col = 2; col < GRID_WIDTH - 2; col++) {
+        if (grid[row][col] !== 0) continue;
+        const dc = Math.hypot(col - CENTRAL_CORE_TILE.x, row - CENTRAL_CORE_TILE.y);
+        if (dc < 3.5) continue;
+        let wallAdj = 0;
+        const neighbours = [
+          [1, 0],
+          [-1, 0],
+          [0, 1],
+          [0, -1],
+        ];
+        for (const [dx, dy] of neighbours) {
+          if (grid[row + dy]?.[col + dx] === 1) wallAdj++;
+        }
+        if (wallAdj === 0) continue;
+        if (breaches.some((b) => Math.hypot(b.col - col, b.row - row) < 5)) continue;
+        candidates.push({ col, row, score: wallAdj + Math.abs(dc - 8) * 0.1 });
+      }
+    }
+    candidates.sort((a, b) => b.score - a.score || a.row - b.row || a.col - b.col);
+    const chosen: { col: number; row: number }[] = [];
+    for (const spacing of [6, 4, 2]) {
+      for (const c of candidates) {
+        if (chosen.length >= OUTBREAK_STATION_DEFS.length) break;
+        if (chosen.some((o) => Math.hypot(o.col - c.col, o.row - c.row) < spacing)) continue;
+        chosen.push(c);
+      }
+      if (chosen.length >= OUTBREAK_STATION_DEFS.length) break;
+    }
+    return OUTBREAK_STATION_DEFS.slice(0, chosen.length).map((def, i) => {
+      const pos = tileToWorldCenter(chosen[i].col, chosen[i].row);
+      return {
+        id: `station_${def.kind}`,
+        kind: def.kind,
+        col: chosen[i].col,
+        row: chosen[i].row,
+        x: pos.x,
+        y: pos.y,
+        cost: def.baseCost,
+        cooldown: 0,
+        maxCooldown: OUTBREAK_STATION_COOLDOWN_SEC,
+        uses: 0,
+        holdProgress: 0,
+      };
+    });
+  }
+
+  private prepareOutbreakRound(round: number): void {
+    const o = this.state.outbreak;
+    if (!o) return;
+    const config = this.state.config;
+    const type = outbreakRoundType(round);
+    const budget = outbreakRoundBudget(round, config.teamSize);
+    const queue: ZombieArchetype[] = [];
+    if (type === 'frenzy') {
+      for (let i = 0; i < budget; i++) queue.push('runner');
+    } else {
+      const spitters = round >= 3 ? Math.round(budget * 0.22) : 0;
+      const brutes = round >= 5 ? Math.max(1, Math.round(budget * 0.12)) : 0;
+      const runners = Math.max(2, budget - spitters - brutes);
+      const maxLen = Math.max(runners, spitters, brutes);
+      for (let i = 0; i < maxLen; i++) {
+        if (i < runners) queue.push('runner');
+        if (i < spitters) queue.push('spitter');
+        if (i < brutes) queue.push('brute');
+      }
+      if (type === 'boss') queue.push('boss');
+    }
+    for (let i = 0; i < this.outbreakBreachQueues.length; i++) {
+      this.outbreakBreachQueues[i].length = 0;
+    }
+    for (let i = 0; i < queue.length; i++) {
+      this.outbreakBreachQueues[i % this.outbreakBreachQueues.length].push(queue[i]);
+    }
+    for (let i = 0; i < o.breaches.length; i++) {
+      o.breaches[i].queued = this.outbreakBreachQueues[i].length;
+      o.breaches[i].tearProgress = 0;
+    }
+    o.round = round;
+    o.roundType = type;
+    o.roundTitle =
+      type === 'frenzy'
+        ? `ROUND ${round} — FRENZY`
+        : type === 'boss'
+          ? `ROUND ${round} — APEX BOSS`
+          : `ROUND ${round}`;
+    o.totalRoundZombies = queue.length;
+    o.zombiesRemaining = queue.length;
+    o.intermissionTimer = 0;
+    this.outbreakRoundActive = true;
+    this.state.redScore = round;
+
+    // Bled-out squad members return at the start of a round with half HP.
+    for (const b of this.state.brawlers) {
+      if (b.team !== 'blue' || b.isZombie || b.alive) continue;
+      this.respawnBrawler(b);
+      b.hp = Math.round(b.maxHp * OUTBREAK_RETURN_HP_FRACTION);
+      b.spawnShieldTimer = 2.0;
+      b.spawnProtectTimer = 2.0;
+    }
+    this.emitEvent({
+      type: type === 'normal' ? 'roundStart' : 'specialRound',
+      value: round,
+      label: o.roundTitle,
+    });
+  }
+
+  private spawnOutbreakZombie(archetype: ZombieArchetype, breach: BreachPointState): void {
+    const config = this.state.config;
+    const o = this.state.outbreak;
+    const round = o ? o.round : 1;
+    const diffScale =
+      config.difficulty === 'easy' ? 0.78 : config.difficulty === 'hard' ? 1.56 : 1.22;
+    const teamScale = config.teamSize === 1 ? 0.52 : config.teamSize === 2 ? 0.74 : 1.0;
+    const hpMult = outbreakHpMultiplier(round) * diffScale * teamScale;
+    const frenzy = o?.roundType === 'frenzy';
+    const x = Math.max(
+      TILE_SIZE,
+      Math.min(WORLD_WIDTH - TILE_SIZE, breach.x + (this.rng() - 0.5) * 20)
+    );
+    const y = Math.max(
+      TILE_SIZE,
+      Math.min(WORLD_HEIGHT - TILE_SIZE, breach.y + (this.rng() - 0.5) * 20)
+    );
+
+    let classId: ClassId = 'assassin';
+    let gadgetId: GadgetId = 'assassin_dashfrenzy';
+    let name = 'CYBER-RUNNER';
+    let hp = 1100;
+    let radius = BRAWLER_RADIUS * 0.9;
+    if (archetype === 'spitter') {
+      classId = 'medic';
+      gadgetId = 'medic_redgun';
+      name = 'TOXIC SPITTER';
+      hp = 1300;
+      radius = BRAWLER_RADIUS;
+    } else if (archetype === 'brute') {
+      classId = 'mech';
+      gadgetId = 'mech_taunt';
+      name = 'CORRUPTED BRUTE';
+      hp = 2750;
+      radius = BRAWLER_RADIUS * 1.08;
+    } else if (archetype === 'boss') {
+      classId = 'mech';
+      gadgetId = 'mech_taunt';
+      name = `APEX TITAN MK-${round}`;
+      hp = 5400;
+      radius = BRAWLER_RADIUS * 1.14;
+    }
+    hp = Math.round(hp * hpMult * (frenzy ? OUTBREAK_FRENZY_HP_MULT : 1));
+
+    const z = this.createZombieBrawler(archetype, name, classId, gadgetId, x, y, hp, radius);
+    if (frenzy) this.frenzyZombieIds.add(z.id);
+    if (archetype === 'boss') {
+      this.addScreenShake(0.45);
+      // fall through to the return below
+      this.emitEvent({
+        type: 'bossSpawn',
+        x,
+        y,
+        classId: 'mech',
+        team: 'red',
+        label: name,
+        brawlerId: z.id,
+      });
+    }
+    return z;
+  }
+
+  private awardSalvage(base: number, x: number, y: number): void {
+    const o = this.state.outbreak;
+    if (!o) return;
+    const amount = Math.round(base * (o.doubleSalvageTimer > 0 ? 2 : 1));
+    o.salvage += amount;
+    o.salvageEarned += amount;
+    this.emitEvent({ type: 'salvage', x, y, team: 'blue', value: amount });
+  }
+
+  private enterDowned(b: BrawlerState, attacker: BrawlerState): void {
+    b.downed = true;
+    b.hp = 0;
+    b.bleedoutTimer = OUTBREAK_BLEEDOUT_SEC;
+    b.vx = 0;
+    b.vy = 0;
+    b.dashTimer = 0;
+    b.stunTimer = 0;
+    b.shieldTimer = 0;
+    b.shieldHp = 0;
+    b.invisTimer = 0;
+    b.speedBuffTimer = 0;
+    b.overchargeTimer = 0;
+    b.burnTimer = 0;
+    b.poisonTimer = 0;
+    b.gadget.active = false;
+    b.gadget.activeTimer = 0;
+    b.reviveTargetId = null;
+    b.reviveProgress = 0;
+    b.visibleToEnemy = false;
+    b.lastDamagedBy = attacker.id;
+    const o = this.state.outbreak;
+    if (o) o.downsThisRun += 1;
+    const buf = this.inputBuffers.get(b.id);
+    if (buf) resetInputBuffer(buf);
+    this.killThisStep = true;
+    this.lastKillX = b.x;
+    this.lastKillY = b.y;
+    this.spawnParticles(b.x, b.y, 14, '#f43f5e', 'ring', 170, 9, 0.4);
+    this.spawnPopup(b.x, b.y - 30, 'DOWN!', 0, 'status', '#f43f5e');
+    this.emitEvent({
+      type: 'downed',
+      x: b.x,
+      y: b.y,
+      team: b.team,
+      classId: b.classId,
+      brawlerId: b.id,
+      label: `${b.name} IS DOWN`,
+    });
+  }
+
+  private reviveBrawler(b: BrawlerState, hpFraction: number, label: string): void {
+    b.downed = false;
+    b.alive = true;
+    b.hp = Math.max(1, Math.round(b.maxHp * hpFraction));
+    b.bleedoutTimer = 0;
+    b.stunTimer = 0;
+    b.burnTimer = 0;
+    b.poisonTimer = 0;
+    b.spawnShieldTimer = 2.0;
+    b.spawnProtectTimer = 2.0;
+    b.vx = 0;
+    b.vy = 0;
+    const o = this.state.outbreak;
+    if (o) o.revivesThisRun += 1;
+    this.spawnParticles(b.x, b.y, 18, '#22f59a', 'ring', 190, 9, 0.4);
+    this.spawnPopup(b.x, b.y - 30, label, 0, 'status', '#22f59a');
+    this.emitEvent({
+      type: 'revived',
+      x: b.x,
+      y: b.y,
+      team: b.team,
+      classId: b.classId,
+      brawlerId: b.id,
+      label,
+    });
+  }
+
+  private spawnOutbreakDrop(x: number, y: number, kind: SurgeKind): void {
+    const o = this.state.outbreak;
+    if (!o || o.supplyDrops.length >= OUTBREAK_MAX_DROPS) return;
+    o.supplyDrops.push({
+      id: this.nextEntityId('surge'),
+      kind,
+      x,
+      y,
+      radius: 22,
+      active: true,
+      bobPhase: this.rng() * Math.PI * 2,
+      ttl: OUTBREAK_DROP_TTL_SEC,
+    });
+  }
+
+  private applySurge(picker: BrawlerState, d: SupplyDropState): void {
+    const o = this.state.outbreak;
+    if (!o) return;
+    const kind = d.kind as SurgeKind;
+    let label = 'SURGE';
+    if (kind === 'full_charge') {
+      picker.superCharge = 1;
+      picker.gadget.cooldown = 0;
+      if (picker.gadgetId === 'hunter_mines') picker.gadget.charges = 3;
+      picker.ammo = picker.maxAmmo;
+      label = 'FULL CHARGE';
+    } else if (kind === 'double_salvage') {
+      o.doubleSalvageTimer = OUTBREAK_DOUBLE_SALVAGE_SEC;
+      label = 'DOUBLE SALVAGE';
+    } else if (kind === 'overclock') {
+      o.overclockTimer = OUTBREAK_OVERCLOCK_SEC;
+      label = 'OVERCLOCK';
+    } else if (kind === 'emp') {
+      label = 'EMP';
+      const victims = this.state.brawlers.filter(
+        (b) => b.isZombie && b.alive && b.zombieArchetype !== 'boss'
+      );
+      this.suppressSurgeCount = true;
+      for (const z of victims) this.applyDamage(z, z.hp + 1, picker, false);
+      this.suppressSurgeCount = false;
+      this.addScreenShake(0.5);
+      this.emitEvent({ type: 'emp', x: picker.x, y: picker.y, team: 'blue', brawlerId: picker.id, label });
+    }
+    picker.objectiveScore += 20;
+    this.spawnParticles(d.x, d.y, 20, '#38bdf8', 'ring', 210, 9, 0.4);
+    this.spawnPopup(picker.x, picker.y - 28, label, 0, 'status', '#38bdf8');
+    this.emitEvent({
+      type: 'surge',
+      x: d.x,
+      y: d.y,
+      team: 'blue',
+      classId: picker.classId,
+      brawlerId: picker.id,
+      label,
+    });
+  }
+
+  private buyOutbreakStation(buyer: BrawlerState, s: OutbreakStationState): void {
+    const o = this.state.outbreak;
+    if (!o) return;
+    const def = OUTBREAK_STATION_DEFS.find((d) => d.kind === s.kind);
+    const fail = (why: string): void => {
+      this.spawnPopup(buyer.x, buyer.y - 30, why, 0, 'status', '#f43f5e');
+      this.emitEvent({ type: 'buyFail', x: s.x, y: s.y, team: 'blue', brawlerId: buyer.id, label: why });
+    };
+    if (s.cooldown > 0) {
+      fail('RECHARGING');
+      return;
+    }
+    if (o.salvage < s.cost) {
+      fail('NOT ENOUGH SALVAGE');
+      return;
+    }
+    const rig = RIG_MOD_BY_STATION[s.kind];
+    if (rig) {
+      if (buyer.rigMods.includes(rig)) {
+        fail('ALREADY INSTALLED');
+        return;
+      }
+      if (buyer.rigMods.length >= OUTBREAK_MAX_RIG_MODS) {
+        fail('RIG SLOTS FULL');
+        return;
+      }
+    }
+
+    o.salvage -= s.cost;
+    s.cooldown = s.maxCooldown;
+    s.uses += 1;
+    if (s.kind === 'blind_cache') {
+      const fresh = HORDE_AUGMENT_ORDER.filter((id) => !buyer.hordeAugments.includes(id));
+      const src = fresh.length > 0 ? fresh : HORDE_AUGMENT_ORDER;
+      const id = src[Math.floor(this.rng() * src.length)];
+      this.applyAugmentToBrawler(buyer, id);
+      s.cost = Math.min(OUTBREAK_CACHE_COST_CAP, s.cost + OUTBREAK_CACHE_COST_STEP);
+    } else if (s.kind === 'rig_plating') {
+      buyer.rigMods.push('plating');
+      buyer.maxHp = Math.round(buyer.maxHp * 1.35);
+      buyer.hp = buyer.maxHp;
+    } else if (s.kind === 'rig_coil') {
+      buyer.rigMods.push('coil');
+    } else if (s.kind === 'rig_secondwind') {
+      buyer.rigMods.push('secondwind');
+      buyer.secondWindCharges = 1;
+    } else if (s.kind === 'charge') {
+      buyer.superCharge = 1;
+      buyer.gadget.cooldown = 0;
+      if (buyer.gadgetId === 'hunter_mines') buyer.gadget.charges = 3;
+      buyer.ammo = buyer.maxAmmo;
+    } else if (s.kind === 'stim') {
+      this.applyHeal(buyer, Math.round(buyer.maxHp * 0.5), buyer, false);
+    }
+    this.spawnParticles(s.x, s.y, 18, '#22e6ff', 'ring', 190, 9, 0.4);
+    this.spawnPopup(buyer.x, buyer.y - 34, def ? def.label : 'PURCHASED', 0, 'status', '#22e6ff');
+    this.emitEvent({
+      type: 'buy',
+      x: s.x,
+      y: s.y,
+      team: 'blue',
+      classId: buyer.classId,
+      brawlerId: buyer.id,
+      label: def ? def.label : s.kind,
+      value: s.cost,
+    });
+  }
+
+  private repairOutbreakBreach(by: BrawlerState, br: BreachPointState): void {
+    const o = this.state.outbreak;
+    if (!o || br.planks >= br.maxPlanks) return;
+    if (o.salvage < OUTBREAK_REPAIR_COST) {
+      if (by.isPlayer) {
+        this.spawnPopup(by.x, by.y - 30, 'NOT ENOUGH SALVAGE', 0, 'status', '#f43f5e');
+        this.emitEvent({ type: 'buyFail', x: br.x, y: br.y, team: 'blue', brawlerId: by.id, label: 'NOT ENOUGH SALVAGE' });
+      }
+      return;
+    }
+    o.salvage -= OUTBREAK_REPAIR_COST;
+    br.planks += 1;
+    br.tearProgress = 0;
+    br.pulse = 1;
+    this.spawnParticles(br.x, br.y, 8, '#fde047', 'spark', 140, 6, 0.3);
+    this.emitEvent({ type: 'breachRepair', x: br.x, y: br.y, team: 'blue', brawlerId: by.id, value: br.planks });
+  }
+
+  private updateOutbreakDowned(dt: number): void {
+    const o = this.state.outbreak;
+    if (!o) return;
+    const brawlers = this.state.brawlers;
+    const rangeSq = (OUTBREAK_REVIVE_RANGE_TILES * TILE_SIZE) ** 2;
+
+    for (const b of brawlers) {
+      if (b.reviveTargetId === null) continue;
+      const target = this.brawlerById.get(b.reviveTargetId);
+      if (!target || !target.downed || !b.alive || b.downed) {
+        b.reviveTargetId = null;
+        b.reviveProgress = 0;
+      }
+    }
+
+    for (const d of brawlers) {
+      if (d.team !== 'blue' || d.isZombie || !d.downed) continue;
+      if (this.secondWindTimers.has(d.id)) continue;
+      d.bleedoutTimer -= dt;
+
+      let reviver: BrawlerState | null = null;
+      for (const r of brawlers) {
+        if (r.team !== 'blue' || r.isZombie || !r.alive || r.downed || r.id === d.id) continue;
+        if (r.reviveTargetId !== null && r.reviveTargetId !== d.id) continue;
+        const dx = r.x - d.x;
+        const dy = r.y - d.y;
+        if (dx * dx + dy * dy <= rangeSq) {
+          reviver = r;
+          break;
+        }
+      }
+      if (reviver) {
+        if (reviver.reviveTargetId !== d.id) {
+          reviver.reviveTargetId = d.id;
+          reviver.reviveProgress = 0;
+        }
+        reviver.reviveProgress = Math.min(1, reviver.reviveProgress + dt / OUTBREAK_REVIVE_SEC);
+        if (reviver.reviveProgress >= 1) {
+          reviver.reviveTargetId = null;
+          reviver.reviveProgress = 0;
+          this.reviveBrawler(d, OUTBREAK_REVIVE_HP_FRACTION, 'REVIVED');
+        }
+      }
+
+      if (d.downed && d.bleedoutTimer <= 0) {
+        d.downed = false;
+        d.alive = false;
+        d.deaths += 1;
+        d.vx = 0;
+        d.vy = 0;
+        d.visibleToEnemy = false;
+        d.respawnTimer = 0;
+        this.emitEvent({
+          type: 'bleedout',
+          x: d.x,
+          y: d.y,
+          team: d.team,
+          classId: d.classId,
+          brawlerId: d.id,
+          label: `${d.name} BLED OUT`,
+        });
+      }
+    }
+  }
+
+  private updateOutbreakInteraction(dt: number): void {
+    const o = this.state.outbreak;
+    if (!o) return;
+    o.prompt = null;
+    const stationRangeSq = (OUTBREAK_STATION_RANGE_TILES * TILE_SIZE) ** 2;
+    const repairRangeSq = (OUTBREAK_REPAIR_RANGE_TILES * TILE_SIZE) ** 2;
+
+    for (const b of this.state.brawlers) {
+      if (b.team !== 'blue' || b.isZombie || !b.alive || b.downed) continue;
+      const input = b.isPlayer ? this.pendingPlayerInput : this.botInputs.get(b.id);
+      const holding =
+        Boolean(input && input.interactPressed) &&
+        b.reviveTargetId === null &&
+        b.stunTimer <= 0;
+
+      let breach: BreachPointState | null = null;
+      let breachDSq = repairRangeSq;
+      for (const br of o.breaches) {
+        if (br.planks >= br.maxPlanks) continue;
+        const dx = br.x - b.x;
+        const dy = br.y - b.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq <= breachDSq) {
+          breachDSq = dSq;
+          breach = br;
+        }
+      }
+
+      let station: OutbreakStationState | null = null;
+      let stationDSq = stationRangeSq;
+      if (b.isPlayer) {
+        for (const s of o.stations) {
+          const dx = s.x - b.x;
+          const dy = s.y - b.y;
+          const dSq = dx * dx + dy * dy;
+          if (dSq <= stationDSq) {
+            stationDSq = dSq;
+            station = s;
+          }
+        }
+      }
+
+      const target = station ?? breach;
+      const hold = this.outbreakHold.get(b.id);
+      let progress = hold && target && hold.targetId === target.id ? hold.progress : 0;
+
+      if (target && holding) {
+        const needed = station ? OUTBREAK_STATION_HOLD_SEC : OUTBREAK_REPAIR_SEC;
+        progress += dt / needed;
+        if (progress >= 1) {
+          progress = 0;
+          this.outbreakHold.delete(b.id);
+          if (station) this.buyOutbreakStation(b, station);
+          else if (breach) this.repairOutbreakBreach(b, breach);
+        } else {
+          this.outbreakHold.set(b.id, { targetId: target.id, progress });
+        }
+      } else {
+        progress = 0;
+        if (hold) this.outbreakHold.delete(b.id);
+      }
+
+      if (b.isPlayer && target) {
+        if (station) {
+          const def = OUTBREAK_STATION_DEFS.find((d) => d.kind === station.kind);
+          o.prompt = {
+            kind: 'station',
+            targetId: station.id,
+            label: def ? def.label : station.kind,
+            cost: station.cost,
+            affordable: o.salvage >= station.cost && station.cooldown <= 0,
+            progress,
+            detail: station.cooldown > 0 ? `Recharging ${Math.ceil(station.cooldown)}s` : def ? def.detail : '',
+          };
+        } else if (breach) {
+          o.prompt = {
+            kind: 'repair',
+            targetId: breach.id,
+            label: 'REPAIR BARRICADE',
+            cost: OUTBREAK_REPAIR_COST,
+            affordable: o.salvage >= OUTBREAK_REPAIR_COST,
+            progress,
+            detail: `${breach.planks}/${breach.maxPlanks} planks`,
+          };
+        }
+      }
+    }
+
+    for (const s of o.stations) s.holdProgress = 0;
+    const player = this.brawlerById.get('player');
+    const ph = player ? this.outbreakHold.get(player.id) : undefined;
+    if (ph) {
+      const s = o.stations.find((x) => x.id === ph.targetId);
+      if (s) s.holdProgress = ph.progress;
+    }
+  }
+
+  private updateOutbreakDrops(dt: number): void {
+    const o = this.state.outbreak;
+    if (!o) return;
+    const drops = o.supplyDrops;
+    const pickupR = BRAWLER_RADIUS + 18;
+    const pickupRSq = pickupR * pickupR;
+    for (let i = drops.length - 1; i >= 0; i--) {
+      const d = drops[i];
+      d.bobPhase += dt * 4.5;
+      d.ttl -= dt;
+      if (!d.active || d.ttl <= 0) {
+        drops.splice(i, 1);
+        continue;
+      }
+      let picker: BrawlerState | null = null;
+      let best = pickupRSq;
+      for (const b of this.state.brawlers) {
+        if (b.team !== 'blue' || b.isZombie || !b.alive || b.downed || b.jumpAirTimer > 0) continue;
+        const dx = b.x - d.x;
+        const dy = b.y - d.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq <= best) {
+          best = dSq;
+          picker = b;
+        }
+      }
+      if (picker) {
+        drops.splice(i, 1);
+        this.applySurge(picker, d);
+      }
+    }
+  }
+
+  private updateOutbreakBreaches(dt: number, liveZombies: number): number {
+    const o = this.state.outbreak;
+    if (!o) return liveZombies;
+    const maxAlive = outbreakMaxAlive(o.round);
+    let alive = liveZombies;
+    for (let i = 0; i < o.breaches.length; i++) {
+      const br = o.breaches[i];
+      const queue = this.outbreakBreachQueues[i];
+      br.queued = queue.length;
+      br.pulse = Math.max(0, br.pulse - dt * 2.5);
+      if (queue.length === 0) {
+        br.tearProgress = 0;
+        continue;
+      }
+      if (br.planks > 0) {
+        const attackers = Math.min(3, queue.length);
+        br.tearProgress += (dt * attackers) / OUTBREAK_TEAR_SEC;
+        if (br.tearProgress >= 1) {
+          br.tearProgress = 0;
+          br.planks -= 1;
+          br.pulse = 1;
+          this.spawnParticles(br.x, br.y, 10, '#f97316', 'square', 160, 7, 0.32);
+          this.emitEvent({ type: 'breachTear', x: br.x, y: br.y, team: 'red', value: br.planks });
+          if (br.planks === 0) {
+            this.emitEvent({ type: 'breachOpen', x: br.x, y: br.y, team: 'red', label: 'BREACH OPEN' });
+          }
+        }
+        continue;
+      }
+      if (alive >= maxAlive) continue;
+      br.spawnCooldown -= dt;
+      if (br.spawnCooldown > 0) continue;
+      const arch = queue.shift()!;
+      this.spawnOutbreakZombie(arch, br);
+      alive++;
+      br.spawnCooldown = arch === 'boss' ? OUTBREAK_BOSS_SPAWN_SEC : OUTBREAK_BREACH_SPAWN_SEC;
+      br.pulse = 1;
+    }
+    return alive;
+  }
+
+  private updateOutbreak(dt: number): void {
+    const o = this.state.outbreak;
+    if (!o || this.state.config.mode !== 'outbreak' || this.state.phase !== 'playing') return;
+    const brawlers = this.state.brawlers;
+
+    for (let i = brawlers.length - 1; i >= 0; i--) {
+      const b = brawlers[i];
+      if (b.isZombie && !b.alive) {
+        brawlers.splice(i, 1);
+        this.brawlerById.delete(b.id);
+        this.spawnIndexById.delete(b.id);
+        this.inputBuffers.delete(b.id);
+        this.recentDamagers.delete(b.id);
+        this.frenzyZombieIds.delete(b.id);
+      }
+    }
+
+    o.doubleSalvageTimer = Math.max(0, o.doubleSalvageTimer - dt);
+    o.overclockTimer = Math.max(0, o.overclockTimer - dt);
+    for (const s of o.stations) s.cooldown = Math.max(0, s.cooldown - dt);
+
+    // Mech Bastion Protocol (same squad perk as Cyber Horde).
+    this.mechBastionTimer -= dt;
+    if (this.mechBastionTimer <= 0) {
+      this.mechBastionTimer = 6.0;
+      for (const m of brawlers) {
+        if (!m.alive || m.isZombie || m.team !== 'blue' || m.classId !== 'mech') continue;
+        const near = this.spatialGrid.queryRadius(m.x, m.y, 5.5 * TILE_SIZE);
+        for (const ally of near) {
+          if (!ally.alive || ally.team !== 'blue' || ally.isZombie) continue;
+          ally.shieldHp = Math.min(2200, ally.shieldHp + 350);
+          ally.shieldTimer = Math.max(ally.shieldTimer, 3.5);
+          this.spawnPopup(ally.x, ally.y - 24, '+350 SHIELD', 350, 'shield', '#38bdf8');
+        }
+        this.spawnParticles(m.x, m.y, 12, '#38bdf8', 'ring', 170, 9, 0.35);
+      }
+    }
+
+    for (const [id, remaining] of this.secondWindTimers) {
+      const b = this.brawlerById.get(id);
+      if (!b) {
+        this.secondWindTimers.delete(id);
+        continue;
+      }
+      const next = remaining - dt;
+      if (next > 0) {
+        this.secondWindTimers.set(id, next);
+        continue;
+      }
+      this.secondWindTimers.delete(id);
+      this.reviveBrawler(b, OUTBREAK_SECOND_WIND_HP_FRACTION, 'SECOND WIND');
+    }
+
+    this.updateOutbreakDowned(dt);
+    this.updateOutbreakInteraction(dt);
+    this.updateOutbreakDrops(dt);
+
+    if (!this.outbreakRoundActive) {
+      o.intermissionTimer = Math.max(0, o.intermissionTimer - dt);
+      if (o.intermissionTimer <= 0) this.prepareOutbreakRound(o.round + 1);
+      this.state.blueScore = o.salvage;
+      this.state.redScore = o.round;
+      return;
+    }
+
+    let liveZombies = 0;
+    for (const b of brawlers) {
+      if (b.isZombie && b.alive) liveZombies++;
+    }
+    liveZombies = this.updateOutbreakBreaches(dt, liveZombies);
+    let queued = 0;
+    for (const q of this.outbreakBreachQueues) queued += q.length;
+    o.zombiesRemaining = liveZombies + queued;
+    this.state.blueScore = o.salvage;
+    this.state.redScore = o.round;
+
+    if (o.zombiesRemaining <= 0) {
+      this.outbreakRoundActive = false;
+      o.intermissionTimer = OUTBREAK_INTERMISSION_SEC;
+      this.emitEvent({ type: 'roundClear', value: o.round, label: `ROUND ${o.round} CLEARED` });
+      if (o.roundType === 'frenzy') {
+        const c = tileToWorldCenter(CENTRAL_CORE_TILE.x, CENTRAL_CORE_TILE.y);
+        this.spawnOutbreakDrop(c.x, c.y, 'full_charge');
+      }
+      // Bot squadmates get a free Rig Mod every fifth round so they keep pace with the player.
+      if (o.round % 5 === 0) {
+        const order: RigModId[] = ['plating', 'coil'];
+        for (const b of brawlers) {
+          if (b.isPlayer || b.isZombie || b.team !== 'blue') continue;
+          const next = order.find((m) => !b.rigMods.includes(m));
+          if (!next || b.rigMods.length >= OUTBREAK_MAX_RIG_MODS) continue;
+          b.rigMods.push(next);
+          if (next === 'plating') {
+            b.maxHp = Math.round(b.maxHp * 1.35);
+            b.hp = Math.min(b.maxHp, b.hp + Math.round(b.maxHp * 0.35));
+          }
+        }
+      }
+    }
+  }
+
+  /** Starts the next Dead Circuit round immediately during an intermission. */
+  public skipOutbreakIntermission(): boolean {
+    const o = this.state.outbreak;
+    if (
+      !o ||
+      this.state.config.mode !== 'outbreak' ||
+      this.state.phase !== 'playing' ||
+      this.outbreakRoundActive
+    ) {
+      return false;
+    }
+    o.intermissionTimer = 0;
+    return true;
+  }
+
+  /** Moves AI callouts into the event stream and the six-entry snapshot ring buffer. */
+  private drainCallouts(): void {
+    const pending = this.state.pendingCallouts;
+    if (pending.length === 0) return;
+    for (const c of pending) {
+      if (!c || typeof c.text !== 'string' || c.text.length === 0) continue;
+      this.calloutRing.push(c);
+      if (this.calloutRing.length > 6) this.calloutRing.shift();
+      this.emitEvent({
+        type: 'callout',
+        x: c.x,
+        y: c.y,
+        team: c.team,
+        brawlerId: c.brawlerId,
+        label: c.text,
+      });
+    }
+    pending.length = 0;
+  }
+
+  /** FNV-1a hash of the authoritative state. Equal states hash equal; used by replay tests. */
+  public getStateHash(): number {
+    const st = this.state;
+    let h = 0x811c9dc5;
+    h = fnvMixNumber(h, phaseIndex(st.phase));
+    h = fnvMixNumber(h, st.elapsed);
+    h = fnvMixNumber(h, st.blueScore);
+    h = fnvMixNumber(h, st.redScore);
+    h = fnvMixNumber(h, this.rngState);
+    h = fnvMixNumber(h, st.brawlers.length);
+    for (const b of st.brawlers) {
+      h = fnvMixNumber(h, b.x);
+      h = fnvMixNumber(h, b.y);
+      h = fnvMixNumber(h, b.hp);
+      h = fnvMixNumber(h, b.ammo);
+      h = fnvMixNumber(h, b.superCharge);
+      h = fnvMixNumber(h, b.fireCooldown);
+      h = fnvMixNumber(h, b.alive ? 1 : 0);
+      h = fnvMixNumber(h, b.downed ? 1 : 0);
+    }
+    h = fnvMixNumber(h, st.projectiles.length);
+    for (const p of st.projectiles) {
+      h = fnvMixNumber(h, p.x);
+      h = fnvMixNumber(h, p.y);
+    }
+    h = fnvMixNumber(h, st.zones.length);
+    for (const z of st.zones) {
+      h = fnvMixNumber(h, z.x);
+      h = fnvMixNumber(h, z.y);
+      h = fnvMixNumber(h, z.elapsed);
+    }
+    const o = st.outbreak;
+    if (o) {
+      h = fnvMixNumber(h, o.round);
+      h = fnvMixNumber(h, o.salvage);
+      h = fnvMixNumber(h, o.zombiesRemaining);
+    }
+    return h >>> 0;
   }
 
   private pickHordeAugmentChoices(): HordeAugmentId[] {
@@ -3712,6 +4610,28 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       return;
     }
 
+    // Dead Circuit: endless survival ends only on a squad wipe (or the safety clock).
+    if (this.state.config.mode === 'outbreak') {
+      const o = this.state.outbreak;
+      let standing = 0;
+      for (let i = 0; i < this.state.brawlers.length; i++) {
+        const b = this.state.brawlers[i];
+        if (b.team !== 'blue' || b.isZombie) continue;
+        if ((b.alive && !b.downed) || this.secondWindTimers.has(b.id)) standing++;
+      }
+      const round = o?.round ?? 1;
+      if (standing === 0) {
+        if (o) o.squadWiped = true;
+        this.emitEvent({ type: 'squadWipe', label: `SQUAD WIPED ON ROUND ${round}` });
+        this.finishMatch('red', `Squad wiped on Round ${round}`);
+        return;
+      }
+      if (this.state.matchTimeRemaining <= 0) {
+        this.finishMatch('draw', `Run ended after ${round} rounds`);
+      }
+      return;
+    }
+
     // Horde PvE Cyber-Zombies mode
     if (this.state.config.mode === 'horde') {
       let blueAlive = 0;
@@ -3756,6 +4676,15 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.state.winner = winner;
     this.state.endReason = reason;
     this.state.hitStopTimer = 0;
+    if (this.killThisStep && !this.finalKillEmitted) {
+      this.finalKillEmitted = true;
+      this.emitEvent({
+        type: 'finalKill',
+        x: this.lastKillX,
+        y: this.lastKillY,
+        team: winner === 'draw' ? undefined : winner,
+      });
+    }
     this.refreshMatchStats();
     this.emitEvent({
       type: winner === 'blue' ? 'victory' : 'defeat',
@@ -3950,6 +4879,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   ): { dealt: number; killed: boolean } {
     if (
       !target.alive ||
+      target.downed ||
       !Number.isFinite(rawAmount) ||
       rawAmount <= 0 ||
       target.jumpAirTimer > 0
@@ -3968,7 +4898,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     }
     // Horde PvE Augments & Jester Jackpot Rig
     let jackpotCrit = false;
-    if (this.state.config.mode === 'horde' && !attacker.isZombie && target.isZombie) {
+    if (isPveMode(this.state.config.mode) && !attacker.isZombie && target.isZombie) {
       const ovc = countAugment(attacker, 'overclock');
       if (ovc > 0) amount *= 1 + 0.18 * ovc;
       if (isSuper) {
@@ -4003,6 +4933,11 @@ export class Simulation implements ISimulationEngine, AbilityContext {
               ? 0.56
               : 0.48;
       amount *= archMult * diffScale * teamDmgScale;
+    }
+    // Dead Circuit Surge: Overclock doubles damage against zombies.
+    const outbreakNow = this.state.outbreak;
+    if (outbreakNow && outbreakNow.overclockTimer > 0 && !attacker.isZombie && target.isZombie) {
+      amount *= 2;
     }
     amount = Math.round(amount);
     if (amount <= 0) {
@@ -4060,6 +4995,15 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     const hpDamage = Math.min(target.hp, remaining);
     target.hp = Math.max(0, target.hp - hpDamage);
     const totalDealt = Math.round(hpDamage + absorbed);
+    if (
+      outbreakNow &&
+      !attacker.isZombie &&
+      attacker.team === 'blue' &&
+      target.isZombie &&
+      totalDealt > 0
+    ) {
+      this.awardSalvage(OUTBREAK_HIT_SALVAGE, target.x, target.y);
+    }
 
     target.outOfCombatTimer = 0;
     target.isRegenerating = false;
@@ -4248,6 +5192,17 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         return { dealt: totalDealt, killed: false };
       }
 
+      // Dead Circuit: squad members go down instead of dying, so a teammate can revive them.
+      if (this.state.config.mode === 'outbreak' && !target.isZombie) {
+        if (target.secondWindCharges > 0) {
+          target.secondWindCharges -= 1;
+          target.rigMods = target.rigMods.filter((m) => m !== 'secondwind');
+          this.secondWindTimers.set(target.id, OUTBREAK_SECOND_WIND_SEC);
+        }
+        this.enterDowned(target, attacker);
+        return { dealt: totalDealt, killed: false };
+      }
+
       this.handleBrawlerDeath(target, attacker);
       return { dealt: totalDealt, killed: true };
     }
@@ -4397,6 +5352,36 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           pickupDelay: 0.45,
           bobPhase: Math.random() * Math.PI * 2,
         });
+      }
+    }
+
+    this.killThisStep = true;
+    this.lastKillX = victim.x;
+    this.lastKillY = victim.y;
+
+    // Dead Circuit: Salvage for the kill and Surge-drop progress.
+    if (this.state.config.mode === 'outbreak' && victim.isZombie) {
+      const o = this.state.outbreak;
+      if (o) {
+        const base =
+          victim.zombieArchetype === 'boss'
+            ? OUTBREAK_BOSS_SALVAGE
+            : victim.zombieArchetype === 'brute'
+              ? OUTBREAK_BRUTE_SALVAGE
+              : OUTBREAK_KILL_SALVAGE;
+        this.awardSalvage(base, victim.x, victim.y);
+        if (!this.suppressSurgeCount) {
+          o.killsSinceSurge += 1;
+          const isBoss = victim.zombieArchetype === 'boss';
+          const due = o.killsSinceSurge >= OUTBREAK_SURGE_EVERY_KILLS && this.rng() < 0.5;
+          if (isBoss || due || o.killsSinceSurge >= o.surgePityAt) {
+            o.killsSinceSurge = 0;
+            const kind: SurgeKind = isBoss
+              ? 'full_charge'
+              : OUTBREAK_SURGE_KINDS[Math.floor(this.rng() * OUTBREAK_SURGE_KINDS.length)];
+            this.spawnOutbreakDrop(victim.x, victim.y, kind);
+          }
+        }
       }
     }
 
@@ -4975,6 +5960,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       overchargeNodes: this.state.overchargeNodes,
       controlZone: this.state.controlZone,
       horde: this.state.horde,
+      outbreak: this.state.outbreak,
+      callouts: this.calloutRing,
       popups: this.state.popups,
       particles: this.state.particles,
       killFeed: this.state.killFeed,
@@ -5010,6 +5997,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     s.overchargeNodes = this.state.overchargeNodes;
     s.controlZone = this.state.controlZone;
     s.horde = this.state.horde;
+    s.outbreak = this.state.outbreak;
+    s.callouts = this.calloutRing;
     s.popups = this.state.popups;
     s.particles = this.state.particles;
     s.killFeed = this.state.killFeed;

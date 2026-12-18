@@ -95,6 +95,8 @@ export interface OutbreakState {
   salvageEarned: number;
   breaches: BreachPointState[];
   stations: OutbreakStationState[];
+  /** Surge pickups lying on the arena floor. */
+  supplyDrops: SupplyDropState[];
   doubleSalvageTimer: number;
   overclockTimer: number;
   killsSinceSurge: number;
