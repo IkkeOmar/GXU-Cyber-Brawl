@@ -10,8 +10,113 @@ export type ClassId =
 
 export type TeamId = 'blue' | 'red';
 export type MapId = 'cavern' | 'void' | 'foundry' | 'nexus';
-export type GameMode = 'core_grab' | 'bounty' | 'control' | 'horde';
+export type GameMode = 'core_grab' | 'bounty' | 'control' | 'horde' | 'outbreak';
+/** True for the two co-op PvE modes (Cyber Horde mission + Dead Circuit rounds). */
+export type PveMode = 'horde' | 'outbreak';
+
+export const PVE_MODES: readonly PveMode[] = ['horde', 'outbreak'];
+
+export function isPveMode(mode: GameMode): mode is PveMode {
+  return mode === 'horde' || mode === 'outbreak';
+}
 export type ZombieArchetype = 'runner' | 'spitter' | 'brute' | 'boss';
+
+/** Dead Circuit (outbreak) round-based zombies: persistent squad upgrades bought with Salvage. */
+export type RigModId = 'plating' | 'coil' | 'secondwind';
+
+/** Dead Circuit power-up drops. */
+export type SurgeKind = 'full_charge' | 'double_salvage' | 'emp' | 'overclock';
+
+export type OutbreakStationKind =
+  | 'blind_cache'
+  | 'rig_plating'
+  | 'rig_coil'
+  | 'rig_secondwind'
+  | 'charge'
+  | 'stim';
+
+export type OutbreakRoundType = 'normal' | 'frenzy' | 'boss';
+
+/** A barricaded entry point zombies tear through in Dead Circuit. */
+export interface BreachPointState {
+  id: string;
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  planks: number;
+  maxPlanks: number;
+  /** 0..1 progress of the plank currently being torn down. */
+  tearProgress: number;
+  /** Zombies waiting behind this breach (not yet in the arena). */
+  queued: number;
+  /** Seconds until the next queued zombie enters once the breach is open. */
+  spawnCooldown: number;
+  /** Decaying 0..1 pulse when a zombie enters or a plank breaks (VFX). */
+  pulse: number;
+}
+
+export interface OutbreakStationState {
+  id: string;
+  kind: OutbreakStationKind;
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  cost: number;
+  cooldown: number;
+  maxCooldown: number;
+  uses: number;
+  /** 0..1 hold-to-buy progress for the local player. */
+  holdProgress: number;
+}
+
+/** What the local player can buy right now (station or barricade repair). */
+export interface OutbreakPrompt {
+  kind: 'station' | 'repair';
+  targetId: string;
+  label: string;
+  cost: number;
+  affordable: boolean;
+  /** 0..1 hold progress. */
+  progress: number;
+  detail: string;
+}
+
+export interface OutbreakState {
+  round: number;
+  roundType: OutbreakRoundType;
+  roundTitle: string;
+  intermissionTimer: number;
+  zombiesRemaining: number;
+  totalRoundZombies: number;
+  /** Squad-shared currency. */
+  salvage: number;
+  salvageEarned: number;
+  breaches: BreachPointState[];
+  stations: OutbreakStationState[];
+  doubleSalvageTimer: number;
+  overclockTimer: number;
+  killsSinceSurge: number;
+  surgePityAt: number;
+  prompt: OutbreakPrompt | null;
+  squadWiped: boolean;
+  downsThisRun: number;
+  revivesThisRun: number;
+}
+
+/** Short teammate-bot comms line, surfaced in the HUD. */
+export interface BotCallout {
+  id: string;
+  brawlerId: string;
+  brawlerName: string;
+  team: TeamId;
+  kind: 'enemy' | 'assist' | 'revive' | 'objective' | 'danger' | 'status';
+  text: string;
+  x: number;
+  y: number;
+  timestamp: number;
+}
 export type BotDifficulty = 'easy' | 'normal' | 'hard';
 export type BotComp = 'balanced' | 'random';
 export type TeamSize = 1 | 2 | 3;
@@ -283,6 +388,18 @@ export interface BrawlerState {
   dashVy?: number;
   revealedTimer?: number;
   lastDamagedBy?: string | null;
+  /** Dead Circuit: downed and waiting for a teammate revive. */
+  downed: boolean;
+  /** Seconds left before a downed brawler bleeds out (Dead Circuit). */
+  bleedoutTimer: number;
+  /** 0..1 progress of an in-progress revive performed BY this brawler. */
+  reviveProgress: number;
+  /** Id of the downed brawler this brawler is reviving, or null. */
+  reviveTargetId: string | null;
+  /** Dead Circuit rig mods owned. */
+  rigMods: RigModId[];
+  /** Remaining Second Wind self-revives. */
+  secondWindCharges: number;
 }
 
 export type ProjectileKind =
@@ -447,6 +564,8 @@ export interface MatchConfig {
   playerName?: string;
   /** Endless Overdrive mode for Cyber Horde (continues infinitely into Wave 6+). */
   hordeEndless?: boolean;
+  /** Seed for the simulation RNG. Omit for a time-based seed; set for deterministic replays/tests. */
+  seed?: number;
 }
 
 export type MatchPhase = 'lobby' | 'countdown' | 'playing' | 'gameover';
@@ -542,7 +661,7 @@ export interface ControlZoneState {
   redCount: number;
 }
 
-export type SupplyDropKind = 'medkit' | 'overcharge';
+export type SupplyDropKind = 'medkit' | 'overcharge' | SurgeKind;
 
 export interface SupplyDropState {
   id: string;
@@ -604,6 +723,8 @@ export interface SettingsState {
   graphicsQuality: GraphicsQuality;
   screenShakeScale: number; // 0..1.5
   showMinimap: boolean;
+  /** Announcer voice lines on/off. */
+  announcer: boolean;
 }
 
 export const SETTINGS_STORAGE_KEY = 'gxu_cyber_brawl_settings_v1';
@@ -616,6 +737,7 @@ export const DEFAULT_SETTINGS: SettingsState = {
   graphicsQuality: 'high',
   screenShakeScale: 1.0,
   showMinimap: true,
+  announcer: true,
 };
 
 export interface MatchState {
@@ -643,6 +765,9 @@ export interface MatchState {
   overchargeNodes: OverchargeNodeState[];
   controlZone: ControlZoneState | null;
   horde: HordeState | null;
+  outbreak: OutbreakState | null;
+  /** Filled by the AI; drained by step() into 'callout' events and the snapshot ring buffer. */
+  pendingCallouts: BotCallout[];
   popups: DamagePopup[];
   particles: ParticleState[];
   killFeed: KillFeedEntry[];
@@ -667,6 +792,9 @@ export interface InputState {
   superJustPressed: boolean;
   flashJustPressed: boolean;
   gadgetJustPressed: boolean;
+  /** Dead Circuit: hold to buy at a station or repair a barricade. */
+  interactPressed: boolean;
+  interactJustPressed: boolean;
   autoAim: boolean;
 }
 
@@ -692,6 +820,9 @@ export interface SimulationSnapshot {
   overchargeNodes: OverchargeNodeState[];
   controlZone: ControlZoneState | null;
   horde: HordeState | null;
+  outbreak: OutbreakState | null;
+  /** Most recent teammate callouts (newest last, capped at 6). */
+  callouts: BotCallout[];
   popups: DamagePopup[];
   particles: ParticleState[];
   killFeed: KillFeedEntry[];
@@ -735,7 +866,25 @@ export interface SimulationEvent {
     | 'thorns'
     | 'phoenixRevive'
     | 'victory'
-    | 'defeat';
+    | 'defeat'
+    // Dead Circuit (outbreak) + shared ceremony
+    | 'roundStart'
+    | 'roundClear'
+    | 'specialRound'
+    | 'salvage'
+    | 'buy'
+    | 'buyFail'
+    | 'downed'
+    | 'revived'
+    | 'bleedout'
+    | 'breachTear'
+    | 'breachRepair'
+    | 'breachOpen'
+    | 'surge'
+    | 'emp'
+    | 'squadWipe'
+    | 'callout'
+    | 'finalKill';
   x?: number;
   y?: number;
   targetX?: number;
@@ -754,6 +903,8 @@ export interface ISimulationEngine {
   getSnapshot(): SimulationSnapshot;
   resetToLobby(): void;
   selectHordeAugment?(id: HordeAugmentId): boolean;
+  /** Dead Circuit: start the next round early during intermission. */
+  skipOutbreakIntermission?(): boolean;
 }
 
 export interface MapThemeColors {

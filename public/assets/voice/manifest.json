@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "generator": "MiniMax TTS via connector__matrix__batch_text_to_audio",
+  "format": "mp3 mono 24kHz 48kbps",
+  "lines": {
+    "round_1": {
+      "file": "round_1.mp3",
+      "text": "Round one",
+      "bytes": 4785
+    },
+    "round_2": {
+      "file": "round_2.mp3",
+      "text": "Round two",
+      "bytes": 4929
+    },
+    "round_3": {
+      "file": "round_3.mp3",
+      "text": "Round three",
+      "bytes": 5361
+    },
+    "round_4": {
+      "file": "round_4.mp3",
+      "text": "Round four",
+      "bytes": 6081
+    },
+    "round_5": {
+      "file": "round_5.mp3",
+      "text": "Round five",
+      "bytes": 5361
+    },
+    "round_6": {
+      "file": "round_6.mp3",
+      "text": "Round six",
+      "bytes": 6081
+    },
+    "round_7": {
+      "file": "round_7.mp3",
+      "text": "Round seven",
+      "bytes": 5361
+    },
+    "round_8": {
+      "file": "round_8.mp3",
+      "text": "Round eight",
+      "bytes": 5649
+    },
+    "round_9": {
+      "file": "round_9.mp3",
+      "text": "Round nine",
+      "bytes": 4785
+    },
+    "round_10": {
+      "file": "round_10.mp3",
+      "text": "Round ten",
+      "bytes": 5361
+    },
+    "double_kill": {
+      "file": "double_kill.mp3",
+      "text": "Double kill",
+      "bytes": 5505
+    },
+    "triple_kill": {
+      "file": "triple_kill.mp3",
+      "text": "Triple kill",
+      "bytes": 5649
+    },
+    "rampage": {
+      "file": "rampage.mp3",
+      "text": "Rampage",
+      "bytes": 5505
+    },
+    "special_round": {
+      "file": "special_round.mp3",
+      "text": "Special round",
+      "bytes": 7665
+    },
+    "surge": {
+      "file": "surge.mp3",
+      "text": "Surge",
+      "bytes": 5217
+    },
+    "squad_wiped": {
+      "file": "squad_wiped.mp3",
+      "text": "Squad wiped",
+      "bytes": 6657
+    },
+    "final_kill": {
+      "file": "final_kill.mp3",
+      "text": "Final kill",
+      "bytes": 6225
+    },
+    "victory": {
+      "file": "victory.mp3",
+      "text": "Victory",
+      "bytes": 5073
+    },
+    "defeat": {
+      "file": "defeat.mp3",
+      "text": "Defeat",
+      "bytes": 4785
+    },
+    "mission_complete": {
+      "file": "mission_complete.mp3",
+      "text": "Mission complete",
+      "bytes": 6801
+    }
+  }
+}

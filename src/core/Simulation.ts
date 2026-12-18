@@ -20,41 +20,51 @@ import {
   type AbilityContext,
   executeAutoAttack,
   executeSuperAbility,
-  pickRandomJesterMode,
   triggerJesterCyberBox,
 } from '../entities/ClassAbilities';
 import { executeGadget, hasActiveShield } from '../entities/GadgetAbilities';
-import type {
-  BrawlerMatchStats,
-  BrawlerState,
-  ClassId,
-  ControlZoneState,
-  CrateRespawnEntry,
-  DamagePopup,
-  GadgetId,
-  HordeAugmentId,
-  HordeState,
-  InputState,
-  ISimulationEngine,
-  JumpPadState,
-  KillFeedEntry,
-  MatchConfig,
-  MatchState,
-  OverchargeNodeState,
-  ParticleShape,
-  ParticleState,
-  PopupKind,
-  ProjectileKind,
-  ProjectileState,
-  SimulationEvent,
-  SimulationSnapshot,
-  SupplyDropKind,
-  SupplyDropState,
-  TeamId,
-  TeamSize,
-  ZombieArchetype,
-  ZoneState,
-  ZoneType,
+import {
+  type BotCallout,
+  type BrawlerMatchStats,
+  type BrawlerState,
+  type BreachPointState,
+  type ClassId,
+  type ControlZoneState,
+  type CrateRespawnEntry,
+  type DamagePopup,
+  type GadgetId,
+  type HordeAugmentId,
+  type HordeState,
+  type InputState,
+  type ISimulationEngine,
+  type JesterMode,
+  type JumpPadState,
+  type KillFeedEntry,
+  type MatchConfig,
+  type MatchState,
+  type OutbreakPrompt,
+  type OutbreakRoundType,
+  type OutbreakState,
+  type OutbreakStationKind,
+  type OutbreakStationState,
+  type OverchargeNodeState,
+  type ParticleShape,
+  type ParticleState,
+  type PopupKind,
+  type ProjectileKind,
+  type ProjectileState,
+  type RigModId,
+  type SimulationEvent,
+  type SimulationSnapshot,
+  type SupplyDropKind,
+  type SupplyDropState,
+  type SurgeKind,
+  type TeamId,
+  type TeamSize,
+  type ZombieArchetype,
+  type ZoneState,
+  type ZoneType,
+  isPveMode,
 } from '../types';
 import {
   BRAWLER_RADIUS,
@@ -106,6 +116,129 @@ const HORDE_STAGE_TITLES: readonly string[] = [
   'STAGE 4/5 — TOXIC BARRAGE',
   'STAGE 5/5 — EXTRACTION: OMEGA ABOMINATION',
 ];
+
+// ---------------------------------------------------------------------------
+// Dead Circuit ('outbreak') — round-based PvE survival. Numbers follow
+// docs/UPGRADE_PLAN.md "Dead Circuit rules (authoritative numbers)".
+// ---------------------------------------------------------------------------
+const OUTBREAK_INTERMISSION_SEC = 9;
+/** Safety cap so an endless run always terminates (survival mode has no clock). */
+const OUTBREAK_MATCH_TIME_SEC = 3600;
+const OUTBREAK_START_SALVAGE = 500;
+const OUTBREAK_HIT_SALVAGE = 10;
+const OUTBREAK_KILL_SALVAGE = 50;
+const OUTBREAK_BRUTE_SALVAGE = 100;
+const OUTBREAK_BOSS_SALVAGE = 250;
+const OUTBREAK_PLANK_SALVAGE = 20;
+const OUTBREAK_BREACH_PLANKS = 6;
+const OUTBREAK_BREACH_MIN = 4;
+const OUTBREAK_BREACH_MAX = 6;
+const OUTBREAK_BREACH_MIN_SPACING_TILES = 6;
+const OUTBREAK_TEAR_SEC = 1.6;
+const OUTBREAK_REPAIR_SEC = 0.6;
+const OUTBREAK_REPAIR_COST = 20;
+const OUTBREAK_REPAIR_RANGE_TILES = 1.6;
+const OUTBREAK_STATION_RANGE_TILES = 1.5;
+const OUTBREAK_STATION_HOLD_SEC = 0.45;
+const OUTBREAK_STATION_COOLDOWN_SEC = 30;
+const OUTBREAK_REVIVE_RANGE_TILES = 1.5;
+const OUTBREAK_REVIVE_SEC = 2.5;
+const OUTBREAK_REVIVE_HP_FRACTION = 0.4;
+const OUTBREAK_BLEEDOUT_SEC = 30;
+const OUTBREAK_SECOND_WIND_SEC = 1.0;
+const OUTBREAK_SECOND_WIND_HP_FRACTION = 0.4;
+const OUTBREAK_RETURN_HP_FRACTION = 0.5;
+const OUTBREAK_SURGE_EVERY_KILLS = 35;
+const OUTBREAK_SURGE_PITY_KILLS = 60;
+const OUTBREAK_DOUBLE_SALVAGE_SEC = 20;
+const OUTBREAK_OVERCLOCK_SEC = 15;
+const OUTBREAK_DROP_TTL_SEC = 25;
+const OUTBREAK_MAX_DROPS = 4;
+const OUTBREAK_BREACH_SPAWN_SEC = 0.45;
+const OUTBREAK_BOSS_SPAWN_SEC = 0.8;
+const OUTBREAK_MAX_RIG_MODS = 2;
+const OUTBREAK_CACHE_COST_STEP = 250;
+const OUTBREAK_CACHE_COST_CAP = 1750;
+const OUTBREAK_FRENZY_HP_MULT = 0.45;
+const OUTBREAK_FRENZY_SPEED_MULT = 1.45;
+/** Solo / duo / trio round-budget scale. */
+const OUTBREAK_TEAM_SCALE: readonly number[] = [0.6, 0.8, 1.0];
+const OUTBREAK_SURGE_KINDS: readonly SurgeKind[] = [
+  'full_charge',
+  'double_salvage',
+  'emp',
+  'overclock',
+];
+const JESTER_MODES: readonly JesterMode[] = ['shotgun', 'gun', 'slash'];
+
+interface OutbreakStationDef {
+  kind: OutbreakStationKind;
+  label: string;
+  detail: string;
+  baseCost: number;
+}
+
+const OUTBREAK_STATION_DEFS: readonly OutbreakStationDef[] = [
+  { kind: 'blind_cache', label: 'BLIND CACHE', detail: 'Random Cyber-Augment', baseCost: 950 },
+  { kind: 'rig_plating', label: 'RIG: PLATING', detail: '+35% max HP, full heal', baseCost: 2500 },
+  { kind: 'rig_coil', label: 'RIG: OVERCLOCK COIL', detail: '-30% reload, +20% fire rate', baseCost: 3000 },
+  { kind: 'rig_secondwind', label: 'RIG: SECOND WIND', detail: 'One self-revive', baseCost: 2000 },
+  { kind: 'charge', label: 'CHARGE STATION', detail: 'Super, gadget and ammo ready', baseCost: 400 },
+  { kind: 'stim', label: 'STIM', detail: 'Heal 50% max HP', baseCost: 300 },
+];
+
+const RIG_MOD_BY_STATION: Partial<Record<OutbreakStationKind, RigModId>> = {
+  rig_plating: 'plating',
+  rig_coil: 'coil',
+  rig_secondwind: 'secondwind',
+};
+
+/** Round N spawns clamp(round((6 + 2.2N + 0.12N^2) * teamScale), 6, 60) zombies. */
+function outbreakRoundBudget(round: number, teamSize: TeamSize): number {
+  const scale = OUTBREAK_TEAM_SCALE[Math.max(0, Math.min(2, teamSize - 1))];
+  const raw = (6 + 2.2 * round + 0.12 * round * round) * scale;
+  return Math.max(6, Math.min(60, Math.round(raw)));
+}
+
+/** Max zombies alive at once = min(10 + N, 24). */
+function outbreakMaxAlive(round: number): number {
+  return Math.min(10 + round, 24);
+}
+
+/**
+ * Zombie HP multiplier: min(6, 1 + 0.18(N-1)) up to round 10, then +8% per round.
+ * The 6x ceiling is kept for the post-round-10 ramp too, otherwise the curve
+ * grows without bound (2.62 * 1.08^30 = 26x at round 40).
+ */
+function outbreakHpMultiplier(round: number): number {
+  if (round <= 10) return Math.min(6, 1 + 0.18 * (round - 1));
+  const atTen = Math.min(6, 1 + 0.18 * 9);
+  return Math.min(6, atTen * Math.pow(1.08, round - 10));
+}
+
+function outbreakRoundType(round: number): OutbreakRoundType {
+  if (round % 10 === 0) return 'boss';
+  if (round % 5 === 0) return 'frenzy';
+  return 'normal';
+}
+
+const HASH_F64 = new Float64Array(1);
+const HASH_BYTES = new Uint8Array(HASH_F64.buffer);
+
+/** FNV-1a over the 8 raw bytes of a double — exact, so equal states hash equal. */
+function fnvMixNumber(hash: number, value: number): number {
+  HASH_F64[0] = value;
+  let h = hash;
+  for (let i = 0; i < 8; i++) {
+    h ^= HASH_BYTES[i];
+    h = Math.imul(h, 0x01000193);
+  }
+  return h;
+}
+
+function phaseIndex(phase: MatchState['phase']): number {
+  return phase === 'lobby' ? 0 : phase === 'countdown' ? 1 : phase === 'playing' ? 2 : 3;
+}
 
 interface InputBufferEntry {
   attackTimer: number;
@@ -393,6 +526,8 @@ const NEUTRAL_INPUT: InputState = {
   superJustPressed: false,
   flashJustPressed: false,
   gadgetJustPressed: false,
+  interactPressed: false,
+  interactJustPressed: false,
   autoAim: false,
 };
 
@@ -463,6 +598,28 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   private applyingThornsOrArc = false;
   private snapshot: SimulationSnapshot;
 
+  /** mulberry32 state; reseeded from MatchConfig.seed on every startMatch(). */
+  private rngState: number = (Date.now() ^ 0x9e3779b9) >>> 0;
+  /**
+   * The single source of randomness for the simulation (mulberry32, 32-bit state).
+   * Bots must take their randomness from here too, so a seed + input log replays identically.
+   */
+  public readonly rng: () => number = () => {
+    let t = (this.rngState = (this.rngState + 0x6d2b79f5) >>> 0);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  private finalKillEmitted = false;
+  private readonly calloutRing: BotCallout[] = [];
+  /** Per-breach spawn queues (parallel to state.outbreak.breaches). */
+  private outbreakBreachQueues: ZombieArchetype[][] = [];
+  /** Per-brawler hold-to-buy / hold-to-repair progress. */
+  private readonly outbreakHold = new Map<string, { targetId: string; progress: number }>();
+  private readonly secondWindTimers = new Map<string, number>();
+  private readonly frenzyZombieIds = new Set<string>();
+  private suppressSurgeCount = false;
+
   constructor() {
     this.map = new MapEngine('cavern');
     this.spatialGrid = new SpatialGrid();
@@ -493,6 +650,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       overchargeNodes: [],
       controlZone: null,
       horde: null,
+      outbreak: null,
+      pendingCallouts: [],
       popups: this.popupPool.active,
       particles: this.particlePool.active,
       killFeed: [],
@@ -514,7 +673,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           return;
         }
       }
-      const total = 5 + Math.random() * 5;
+      const total = 5 + this.rng() * 5;
       const entry: CrateRespawnEntry = {
         col,
         row,
@@ -543,6 +702,11 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     return this.state.config.mode === 'horde';
   }
 
+  /** True for both co-op PvE modes (Cyber Horde mission + Dead Circuit survival). */
+  public get isPve(): boolean {
+    return isPveMode(this.state.config.mode);
+  }
+
   public setBotInputs(inputs: Map<string, InputState>): void {
     this.botInputs = inputs;
   }
@@ -565,6 +729,20 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   }
 
   public startMatch(config: MatchConfig): void {
+    // Ability code outside src/core still calls Math.random(); route it through the
+    // seeded generator for the duration of the call so replays stay deterministic.
+    const originalRandom = Math.random;
+    Math.random = this.rng;
+    try {
+      this.startMatchInternal(config);
+    } finally {
+      Math.random = originalRandom;
+    }
+  }
+
+  private startMatchInternal(config: MatchConfig): void {
+    this.seedRng(config.seed);
+    this.idSeq = 1;
     this.state.config = { ...config };
     this.state.mapId = config.mapId;
     this.map.loadMap(config.mapId);
@@ -597,6 +775,13 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.bossSlamTimer = 4.2;
     this.mechBastionTimer = 6.0;
     this.applyingThornsOrArc = false;
+    this.finalKillEmitted = false;
+    this.calloutRing.length = 0;
+    this.outbreakBreachQueues = [];
+    this.outbreakHold.clear();
+    this.secondWindTimers.clear();
+    this.frenzyZombieIds.clear();
+    this.suppressSurgeCount = false;
 
     this.state.phase = 'countdown';
     this.state.elapsed = 0;
@@ -608,7 +793,9 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           ? MATCH_DURATION_BOUNTY
           : config.mode === 'control'
             ? MATCH_DURATION_CONTROL
-            : MATCH_DURATION_HORDE;
+            : config.mode === 'outbreak'
+              ? OUTBREAK_MATCH_TIME_SEC
+              : MATCH_DURATION_HORDE;
     this.state.blueScore = 0;
     this.state.redScore = 0;
     this.state.blueCountdownTimer = 0;
@@ -623,6 +810,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.state.overchargeNodes = [];
     this.state.controlZone = null;
     this.state.horde = null;
+    this.state.outbreak = null;
+    this.state.pendingCallouts = [];
     this.state.killFeed = [];
     this.state.crateRespawns = [];
     this.state.winner = null;
@@ -637,6 +826,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.initMatchStats();
     if (config.mode === 'horde') {
       this.initHordeMode(config);
+    } else if (config.mode === 'outbreak') {
+      this.initOutbreakMode(config);
     }
     this.spatialGrid.rebuild(this.state.brawlers);
     this.map.updateStealth(this.state.brawlers, this.spatialGrid);
@@ -662,6 +853,13 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.state.overchargeNodes = [];
     this.state.controlZone = null;
     this.state.horde = null;
+    this.state.outbreak = null;
+    this.state.pendingCallouts = [];
+    this.calloutRing.length = 0;
+    this.outbreakBreachQueues = [];
+    this.outbreakHold.clear();
+    this.secondWindTimers.clear();
+    this.frenzyZombieIds.clear();
     this.state.killFeed = [];
     this.state.crateRespawns = [];
     this.state.phase = 'lobby';
@@ -807,6 +1005,11 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     }
   }
 
+  private seedRng(seed: number | undefined): void {
+    const base = Number.isFinite(seed) ? Math.floor(seed as number) : Date.now();
+    this.rngState = (Math.imul(base | 0, 0x9e3779b1) ^ 0x85ebca6b) >>> 0;
+  }
+
   private initHordeMode(config: MatchConfig): void {
     const endless = Boolean(config.hordeEndless);
     const horde: HordeState = {
@@ -861,19 +1064,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     for (let i = 0; i < brawlers.length; i++) {
       const b = brawlers[i];
       if (b.team !== 'blue' || b.isZombie) continue;
-      b.hordeAugments.push(id);
-      if (id === 'aegis') {
-        b.maxHp += 900;
-        if (b.alive) {
-          b.hp = Math.min(b.maxHp, b.hp + 900);
-          b.shieldHp = Math.max(b.shieldHp, 600);
-          b.shieldTimer = Math.max(b.shieldTimer, 8.0);
-        }
-      }
-      if (b.alive) {
-        this.spawnPopup(b.x, b.y - 32, def.name.toUpperCase(), 0, 'status', def.colorHex);
-        this.spawnParticles(b.x, b.y, 16, def.colorHex, 'ring', 200, 10, 0.42);
-      }
+      this.applyAugmentToBrawler(b, id);
     }
 
     const player = this.brawlerById.get('player');
@@ -886,6 +1077,24 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       brawlerId: player?.id,
     });
     return true;
+  }
+
+  /** Applies one stackable PvE Cyber-Augment to a single brawler (Horde draft + Dead Circuit Blind Cache). */
+  private applyAugmentToBrawler(b: BrawlerState, id: HordeAugmentId): void {
+    const def = HORDE_AUGMENTS[id];
+    b.hordeAugments.push(id);
+    if (id === 'aegis') {
+      b.maxHp += 900;
+      if (b.alive && !b.downed) {
+        b.hp = Math.min(b.maxHp, b.hp + 900);
+        b.shieldHp = Math.max(b.shieldHp, 600);
+        b.shieldTimer = Math.max(b.shieldTimer, 8.0);
+      }
+    }
+    if (b.alive && !b.downed) {
+      this.spawnPopup(b.x, b.y - 32, def.name.toUpperCase(), 0, 'status', def.colorHex);
+      this.spawnParticles(b.x, b.y, 16, def.colorHex, 'ring', 200, 10, 0.42);
+    }
   }
 
   private prepareHordeWave(wave: number, config: MatchConfig): void {
@@ -993,10 +1202,10 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       config.teamSize === 1 ? 0.52 : config.teamSize === 2 ? 0.74 : 1.0;
     const waveScale = Math.min(3.5, 1 + (wave - 1) * 0.15);
 
-    const spawnIdx = Math.floor(Math.random() * RED_SPAWNS.length);
+    const spawnIdx = Math.floor(this.rng() * RED_SPAWNS.length);
     const tile = RED_SPAWNS[spawnIdx];
-    const jitterX = (Math.random() - 0.5) * 28;
-    const jitterY = Math.random() * 20;
+    const jitterX = (this.rng() - 0.5) * 28;
+    const jitterY = this.rng() * 20;
     const sx = Math.max(TILE_SIZE, Math.min(WORLD_WIDTH - TILE_SIZE, tile.x * TILE_SIZE + TILE_SIZE * 0.5 + jitterX));
     const sy = Math.max(TILE_SIZE, Math.min(WORLD_HEIGHT - TILE_SIZE, tile.y * TILE_SIZE + TILE_SIZE * 0.5 + jitterY));
 
@@ -1034,35 +1243,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       radius = BRAWLER_RADIUS * 1.14;
     }
 
-    const id = this.nextEntityId(`zombie_${archetype}`);
-    const z = this.createBrawler(
-      id,
-      name,
-      'red',
-      classId,
-      false,
-      sx,
-      sy,
-      Math.PI / 2,
-      gadgetId
-    );
-    z.hp = hp;
-    z.maxHp = hp;
-    z.radius = radius;
-    z.isZombie = true;
-    z.zombieArchetype = archetype;
-    z.spawnShieldTimer = 0.8;
-    z.spawnProtectTimer = 0.8;
-    // Prevent zombie gadgets from confusing AI or bursting unfairly except boss/brute
-    z.gadget.cooldown = archetype === 'boss' ? 4 : archetype === 'brute' ? 6 : 999;
-
-    this.state.brawlers.push(z);
-    this.brawlerById.set(id, z);
-    this.spawnIndexById.set(id, spawnIdx);
-    this.inputBuffers.set(id, createInputBuffer());
-    this.recentDamagers.set(id, new Map());
-
-    this.spawnParticles(sx, sy, archetype === 'boss' ? 28 : 10, '#22f59a', 'ring', 180, archetype === 'boss' ? 14 : 7, 0.4);
+    const z = this.createZombieBrawler(archetype, name, classId, gadgetId, sx, sy, hp, radius);
+    this.spawnIndexById.set(z.id, spawnIdx);
 
     if (archetype === 'boss' && this.state.horde) {
       this.state.horde.bossActive = true;
@@ -1077,9 +1259,50 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         classId: 'mech',
         team: 'red',
         label: name,
-        brawlerId: id,
+        brawlerId: z.id,
       });
     }
+  }
+
+  /** Shared Cyber-Zombie construction used by Cyber Horde waves and Dead Circuit breach spawns. */
+  private createZombieBrawler(
+    archetype: ZombieArchetype,
+    name: string,
+    classId: ClassId,
+    gadgetId: GadgetId,
+    x: number,
+    y: number,
+    hp: number,
+    radius: number
+  ): BrawlerState {
+    const id = this.nextEntityId(`zombie_${archetype}`);
+    const z = this.createBrawler(id, name, 'red', classId, false, x, y, Math.PI / 2, gadgetId);
+    z.hp = hp;
+    z.maxHp = hp;
+    z.radius = radius;
+    z.isZombie = true;
+    z.zombieArchetype = archetype;
+    z.spawnShieldTimer = 0.8;
+    z.spawnProtectTimer = 0.8;
+    // Prevent zombie gadgets from confusing AI or bursting unfairly except boss/brute
+    z.gadget.cooldown = archetype === 'boss' ? 4 : archetype === 'brute' ? 6 : 999;
+
+    this.state.brawlers.push(z);
+    this.brawlerById.set(id, z);
+    this.inputBuffers.set(id, createInputBuffer());
+    this.recentDamagers.set(id, new Map());
+
+    this.spawnParticles(
+      x,
+      y,
+      archetype === 'boss' ? 28 : 10,
+      '#22f59a',
+      'ring',
+      180,
+      archetype === 'boss' ? 14 : 7,
+      0.4
+    );
+    return z;
   }
 
   private spawnTeams(config: MatchConfig): void {
@@ -1125,8 +1348,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       this.inputBuffers.set(blueId, createInputBuffer());
       this.recentDamagers.set(blueId, new Map());
 
-      // In PvE Horde mode, Red enemies are spawned by wave logic instead of normal brawlers.
-      if (config.mode === 'horde') continue;
+      // In PvE modes, Red enemies are spawned by wave/round logic instead of normal brawlers.
+      if (isPveMode(config.mode)) continue;
 
       const redTile = RED_SPAWNS[spawnIdx];
       const redId = `red_${i}`;
@@ -1168,7 +1391,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       const pickUnused = (pool: ClassId[]): ClassId => {
         const candidates = pool.filter((c) => !result.includes(c));
         const src = candidates.length > 0 ? candidates : pool;
-        return src[Math.floor(Math.random() * src.length)];
+        return src[Math.floor(this.rng() * src.length)];
       };
 
       const roleOrder: ClassId[][] = [frontline, support, damage];
@@ -1181,7 +1404,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
 
     while (result.length < teamSize) {
       const randomId =
-        CLASS_ORDER[Math.floor(Math.random() * CLASS_ORDER.length)];
+        CLASS_ORDER[Math.floor(this.rng() * CLASS_ORDER.length)];
       result.push(randomId);
     }
     return result;
@@ -1190,7 +1413,11 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   /** Bots pick a random gadget from their class's three options. */
   private pickBotGadget(classId: ClassId): GadgetId {
     const options = GADGETS_BY_CLASS[classId];
-    return options[Math.floor(Math.random() * options.length)];
+    return options[Math.floor(this.rng() * options.length)];
+  }
+
+  private pickJesterMode(): JesterMode {
+    return JESTER_MODES[Math.floor(this.rng() * JESTER_MODES.length)];
   }
 
   private createBrawler(
@@ -1249,7 +1476,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       hordeAugments: [],
       phoenixCharges: 0,
       jesterCycle: 0,
-      jesterMode: pickRandomJesterMode(),
+      jesterMode: this.pickJesterMode(),
       jesterBoxState: {
         active: false,
         outcome: null,
@@ -1301,6 +1528,12 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       dashVy: 0,
       revealedTimer: 0,
       lastDamagedBy: null,
+      downed: false,
+      bleedoutTimer: 0,
+      reviveProgress: 0,
+      reviveTargetId: null,
+      rigMods: [],
+      secondWindCharges: 0,
     };
   }
 
@@ -1309,7 +1542,24 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     playerInput: InputState,
     botInputs?: Map<string, InputState>
   ): SimulationEvent[] {
+    // Ability code outside src/core still calls Math.random(); route it through the
+    // seeded generator for the duration of the step so replays stay deterministic.
+    const originalRandom = Math.random;
+    Math.random = this.rng;
+    try {
+      return this.stepInternal(dt, playerInput, botInputs);
+    } finally {
+      Math.random = originalRandom;
+    }
+  }
+
+  private stepInternal(
+    dt: number,
+    playerInput: InputState,
+    botInputs?: Map<string, InputState>
+  ): SimulationEvent[] {
     this.events.length = 0;
+    this.drainCallouts();
     if (botInputs) {
       this.botInputs = botInputs;
     }
@@ -1351,6 +1601,19 @@ export class Simulation implements ISimulationEngine, AbilityContext {
             value: this.state.horde.wave,
             label: `WAVE ${this.state.horde.wave}`,
           });
+        } else if (this.state.config.mode === 'outbreak' && this.state.outbreak) {
+          this.emitEvent({
+            type: 'roundStart',
+            value: this.state.outbreak.round,
+            label: this.state.outbreak.roundTitle,
+          });
+          if (this.state.outbreak.roundType !== 'normal') {
+            this.emitEvent({
+              type: 'specialRound',
+              value: this.state.outbreak.round,
+              label: this.state.outbreak.roundTitle,
+            });
+          }
         }
       }
       this.syncSnapshot();
@@ -1422,6 +1685,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.updateCores(stepDt);
     this.updateControlZone(stepDt);
     this.updateHorde(stepDt);
+    this.updateOutbreak(stepDt);
     this.updateCrateRespawns(stepDt);
     this.updateStatusAndRegen(stepDt);
     this.updatePopups(stepDt);
@@ -1451,7 +1715,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         buf = createInputBuffer();
         this.inputBuffers.set(b.id, buf);
       }
-      if (!b.alive) {
+      if (!b.alive || b.downed) {
         resetInputBuffer(buf);
         continue;
       }
@@ -1572,12 +1836,13 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         (input !== undefined && input.gadgetJustPressed) ||
         (buf !== undefined && buf.gadgetTimer > 0);
       if (!wantsGadget || !input) continue;
-      if (!b.alive || b.stunTimer > 0 || b.jumpAirTimer > 0) continue;
+      if (!b.alive || b.downed || b.reviveTargetId !== null) continue;
+      if (b.stunTimer > 0 || b.jumpAirTimer > 0) continue;
 
       const angle = this.resolveCastAngle(b, input);
       if (executeGadget(this, b, input, angle)) {
         if (buf) buf.gadgetTimer = 0;
-        if (this.state.config.mode === 'horde') {
+        if (isPveMode(this.state.config.mode)) {
           const kin = countAugment(b, 'kinetics');
           if (kin > 0 && b.gadget.cooldown > 1.0) {
             b.gadget.cooldown *= Math.pow(0.75, kin);
@@ -1638,6 +1903,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   ): void {
     if (!b.alive) {
       if (b.isZombie) return;
+      // Dead Circuit: a bled-out brawler stays out until the next round starts.
+      if (this.state.config.mode === 'outbreak') return;
       let reviveTick = dt;
       // Medic Nanite Uplink halves mid-wave revive time while an alive Blue Medic stands
       if (this.state.config.mode === 'horde') {
@@ -1656,9 +1923,19 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       return;
     }
 
+    if (b.downed) {
+      // Downed brawlers cannot move or act; bleed-out and revives tick in updateOutbreak().
+      b.vx = 0;
+      b.vy = 0;
+      b.dashTimer = 0;
+      b.visibleToEnemy = false;
+      return;
+    }
+
     const def = CLASSES[b.classId];
     const radius = b.radius ?? BRAWLER_RADIUS;
     const buf = this.inputBuffers.get(b.id);
+    const reviving = b.reviveTargetId !== null;
 
     // Tick status & helper timers
     b.flashCooldown = Math.max(0, b.flashCooldown - dt);
@@ -1693,10 +1970,12 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     let reloadMult = 1.0;
     if (b.overchargeTimer > 0) reloadMult *= OVERCHARGE_RELOAD_MULT;
     if (b.gadgetId === 'brawler_adrenaline' && b.gadget.active) reloadMult *= 1.25;
-    if (this.state.config.mode === 'horde' && !b.isZombie) {
+    if (isPveMode(this.state.config.mode) && !b.isZombie) {
       const rapid = countAugment(b, 'rapid');
       if (rapid > 0) reloadMult *= 1 + 0.22 * rapid;
     }
+    // Dead Circuit Rig Mod: Overclock Coil (-30% reload time).
+    if (b.rigMods.includes('coil')) reloadMult *= 1 / 0.7;
     if (b.ammo < b.maxAmmo) {
       b.ammo = Math.min(b.maxAmmo, b.ammo + (dt * reloadMult) / def.reloadSec);
       const frac = b.ammo - Math.floor(b.ammo);
@@ -1769,14 +2048,16 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     if (b.overchargeTimer > 0) {
       speedMult *= OVERCHARGE_SPEED_MULT;
     }
-    if (this.state.config.mode === 'horde' && !b.isZombie) {
+    if (isPveMode(this.state.config.mode) && !b.isZombie) {
       const ovc = countAugment(b, 'overclock');
       const kin = countAugment(b, 'kinetics');
       if (ovc > 0) speedMult *= 1 + 0.1 * ovc;
       if (kin > 0) speedMult *= 1 + 0.15 * kin;
     }
     if (b.isZombie) {
-      if (b.zombieArchetype === 'runner') speedMult *= 1.08;
+      if (b.zombieArchetype === 'runner') {
+        speedMult *= this.frenzyZombieIds.has(b.id) ? OUTBREAK_FRENZY_SPEED_MULT : 1.08;
+      }
       else if (b.zombieArchetype === 'spitter') speedMult *= 0.92;
       else if (b.zombieArchetype === 'brute') speedMult *= 0.86;
       else if (b.zombieArchetype === 'boss') {
@@ -1823,7 +2104,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       this.spawnParticles(b.x, b.y, 10, '#22e6ff', 'ring', 160, 7, 0.28);
       b.x = dest.x;
       b.y = dest.y;
-      const kin = this.state.config.mode === 'horde' ? countAugment(b, 'kinetics') : 0;
+      const kin = isPveMode(this.state.config.mode) ? countAugment(b, 'kinetics') : 0;
       b.flashCooldown = kin > 0 ? FLASH_COOLDOWN_SEC * Math.pow(0.75, kin) : FLASH_COOLDOWN_SEC;
       this.spawnParticles(b.x, b.y, 12, '#22e6ff', 'spark', 200, 7, 0.3);
       this.emitEvent({
@@ -1838,7 +2119,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
 
     // Super trigger (buffered 140ms)
     const wantsSuper = input.superJustPressed || (buf !== undefined && buf.superTimer > 0);
-    if (wantsSuper && b.superCharge >= 1.0) {
+    if (wantsSuper && !reviving && b.superCharge >= 1.0) {
       if (buf) buf.superTimer = 0;
       const castAngle = this.resolveCastAngle(b, input);
       b.superCharge = 0;
@@ -1858,6 +2139,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     const wantsAttack = input.attackJustPressed || (buf !== undefined && buf.attackTimer > 0);
     if (
       wantsAttack &&
+      !reviving &&
       b.ammo >= 1.0 &&
       b.fireCooldown <= 0 &&
       !banking
@@ -1872,9 +2154,11 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       const adrenaline =
         b.gadgetId === 'brawler_adrenaline' && b.gadget.active ? 0.7 : 1;
       const rapid =
-        this.state.config.mode === 'horde' && !b.isZombie ? countAugment(b, 'rapid') : 0;
+        isPveMode(this.state.config.mode) && !b.isZombie ? countAugment(b, 'rapid') : 0;
       const rapidDiv = rapid > 0 ? 1 + 0.18 * rapid : 1;
-      b.fireCooldown = (def.attackCooldownSec * adrenaline) / rapidDiv;
+      // Dead Circuit Rig Mod: Overclock Coil (+20% fire rate).
+      const coilDiv = b.rigMods.includes('coil') ? 1.2 : 1;
+      b.fireCooldown = (def.attackCooldownSec * adrenaline) / (rapidDiv * coilDiv);
       b.attackAnimAngle = castAngle;
       b.attackAnimTimer = Math.max(
         0.24,
@@ -2012,7 +2296,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     b.jumpTargetX = sx;
     b.jumpTargetY = sy;
     b.bountyValue = 2;
-    b.jesterMode = pickRandomJesterMode();
+    b.jesterMode = this.pickJesterMode();
     b.jesterBoxState.active = false;
     b.jesterBoxState.telegraphTimer = 0;
     b.jesterBoxTelegraph = '';

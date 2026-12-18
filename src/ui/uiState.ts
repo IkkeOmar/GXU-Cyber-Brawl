@@ -1,3 +1,4 @@
+import { announcer } from '../audio/announcer';
 import { synth } from '../audio/synth';
 import {
   type BotDifficulty,
@@ -45,6 +46,8 @@ export interface CareerStats {
   bestHordeWave: number;
   bestHordeScore: number;
   bestEndlessWave: number;
+  /** Best Dead Circuit (outbreak) round reached. */
+  bestOutbreakRound: number;
   classPlays: Partial<Record<ClassId, number>>;
   hordeClears: Partial<Record<ClassId, HordeClassClearRecord>>;
 }
@@ -157,6 +160,10 @@ export function loadSettings(): GameSettings {
           typeof parsed.showMinimap === 'boolean'
             ? parsed.showMinimap
             : defaults.showMinimap,
+        announcer:
+          typeof parsed.announcer === 'boolean'
+            ? parsed.announcer
+            : defaults.announcer,
       };
     } else {
       cachedSettings = { ...defaults, musicEnabled };
@@ -200,6 +207,7 @@ export function saveSettings(partial: Partial<GameSettings>): GameSettings {
       graphicsQuality: next.graphicsQuality,
       screenShakeScale: next.screenShakeScale,
       showMinimap: next.showMinimap,
+      announcer: next.announcer,
     };
     window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(coreSettings));
     window.localStorage.setItem(MUSIC_ENABLED_KEY, String(next.musicEnabled));
@@ -220,6 +228,7 @@ export function saveSettings(partial: Partial<GameSettings>): GameSettings {
           graphicsQuality: next.graphicsQuality,
           screenShakeScale: next.screenShakeScale,
           showMinimap: next.showMinimap,
+          announcer: next.announcer,
         },
       })
     );
@@ -235,6 +244,7 @@ export function applySettingsToSynth(settings: GameSettings): void {
     muted: settings.muted,
     musicEnabled: settings.musicEnabled,
   });
+  announcer.setEnabled(settings.announcer);
 }
 
 export function onSettingsChange(cb: (settings: GameSettings) => void): () => void {
@@ -260,6 +270,7 @@ export function getDefaultCareerStats(): CareerStats {
     bestHordeWave: 0,
     bestHordeScore: 0,
     bestEndlessWave: 0,
+    bestOutbreakRound: 0,
     classPlays: {},
     hordeClears: {},
   };
@@ -286,6 +297,7 @@ export function loadCareerStats(): CareerStats {
       bestHordeWave: Math.max(0, Number(parsed.bestHordeWave) || 0),
       bestHordeScore: Math.max(0, Number(parsed.bestHordeScore) || 0),
       bestEndlessWave: Math.max(0, Number(parsed.bestEndlessWave) || 0),
+      bestOutbreakRound: Math.max(0, Number(parsed.bestOutbreakRound) || 0),
       classPlays:
         parsed.classPlays && typeof parsed.classPlays === 'object'
           ? { ...parsed.classPlays }
@@ -314,6 +326,8 @@ export function recordCareerMatch(entry: {
   hordeScore?: number;
   hordeEndless?: boolean;
   hordeCleared?: boolean;
+  /** Dead Circuit round reached this match. */
+  outbreakRound?: number;
   difficulty?: BotDifficulty;
 }): CareerStats {
   const stats = loadCareerStats();
@@ -338,6 +352,9 @@ export function recordCareerMatch(entry: {
   }
   if (entry.hordeEndless && entry.hordeWave && entry.hordeWave > stats.bestEndlessWave) {
     stats.bestEndlessWave = entry.hordeWave;
+  }
+  if (entry.outbreakRound && entry.outbreakRound > stats.bestOutbreakRound) {
+    stats.bestOutbreakRound = entry.outbreakRound;
   }
   if (entry.hordeCleared) {
     const prev = stats.hordeClears[entry.classId] ?? {

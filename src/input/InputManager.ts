@@ -6,6 +6,8 @@ export interface AbilityPadElements {
   flashEl: HTMLElement;
   /** Optional gadget button (mobile). Desktop uses the Q/G keys. */
   gadgetEl?: HTMLElement;
+  /** Optional Dead Circuit interact button (mobile). Desktop uses B, gamepad uses Y. */
+  interactEl?: HTMLElement;
 }
 
 export interface InputManagerOptions {
@@ -61,6 +63,7 @@ export class InputManager {
   private queuedSuperJustPressed = false;
   private queuedFlashJustPressed = false;
   private queuedGadgetJustPressed = false;
+  private queuedInteractJustPressed = false;
   private queuedAutoAim = false;
   private queuedAimAngle: number | null = null;
   private queuedAimRatio = 1;
@@ -93,7 +96,9 @@ export class InputManager {
   private prevGpSuper = false;
   private prevGpFlash = false;
   private prevGpGadget = false;
+  private prevGpInteract = false;
   private prevGpPause = false;
+  private touchInteractDown = false;
 
   constructor(options: InputManagerOptions) {
     this.rootElement = options.rootElement;
@@ -158,6 +163,8 @@ export class InputManager {
     this.queuedSuperJustPressed = false;
     this.queuedFlashJustPressed = false;
     this.queuedGadgetJustPressed = false;
+    this.queuedInteractJustPressed = false;
+    this.touchInteractDown = false;
     this.queuedAutoAim = false;
     this.queuedAimAngle = null;
     this.queuedAimRatio = 1;
@@ -182,6 +189,9 @@ export class InputManager {
     pads.flashEl.style.touchAction = 'none';
     if (pads.gadgetEl) {
       pads.gadgetEl.style.touchAction = 'none';
+    }
+    if (pads.interactEl) {
+      pads.interactEl.style.touchAction = 'none';
     }
     pads.attackEl.appendChild(this.attackKnobEl);
     pads.superEl.appendChild(this.superKnobEl);
@@ -262,6 +272,22 @@ export class InputManager {
       this.queuedGadgetJustPressed = true;
     };
 
+    const onInteractDown = (e: PointerEvent): void => {
+      if (!this.active) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.pointerType === 'touch') {
+        this.enableTouchFromGesture();
+      }
+      this.touchInteractDown = true;
+      this.queuedInteractJustPressed = true;
+    };
+
+    const onInteractUp = (e: PointerEvent): void => {
+      e.preventDefault();
+      this.touchInteractDown = false;
+    };
+
     const onPadMove = (e: PointerEvent): void => {
       if (!this.aimDrag || e.pointerId !== this.aimDrag.pointerId) return;
       e.preventDefault();
@@ -317,6 +343,10 @@ export class InputManager {
     pads.superEl.addEventListener('pointerdown', onSuperDown);
     pads.flashEl.addEventListener('pointerdown', onFlashDown);
     pads.gadgetEl?.addEventListener('pointerdown', onGadgetDown);
+    pads.interactEl?.addEventListener('pointerdown', onInteractDown);
+    pads.interactEl?.addEventListener('pointerup', onInteractUp);
+    pads.interactEl?.addEventListener('pointercancel', onInteractUp);
+    pads.interactEl?.addEventListener('pointerleave', onInteractUp);
     window.addEventListener('pointermove', onPadMove, { passive: false });
     window.addEventListener('pointerup', onPadUp, { passive: false });
     window.addEventListener('pointercancel', onPadUp, { passive: false });
@@ -326,6 +356,10 @@ export class InputManager {
       pads.superEl.removeEventListener('pointerdown', onSuperDown);
       pads.flashEl.removeEventListener('pointerdown', onFlashDown);
       pads.gadgetEl?.removeEventListener('pointerdown', onGadgetDown);
+      pads.interactEl?.removeEventListener('pointerdown', onInteractDown);
+      pads.interactEl?.removeEventListener('pointerup', onInteractUp);
+      pads.interactEl?.removeEventListener('pointercancel', onInteractUp);
+      pads.interactEl?.removeEventListener('pointerleave', onInteractUp);
       window.removeEventListener('pointermove', onPadMove);
       window.removeEventListener('pointerup', onPadUp);
       window.removeEventListener('pointercancel', onPadUp);
@@ -414,6 +448,9 @@ export class InputManager {
     const gadgetJustPressed = consumeEdges
       ? this.queuedGadgetJustPressed || gp.gadgetJustPressed
       : false;
+    const interactJustPressed = consumeEdges
+      ? this.queuedInteractJustPressed || gp.interactJustPressed
+      : false;
     const autoAim = consumeEdges
       ? this.queuedAutoAim || (gp.active && !gp.isAiming && (gp.attackJustPressed || gp.superJustPressed))
       : false;
@@ -423,6 +460,7 @@ export class InputManager {
       this.queuedSuperJustPressed = false;
       this.queuedFlashJustPressed = false;
       this.queuedGadgetJustPressed = false;
+      this.queuedInteractJustPressed = false;
       this.queuedAutoAim = false;
       this.queuedAimAngle = null;
       this.queuedAimRatio = 1;
@@ -448,6 +486,11 @@ export class InputManager {
       superJustPressed,
       flashJustPressed,
       gadgetJustPressed,
+      interactPressed:
+        this.keysDown.has('KeyB') ||
+        this.touchInteractDown ||
+        gp.interactPressed,
+      interactJustPressed,
       autoAim,
     };
   }
@@ -465,6 +508,8 @@ export class InputManager {
     superJustPressed: boolean;
     flashJustPressed: boolean;
     gadgetJustPressed: boolean;
+    interactPressed: boolean;
+    interactJustPressed: boolean;
   } {
     const empty = {
       active: false,
@@ -479,6 +524,8 @@ export class InputManager {
       superJustPressed: false,
       flashJustPressed: false,
       gadgetJustPressed: false,
+      interactPressed: false,
+      interactJustPressed: false,
     };
     if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
       return empty;
@@ -533,11 +580,13 @@ export class InputManager {
     };
 
     // Standard Gamepad mapping:
-    // RT (7) / RB (5) = Attack; LT (6) / Y (3) = Super; A (0) / LB (4) = Flash; X (2) / B (1) = Gadget; Start (9) = Pause
+    // RT (7) / RB (5) = Attack; LT (6) = Super; A (0) / LB (4) = Flash; X (2) / B (1) = Gadget;
+    // Y (3) = Interact (Dead Circuit buy / repair); Start (9) = Pause
     const atkNow = btn(7) || btn(5);
-    const supNow = btn(6) || btn(3);
+    const supNow = btn(6);
     const flsNow = btn(0) || btn(4);
     const gdgNow = btn(2) || btn(1);
+    const intNow = btn(3);
     const pauseNow = btn(9);
 
     if (pauseNow && !this.prevGpPause) {
@@ -549,12 +598,14 @@ export class InputManager {
     const supJust = supNow && !this.prevGpSuper;
     const flsJust = flsNow && !this.prevGpFlash;
     const gdgJust = gdgNow && !this.prevGpGadget;
+    const intJust = intNow && !this.prevGpInteract;
 
     if (consumeEdges) {
       this.prevGpAttack = atkNow;
       this.prevGpSuper = supNow;
       this.prevGpFlash = flsNow;
       this.prevGpGadget = gdgNow;
+      this.prevGpInteract = intNow;
     }
 
     return {
@@ -570,6 +621,8 @@ export class InputManager {
       superJustPressed: supJust,
       flashJustPressed: flsJust,
       gadgetJustPressed: gdgJust,
+      interactPressed: intNow,
+      interactJustPressed: intJust,
     };
   }
 
@@ -703,6 +756,8 @@ export class InputManager {
         this.queuedFlashJustPressed = true;
       } else if (e.code === 'KeyQ' || e.code === 'KeyG') {
         this.queuedGadgetJustPressed = true;
+      } else if (e.code === 'KeyB') {
+        this.queuedInteractJustPressed = true;
       }
     }
   };
@@ -888,6 +943,7 @@ export class InputManager {
     this.prevGpSuper = false;
     this.prevGpFlash = false;
     this.prevGpGadget = false;
+    this.prevGpInteract = false;
     this.prevGpPause = false;
     this.dispatchGamepadStatus();
   };

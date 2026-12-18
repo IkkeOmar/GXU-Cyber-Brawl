@@ -31,7 +31,38 @@ export type SynthSoundId =
   | 'thorns'
   | 'phoenixRevive'
   | 'victory'
-  | 'defeat';
+  | 'defeat'
+  // Dead Circuit (outbreak) + ceremony
+  | 'roundStart'
+  | 'roundClear'
+  | 'specialRound'
+  | 'salvage'
+  | 'buy'
+  | 'buyFail'
+  | 'downed'
+  | 'revived'
+  | 'bleedout'
+  | 'breachTear'
+  | 'breachRepair'
+  | 'breachOpen'
+  | 'surge'
+  | 'emp'
+  | 'squadWipe'
+  | 'finalKill'
+  | 'callout';
+
+/** Sounds routed to the UI bus instead of the positional SFX bus. */
+const UI_BUS_SOUNDS: ReadonlySet<SynthSoundId> = new Set<SynthSoundId>([
+  'uiClick',
+  'uiHover',
+  'countdown',
+  'callout',
+]);
+
+/** Music attenuation under an announcer voice line: -8 dB. */
+const MUSIC_DUCK_GAIN = Math.pow(10, -8 / 20);
+const DUCK_ATTACK_SEC = 0.02;
+const DUCK_RELEASE_SEC = 0.4;
 
 export interface SynthAudioConfig {
   masterVolume: number;
@@ -55,16 +86,21 @@ const ARP_PATTERN = [
 
 /**
  * Procedural Web Audio synthesizer (100% Web Audio API, zero external audio files).
- * Features stereo directional panning, combo pitch escalation, Master/SFX/Music buses
- * with DynamicsCompressor limiting, and an adaptive procedural dark-synth combat loop.
+ * Features stereo directional panning, combo pitch escalation, Music / SFX / Voice / UI
+ * buses into a DynamicsCompressor limiter, music ducking under announcer voice lines,
+ * and an adaptive procedural dark-synth combat loop.
  */
 class CyberSynthAudio {
   private ctx: AudioContext | null = null;
   private compressor: DynamicsCompressorNode | null = null;
   private masterGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
+  private uiGain: GainNode | null = null;
+  private voiceGain: GainNode | null = null;
   private musicGain: GainNode | null = null;
+  private musicDuckGain: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private activeBus: 'sfx' | 'ui' = 'sfx';
 
   private muted = false;
   private masterVolume = 0.65;
@@ -248,7 +284,16 @@ class CyberSynthAudio {
   }
 
   private applyGains(): void {
-    if (!this.ctx || !this.masterGain || !this.sfxGain || !this.musicGain) return;
+    if (
+      !this.ctx ||
+      !this.masterGain ||
+      !this.sfxGain ||
+      !this.uiGain ||
+      !this.voiceGain ||
+      !this.musicGain
+    ) {
+      return;
+    }
     const now = this.ctx.currentTime;
     this.masterGain.gain.setTargetAtTime(
       this.muted ? 0 : this.masterVolume * 0.65,
@@ -256,6 +301,12 @@ class CyberSynthAudio {
       0.015
     );
     this.sfxGain.gain.setTargetAtTime(this.sfxVolume, now, 0.015);
+    this.uiGain.gain.setTargetAtTime(this.sfxVolume, now, 0.015);
+    this.voiceGain.gain.setTargetAtTime(
+      this.muted ? 0 : Math.min(1.2, this.sfxVolume * 1.15),
+      now,
+      0.015
+    );
     this.musicGain.gain.setTargetAtTime(
       this.musicEnabled ? this.musicVolume * 0.42 : 0,
       now,
@@ -289,9 +340,24 @@ class CyberSynthAudio {
       this.sfxGain.gain.value = this.sfxVolume;
       this.sfxGain.connect(this.masterGain);
 
+      this.uiGain = this.ctx.createGain();
+      this.uiGain.gain.value = this.sfxVolume;
+      this.uiGain.connect(this.masterGain);
+
+      this.voiceGain = this.ctx.createGain();
+      this.voiceGain.gain.value = this.muted
+        ? 0
+        : Math.min(1.2, this.sfxVolume * 1.15);
+      this.voiceGain.connect(this.masterGain);
+
+      // Music runs through a duck gain so announcer lines can dip it by 8 dB.
+      this.musicDuckGain = this.ctx.createGain();
+      this.musicDuckGain.gain.value = 1;
+      this.musicDuckGain.connect(this.masterGain);
+
       this.musicGain = this.ctx.createGain();
       this.musicGain.gain.value = this.musicEnabled ? this.musicVolume * 0.42 : 0;
-      this.musicGain.connect(this.masterGain);
+      this.musicGain.connect(this.musicDuckGain);
 
       this.noiseBuffer = this.buildNoiseBuffer(this.ctx);
     }
@@ -454,7 +520,7 @@ class CyberSynthAudio {
     panner: StereoPannerNode | null;
   } {
     const ctx = this.ctx!;
-    const bus = this.sfxGain!;
+    const bus = this.activeBus === 'ui' ? this.uiGain! : this.sfxGain!;
     if (Math.abs(pan) >= 0.04 && typeof ctx.createStereoPanner === 'function') {
       const panner = ctx.createStereoPanner();
       panner.pan.value = Math.max(-0.85, Math.min(0.85, pan));
@@ -549,6 +615,63 @@ class CyberSynthAudio {
     src.stop(t0 + duration + 0.02);
   }
 
+  /** Lazily created AudioContext (may still be locked before a user gesture). */
+  public getAudioContext(): AudioContext | null {
+    return this.ensureContext();
+  }
+
+  public isAudioRunning(): boolean {
+    return Boolean(this.ctx && this.ctx.state === 'running');
+  }
+
+  /** Decodes an announcer MP3; resolves to null when the browser cannot decode it. */
+  public async decodeVoiceData(data: ArrayBuffer): Promise<AudioBuffer | null> {
+    const ctx = this.ensureContext();
+    if (!ctx) return null;
+    try {
+      return await ctx.decodeAudioData(data.slice(0));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Plays a decoded announcer line on the voice bus and ducks the music under it.
+   * Returns the played duration in seconds, or 0 when nothing was played.
+   */
+  public playVoiceBuffer(buffer: AudioBuffer, gain = 1): number {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.voiceGain || this.muted || ctx.state !== 'running') return 0;
+
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const voiceGain = ctx.createGain();
+    voiceGain.gain.value = Math.max(0.05, Math.min(1.5, gain));
+    src.connect(voiceGain);
+    voiceGain.connect(this.voiceGain);
+    src.onended = () => {
+      src.disconnect();
+      voiceGain.disconnect();
+    };
+    src.start(ctx.currentTime + 0.02);
+    this.duckMusic(buffer.duration + 0.02);
+    return buffer.duration;
+  }
+
+  private duckMusic(durationSec: number): void {
+    const ctx = this.ctx;
+    const duck = this.musicDuckGain;
+    if (!ctx || !duck) return;
+    const now = ctx.currentTime;
+    const hold = Math.max(DUCK_ATTACK_SEC, durationSec);
+    const gain = duck.gain;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(gain.value, now);
+    gain.linearRampToValueAtTime(MUSIC_DUCK_GAIN, now + DUCK_ATTACK_SEC);
+    gain.setValueAtTime(MUSIC_DUCK_GAIN, now + hold);
+    gain.linearRampToValueAtTime(1, now + hold + DUCK_RELEASE_SEC);
+  }
+
   public playAt(sound: SynthSoundId, worldX?: number, worldY?: number): void {
     let pan = 0;
     let distAtten = 1;
@@ -571,13 +694,22 @@ class CyberSynthAudio {
     if (this.muted) return;
     const nowMs = performance.now();
     const minIntervalMs =
-      sound === 'hit' || sound === 'heal' ? 42 : sound === 'uiHover' ? 55 : 22;
+      sound === 'hit' || sound === 'heal'
+        ? 42
+        : sound === 'uiHover'
+          ? 55
+          : sound === 'salvage' || sound === 'callout'
+            ? 70
+            : sound === 'breachTear' || sound === 'breachRepair'
+              ? 90
+              : 22;
     const prev = this.lastPlayedAt[sound] ?? 0;
     if (nowMs - prev < minIntervalMs) return;
     this.lastPlayedAt[sound] = nowMs;
 
     this.unlock();
-    if (!this.ctx || !this.sfxGain) return;
+    if (!this.ctx || !this.sfxGain || !this.uiGain) return;
+    this.activeBus = UI_BUS_SOUNDS.has(sound) ? 'ui' : 'sfx';
 
     const jitter = 0.96 + Math.random() * 0.08;
     const g = Math.max(0.25, Math.min(1.2, gainScale));
@@ -794,6 +926,104 @@ class CyberSynthAudio {
         this.playTone('sawtooth', 392, 349.23, 0.18, 0.2, 0);
         this.playTone('sawtooth', 349.23, 293.66, 0.2, 0.2, 0.16);
         this.playTone('triangle', 261.63, 174.61, 0.42, 0.24, 0.34);
+        break;
+      }
+      case 'roundStart': {
+        this.playTone('sawtooth', 110, 220, 0.34, 0.2, 0);
+        this.playTone('sawtooth', 146.83, 293.66, 0.36, 0.16, 0.06);
+        this.playNoise(0.3, 'bandpass', 500, 2600, 0.16, 0.02, 2.0);
+        break;
+      }
+      case 'roundClear': {
+        this.playTone('triangle', 392, 392, 0.12, 0.2, 0);
+        this.playTone('triangle', 523.25, 523.25, 0.12, 0.2, 0.09);
+        this.playTone('sine', 659.25, 987.77, 0.34, 0.24, 0.18);
+        break;
+      }
+      case 'specialRound': {
+        this.playTone('square', 220, 440, 0.16, 0.16, 0);
+        this.playTone('square', 220, 440, 0.16, 0.16, 0.2);
+        this.playTone('sawtooth', 110, 55, 0.5, 0.24, 0.4);
+        this.playNoise(0.4, 'bandpass', 900, 200, 0.2, 0.4, 1.6);
+        break;
+      }
+      case 'salvage': {
+        this.playTone('sine', 1320 * jitter, 1760, 0.05, 0.07 * g, 0, pan);
+        break;
+      }
+      case 'buy': {
+        this.playTone('triangle', 659.25, 659.25, 0.07, 0.2, 0);
+        this.playTone('triangle', 987.77, 987.77, 0.08, 0.2, 0.06);
+        this.playTone('sine', 1318.51, 1318.51, 0.18, 0.22, 0.12);
+        this.playNoise(0.08, 'highpass', 3000, 5200, 0.1, 0.02);
+        break;
+      }
+      case 'buyFail': {
+        this.playTone('square', 160, 120, 0.12, 0.16, 0);
+        this.playTone('square', 130, 96, 0.14, 0.16, 0.1);
+        break;
+      }
+      case 'downed': {
+        this.playTone('sawtooth', 330, 82, 0.42, 0.24, 0);
+        this.playTone('sine', 165, 41, 0.46, 0.26, 0.04);
+        this.playNoise(0.3, 'lowpass', 900, 120, 0.2, 0.02, 1.2);
+        break;
+      }
+      case 'revived': {
+        this.playTone('sine', 261.63, 523.25, 0.18, 0.22, 0);
+        this.playTone('triangle', 392, 783.99, 0.2, 0.2, 0.08);
+        this.playTone('sine', 523.25, 1046.5, 0.3, 0.22, 0.16);
+        break;
+      }
+      case 'bleedout': {
+        this.playTone('sawtooth', 110, 55, 0.6, 0.22, 0);
+        this.playTone('sine', 82.41, 41, 0.62, 0.24, 0.05);
+        break;
+      }
+      case 'breachTear': {
+        this.playNoise(0.16, 'bandpass', 1800 * jitter, 420, 0.3 * g, 0, 1.4, pan);
+        this.playTone('square', 180 * jitter, 70, 0.12, 0.2 * g, 0, pan);
+        break;
+      }
+      case 'breachRepair': {
+        this.playNoise(0.06, 'bandpass', 2400, 900, 0.22 * g, 0, 2.0, pan);
+        this.playTone('triangle', 420 * jitter, 260, 0.09, 0.22 * g, 0.02, pan);
+        this.playTone('sine', 880, 1174.66, 0.1, 0.14 * g, 0.07, pan);
+        break;
+      }
+      case 'breachOpen': {
+        this.playNoise(0.42, 'lowpass', 1400, 80, 0.5, 0, 1.3);
+        this.playTone('sawtooth', 196, 98, 0.36, 0.24, 0);
+        this.playTone('square', 392, 392, 0.1, 0.14, 0.16);
+        this.playTone('square', 392, 392, 0.1, 0.14, 0.32);
+        break;
+      }
+      case 'surge': {
+        this.playTone('sawtooth', 293.66, 1174.66, 0.3, 0.2, 0);
+        this.playTone('sine', 587.33, 1760, 0.32, 0.18, 0.05);
+        this.playNoise(0.26, 'bandpass', 1400, 5200, 0.18, 0.03, 1.8);
+        break;
+      }
+      case 'emp': {
+        this.playNoise(0.5, 'bandpass', 5200, 220, 0.42, 0, 2.4);
+        this.playTone('sawtooth', 1800, 60, 0.42, 0.26, 0);
+        this.playTone('sine', 90, 30, 0.5, 0.34, 0.03);
+        break;
+      }
+      case 'squadWipe': {
+        this.playTone('sawtooth', 220, 110, 0.3, 0.24, 0);
+        this.playTone('sawtooth', 174.61, 87.31, 0.34, 0.24, 0.24);
+        this.playTone('triangle', 130.81, 65.41, 0.6, 0.28, 0.48);
+        break;
+      }
+      case 'finalKill': {
+        this.playNoise(0.5, 'lowpass', 1600, 60, 0.5, 0, 1.2);
+        this.playTone('triangle', 220, 44, 0.5, 0.42, 0);
+        this.playTone('sawtooth', 880, 220, 0.4, 0.16, 0.02);
+        break;
+      }
+      case 'callout': {
+        this.playTone('sine', 1480, 1660, 0.03, 0.06);
         break;
       }
     }

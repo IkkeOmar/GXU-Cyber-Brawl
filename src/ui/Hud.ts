@@ -3,12 +3,15 @@ import { CLASSES, HORDE_AUGMENTS } from '../data/classes';
 import { GADGETS } from '../data/gadgets';
 import type { AbilityPadElements } from '../input/InputManager';
 import type {
+  BotCallout,
   BrawlerMatchStats,
   BrawlerState,
   ClassId,
   GadgetId,
   HordeAugmentId,
   KillFeedEntry,
+  OutbreakPrompt,
+  OutbreakState,
   SettingsState,
   SimulationSnapshot,
   TeamId,
@@ -35,9 +38,14 @@ export interface HudOptions {
   onResume: () => void;
   onPlayAgain: () => void;
   onBackToLobby: () => void;
+  /** Dead Circuit: start the next round early during intermission. */
+  onStartNextRound?: () => void;
 }
 
 const FLASH_MAX_COOLDOWN = 10;
+const BLEEDOUT_MAX_SEC = 30;
+const COUNTER_DURATION_MS = 900;
+const COUNTER_STAGGER_MS = 70;
 const RING_RADIUS = 46;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
@@ -95,6 +103,7 @@ export class Hud {
   private readonly onResume: () => void;
   private readonly onPlayAgain: () => void;
   private readonly onBackToLobby: () => void;
+  private readonly onStartNextRound?: () => void;
   private readonly minimap: TacticalMinimap;
   private readonly settingsModal: SettingsModal;
   private readonly unsubSettings: () => void;
@@ -137,6 +146,36 @@ export class Hud {
   private muteChipBtn!: HTMLButtonElement;
   private hudGamepadPillEl!: HTMLSpanElement;
   private killFeedEl!: HTMLDivElement;
+
+  // Dead Circuit (outbreak) HUD
+  private outbreakHudEl!: HTMLDivElement;
+  private outbreakRoundEl!: HTMLSpanElement;
+  private outbreakTypeEl!: HTMLSpanElement;
+  private outbreakTitleEl!: HTMLSpanElement;
+  private outbreakRemainingEl!: HTMLSpanElement;
+  private outbreakIntermissionEl!: HTMLSpanElement;
+  private salvageValEl!: HTMLSpanElement;
+  private doubleSalvageChipEl!: HTMLSpanElement;
+  private overclockChipEl!: HTMLSpanElement;
+  private breachRowEl!: HTMLDivElement;
+  private nextRoundBtn!: HTMLButtonElement;
+  private promptEl!: HTMLDivElement;
+  private promptLabelEl!: HTMLDivElement;
+  private promptDetailEl!: HTMLDivElement;
+  private promptCostEl!: HTMLSpanElement;
+  private promptKeyEl!: HTMLSpanElement;
+  private promptBarFillEl!: HTMLDivElement;
+  private squadStatusEl!: HTMLDivElement;
+  private calloutFeedEl!: HTMLDivElement;
+  private downedOverlayEl!: HTMLDivElement;
+  private downedTitleEl!: HTMLDivElement;
+  private downedTimerEl!: HTMLSpanElement;
+  private downedBarFillEl!: HTMLDivElement;
+  private downedHintEl!: HTMLDivElement;
+  private outbreakBannerEl!: HTMLDivElement;
+  private letterboxEl!: HTMLDivElement;
+  private letterboxHintEl!: HTMLDivElement;
+  private interactBtn!: HTMLButtonElement;
 
   // Pause overlay
   private pauseOverlayEl!: HTMLDivElement;
@@ -212,6 +251,26 @@ export class Hud {
   private calloutExpiresAt = 0;
   private lastCalloutVisible = false;
 
+  // Dead Circuit diff caches
+  private lastOutbreakKey = '';
+  private lastBreachKey = '';
+  private lastPromptKey = '';
+  private lastSquadKey = '';
+  private lastCalloutFeedKey = '';
+  private lastDownedKey = '';
+  private lastOutbreakBannerKey = '';
+  private lastLetterboxKey = '';
+  private lastNextRoundKey = '';
+  private lastInteractBtnVisible: boolean | null = null;
+  private lastCountdownPop = false;
+  private outbreakBannerUntil = 0;
+  private lastOutbreakRound = 0;
+  private lastOutbreakIntermission = false;
+  private lastOutbreakWiped = false;
+  private lastBreachedIds = '';
+  private counterRafId = 0;
+  private counterTargets: Array<{ el: HTMLElement; to: number; delay: number; format: (v: number) => string }> = [];
+
   constructor(options: HudOptions) {
     initCyberTooltips();
     loadSettings();
@@ -219,6 +278,7 @@ export class Hud {
     this.onResume = options.onResume;
     this.onPlayAgain = options.onPlayAgain;
     this.onBackToLobby = options.onBackToLobby;
+    this.onStartNextRound = options.onStartNextRound;
 
     this.minimap = new TacticalMinimap();
 
@@ -274,6 +334,9 @@ export class Hud {
     this.minimap.reset();
     this.minimap.setEnabled(loadSettings().showMinimap);
     this.resetCalloutState();
+    this.resetOutbreakState();
+    this.stopCounters();
+    this.setLetterbox(false);
     this.syncMuteButton();
   }
 
@@ -285,6 +348,21 @@ export class Hud {
     this.pauseOverlayEl.classList.add('hidden');
     this.augmentDraftOverlayEl.classList.add('hidden');
     this.gameOverRendered = false;
+    this.stopCounters();
+    this.setLetterbox(false);
+  }
+
+  /** Cinematic bars (intro flyover + final-kill slow motion). Dirty-checked. */
+  public setLetterbox(active: boolean, hint = ''): void {
+    const key = `${active ? 1 : 0}|${hint}`;
+    if (key === this.lastLetterboxKey) return;
+    this.lastLetterboxKey = key;
+    this.letterboxEl.classList.toggle('hidden', !active);
+    this.letterboxEl.classList.toggle('is-slowmo', active && hint.length === 0);
+    if (this.letterboxHintEl.textContent !== hint) {
+      this.letterboxHintEl.textContent = hint;
+    }
+    this.letterboxHintEl.classList.toggle('hidden', hint.length === 0);
   }
 
   public setPaused(paused: boolean): void {
@@ -302,6 +380,7 @@ export class Hud {
       superEl: this.superBtn,
       flashEl: this.flashBtn,
       gadgetEl: this.gadgetBtn,
+      interactEl: this.interactBtn,
     };
   }
 
@@ -322,13 +401,17 @@ export class Hud {
     const isControl = snapshot.mode === 'control' && snapshot.controlZone !== null;
     const isBounty = snapshot.mode === 'bounty';
     const isHorde = snapshot.mode === 'horde' && snapshot.horde !== null;
+    const outbreak = snapshot.outbreak ?? null;
+    const isOutbreak = snapshot.mode === 'outbreak' && outbreak !== null;
 
     const blueLabel = isBounty
       ? `★ YOU:${snapshot.player?.bountyValue ?? 2}`
       : isHorde
         ? 'SQUAD'
-        : 'BLUE';
-    const redLabel = isBounty ? 'RED ★' : isHorde ? 'ZOMBIES' : 'RED';
+        : isOutbreak
+          ? 'SALVAGE'
+          : 'BLUE';
+    const redLabel = isBounty ? 'RED ★' : isHorde || isOutbreak ? 'ZOMBIES' : 'RED';
     if (blueLabel !== this.lastBlueLabelText) {
       this.lastBlueLabelText = blueLabel;
       this.blueSideLabelEl.textContent = blueLabel;
@@ -342,12 +425,16 @@ export class Hud {
       ? `${Math.min(100, Math.floor(snapshot.controlZone!.blueProgress))}%`
       : isHorde
         ? String(snapshot.horde!.score)
-        : String(snapshot.blueScore);
+        : isOutbreak
+          ? String(outbreak?.salvage ?? 0)
+          : String(snapshot.blueScore);
     const redText = isControl
       ? `${Math.min(100, Math.floor(snapshot.controlZone!.redProgress))}%`
-      : isHorde
-        ? String(snapshot.horde!.zombiesRemaining)
-        : String(snapshot.redScore);
+      : isOutbreak
+        ? String(outbreak?.zombiesRemaining ?? 0)
+        : isHorde
+          ? String(snapshot.horde!.zombiesRemaining)
+          : String(snapshot.redScore);
 
     if (blueText !== this.lastBlueScoreText) {
       this.lastBlueScoreText = blueText;
@@ -358,7 +445,9 @@ export class Hud {
       this.redScoreEl.textContent = redText;
     }
 
-    const timerText = formatTimer(snapshot.matchTimeRemaining);
+    const timerText = isOutbreak
+      ? formatTimer(snapshot.elapsed)
+      : formatTimer(snapshot.matchTimeRemaining);
     if (timerText !== this.lastTimerText) {
       this.lastTimerText = timerText;
       this.timerEl.textContent = timerText;
@@ -371,9 +460,11 @@ export class Hud {
           ? 'BOUNTY • STAR HUNT'
           : snapshot.mode === 'control'
             ? 'CYBER CONTROL • KOTH'
-            : snapshot.horde?.endless
-              ? 'CYBER HORDE • ENDLESS'
-              : 'CYBER HORDE • CO-OP PVE';
+            : snapshot.mode === 'outbreak'
+              ? 'DEAD CIRCUIT • ENDLESS SURVIVAL PVE'
+              : snapshot.horde?.endless
+                ? 'CYBER HORDE • ENDLESS'
+                : 'CYBER HORDE • CO-OP PVE';
     if (modeTagText !== this.lastModeTagText) {
       this.lastModeTagText = modeTagText;
       this.modeTagEl.textContent = modeTagText;
@@ -391,9 +482,10 @@ export class Hud {
         Boolean(snapshot.horde?.bossActive));
     synth.setMusicTension(highTension);
 
-    // 1b. Cyber Control bar & Cyber Horde wave/boss bars
+    // 1b. Cyber Control bar, Cyber Horde wave/boss bars & Dead Circuit HUD
     this.updateControlBar(snapshot);
     this.updateHordeHud(snapshot);
+    this.updateOutbreakHud(snapshot);
 
     // 2. Core Grab 15s win-countdown banner
     let bannerKey = '';
@@ -429,7 +521,7 @@ export class Hud {
       }
     }
 
-    // 3. Pre-match 3-2-1 countdown
+    // 3. Pre-match 3-2-1 countdown (re-triggers the pop animation on every digit)
     let cdText = '';
     if (snapshot.phase === 'countdown') {
       const ceilSec = Math.ceil(snapshot.countdownTimer);
@@ -439,6 +531,12 @@ export class Hud {
       this.lastCountdownText = cdText;
       this.countdownEl.textContent = cdText;
       this.countdownEl.classList.toggle('hidden', cdText.length === 0);
+      if (cdText.length > 0) {
+        this.lastCountdownPop = !this.lastCountdownPop;
+        this.countdownEl.classList.toggle('is-pop-a', this.lastCountdownPop);
+        this.countdownEl.classList.toggle('is-pop-b', !this.lastCountdownPop);
+        this.countdownEl.classList.toggle('is-go', cdText === 'BRAWL!');
+      }
     }
 
     // 4. Kill feed (last 3 entries with class icons)
@@ -468,11 +566,37 @@ export class Hud {
   }
 
   public destroy(): void {
+    this.stopCounters();
     window.removeEventListener('keydown', this.handlePostMatchKeyDown);
     this.unsubSettings();
     this.unsubGamepad();
     this.settingsModal.destroy();
     this.root.remove();
+  }
+
+  private resetOutbreakState(): void {
+    this.lastOutbreakKey = '';
+    this.lastBreachKey = '';
+    this.lastPromptKey = '';
+    this.lastSquadKey = '';
+    this.lastCalloutFeedKey = '';
+    this.lastDownedKey = '';
+    this.lastOutbreakBannerKey = '';
+    this.lastNextRoundKey = '';
+    this.lastInteractBtnVisible = null;
+    this.lastCountdownPop = false;
+    this.outbreakBannerUntil = 0;
+    this.lastOutbreakRound = 0;
+    this.lastOutbreakIntermission = false;
+    this.lastOutbreakWiped = false;
+    this.lastBreachedIds = '';
+    this.outbreakHudEl.classList.add('hidden');
+    this.promptEl.classList.add('hidden');
+    this.squadStatusEl.classList.add('hidden');
+    this.calloutFeedEl.classList.add('hidden');
+    this.downedOverlayEl.classList.add('hidden');
+    this.outbreakBannerEl.classList.add('hidden');
+    this.nextRoundBtn.classList.add('hidden');
   }
 
   private resetCalloutState(): void {
@@ -821,6 +945,440 @@ export class Hud {
       ? `control-status-badge ${badgeMod}`
       : 'control-status-badge';
     this.controlBadgeEl.textContent = badgeText;
+  }
+
+  // ================= DEAD CIRCUIT (OUTBREAK) HUD =================
+
+  private updateOutbreakHud(snapshot: SimulationSnapshot): void {
+    const o = snapshot.outbreak ?? null;
+    const isOutbreak = snapshot.mode === 'outbreak' && o !== null;
+
+    if (this.lastInteractBtnVisible !== isOutbreak) {
+      this.lastInteractBtnVisible = isOutbreak;
+      this.interactBtn.classList.toggle('hidden', !isOutbreak);
+    }
+
+    if (!isOutbreak || !o) {
+      if (this.lastOutbreakKey !== 'hidden') {
+        this.lastOutbreakKey = 'hidden';
+        this.outbreakHudEl.classList.add('hidden');
+      }
+      if (this.lastPromptKey !== 'hidden') {
+        this.lastPromptKey = 'hidden';
+        this.promptEl.classList.add('hidden');
+      }
+      if (this.lastSquadKey !== 'hidden') {
+        this.lastSquadKey = 'hidden';
+        this.squadStatusEl.classList.add('hidden');
+      }
+      if (this.lastDownedKey !== 'hidden') {
+        this.lastDownedKey = 'hidden';
+        this.downedOverlayEl.classList.add('hidden');
+      }
+      if (this.lastOutbreakBannerKey !== 'hidden') {
+        this.lastOutbreakBannerKey = 'hidden';
+        this.outbreakBannerEl.className = 'outbreak-banner hidden';
+      }
+      if (this.lastNextRoundKey !== 'hidden') {
+        this.lastNextRoundKey = 'hidden';
+        this.nextRoundBtn.classList.add('hidden');
+      }
+      if (this.lastCalloutFeedKey !== 'hidden') {
+        this.lastCalloutFeedKey = 'hidden';
+        this.calloutFeedEl.classList.add('hidden');
+      }
+      return;
+    }
+
+    const interText =
+      o.intermissionTimer > 0 ? `NEXT ROUND ${o.intermissionTimer.toFixed(1)}s` : '';
+    const typeText =
+      o.roundType === 'frenzy'
+        ? 'FRENZY'
+        : o.roundType === 'boss'
+          ? 'BOSS'
+          : 'NORMAL';
+    const dblText =
+      o.doubleSalvageTimer > 0 ? `2× SALVAGE ${Math.ceil(o.doubleSalvageTimer)}s` : '';
+    const ocText =
+      o.overclockTimer > 0 ? `OVERCLOCK ${Math.ceil(o.overclockTimer)}s` : '';
+    const outbreakKey = [
+      o.round,
+      typeText,
+      o.roundTitle,
+      o.zombiesRemaining,
+      o.totalRoundZombies,
+      interText,
+      o.salvage,
+      dblText,
+      ocText,
+    ].join('|');
+
+    if (outbreakKey !== this.lastOutbreakKey) {
+      this.lastOutbreakKey = outbreakKey;
+      this.outbreakHudEl.classList.remove('hidden');
+      this.outbreakRoundEl.textContent = `ROUND ${o.round}`;
+      this.outbreakTypeEl.textContent = typeText;
+      this.outbreakTypeEl.className = `outbreak-round-type is-${o.roundType}`;
+      this.outbreakTitleEl.textContent = o.roundTitle;
+      this.outbreakRemainingEl.textContent = `LEFT: ${o.zombiesRemaining}/${o.totalRoundZombies}`;
+      this.outbreakIntermissionEl.textContent = interText;
+      this.outbreakIntermissionEl.classList.toggle('hidden', interText.length === 0);
+      this.salvageValEl.textContent = `⚙ ${o.salvage.toLocaleString()}`;
+      this.doubleSalvageChipEl.textContent = dblText;
+      this.doubleSalvageChipEl.classList.toggle('hidden', dblText.length === 0);
+      this.overclockChipEl.textContent = ocText;
+      this.overclockChipEl.classList.toggle('hidden', ocText.length === 0);
+    }
+
+    this.updateBreaches(o);
+    this.updatePrompt(o.prompt, snapshot.phase);
+    this.updateSquadStatus(snapshot);
+    this.updateDownedUi(snapshot);
+    this.updateCalloutFeed(snapshot);
+    this.updateOutbreakBanner(o);
+
+    const canSkip =
+      o.intermissionTimer > 0 && snapshot.phase === 'playing' && !o.squadWiped;
+    const nextKey = canSkip ? String(o.round) : '';
+    if (nextKey !== this.lastNextRoundKey) {
+      this.lastNextRoundKey = nextKey;
+      this.nextRoundBtn.classList.toggle('hidden', !canSkip);
+      if (canSkip) {
+        this.nextRoundBtn.textContent = `▶ START ROUND ${o.round + 1}`;
+      }
+    }
+  }
+
+  private updateBreaches(o: OutbreakState): void {
+    let key = '';
+    for (let i = 0; i < o.breaches.length; i++) {
+      const b = o.breaches[i];
+      const tearing = b.planks > 0 && b.queued > 0;
+      key += `${b.id}:${b.planks}/${b.maxPlanks}:${b.queued}:${
+        tearing ? Math.round(b.tearProgress * 10) : 0
+      }|`;
+    }
+    if (key === this.lastBreachKey) return;
+    this.lastBreachKey = key;
+
+    const previousBreached = this.lastBreachedIds;
+    let breachedIds = '';
+    this.breachRowEl.innerHTML = '';
+    for (let i = 0; i < o.breaches.length; i++) {
+      const b = o.breaches[i];
+      const open = b.planks <= 0;
+      if (open) breachedIds += `${b.id},`;
+
+      const card = document.createElement('div');
+      card.className = open
+        ? 'breach-card is-breached'
+        : b.planks < b.maxPlanks
+          ? 'breach-card is-damaged'
+          : 'breach-card';
+
+      const pips = document.createElement('div');
+      pips.className = 'breach-pips';
+      for (let p = 0; p < b.maxPlanks; p++) {
+        const pip = document.createElement('span');
+        pip.className = p < b.planks ? 'breach-pip is-on' : 'breach-pip';
+        pips.appendChild(pip);
+      }
+
+      const label = document.createElement('span');
+      label.className = 'breach-label';
+      label.textContent = open ? 'BREACHED' : `${b.planks}/${b.maxPlanks}`;
+      card.append(pips, label);
+
+      if (b.queued > 0) {
+        const queue = document.createElement('span');
+        queue.className = 'breach-queue';
+        queue.textContent = `☠${b.queued}`;
+        card.appendChild(queue);
+      }
+
+      this.breachRowEl.appendChild(card);
+    }
+
+    this.breachRowEl.classList.toggle('is-alarm', breachedIds.length > 0);
+    this.lastBreachedIds = breachedIds;
+
+    const prevSet = new Set(previousBreached.split(',').filter(Boolean));
+    for (const id of breachedIds.split(',').filter(Boolean)) {
+      if (!prevSet.has(id)) {
+        this.triggerCallout('⚠ BREACH POINT TORN OPEN!');
+        break;
+      }
+    }
+  }
+
+  private updatePrompt(prompt: OutbreakPrompt | null, phase: string): void {
+    if (!prompt || phase === 'gameover') {
+      if (this.lastPromptKey !== 'hidden') {
+        this.lastPromptKey = 'hidden';
+        this.promptEl.classList.add('hidden');
+      }
+      return;
+    }
+
+    const pct = Math.round(Math.max(0, Math.min(1, prompt.progress)) * 100);
+    const key = `${prompt.kind}|${prompt.targetId}|${prompt.label}|${prompt.cost}|${
+      prompt.affordable ? 1 : 0
+    }|${pct}`;
+    if (key === this.lastPromptKey) return;
+    this.lastPromptKey = key;
+
+    this.promptEl.classList.remove('hidden');
+    this.promptEl.classList.toggle('is-affordable', prompt.affordable);
+    this.promptEl.classList.toggle('is-poor', !prompt.affordable);
+    this.promptEl.classList.toggle('is-repair', prompt.kind === 'repair');
+    this.promptLabelEl.textContent = prompt.label;
+    this.promptDetailEl.textContent = prompt.detail;
+    this.promptCostEl.textContent = `⚙ ${prompt.cost.toLocaleString()}`;
+    this.promptBarFillEl.style.width = `${pct}%`;
+  }
+
+  private updateSquadStatus(snapshot: SimulationSnapshot): void {
+    let key = '';
+    for (let i = 0; i < snapshot.brawlers.length; i++) {
+      const b = snapshot.brawlers[i];
+      if (b.team !== 'blue' || b.isZombie) continue;
+      key += `${b.id}:${b.downed ? 1 : 0}:${b.alive ? 1 : 0}:${
+        b.downed ? Math.ceil(b.bleedoutTimer) : 0
+      }:${Math.round(b.reviveProgress * 20)}|`;
+    }
+    if (key === this.lastSquadKey) return;
+    this.lastSquadKey = key;
+
+    this.squadStatusEl.innerHTML = '';
+    let anyDown = false;
+    for (let i = 0; i < snapshot.brawlers.length; i++) {
+      const b = snapshot.brawlers[i];
+      if (b.team !== 'blue' || b.isZombie) continue;
+
+      const chip = document.createElement('div');
+      const reviving = b.reviveProgress > 0 && b.reviveTargetId !== null;
+      let state = `${Math.max(0, Math.round((b.hp / Math.max(1, b.maxHp)) * 100))}% HP`;
+      let mod = 'is-ok';
+      if (b.downed) {
+        anyDown = true;
+        state = `DOWNED ${Math.max(0, Math.ceil(b.bleedoutTimer))}s`;
+        mod = 'is-downed';
+      } else if (!b.alive) {
+        anyDown = true;
+        state = 'OUT';
+        mod = 'is-out';
+      } else if (reviving) {
+        state = `REVIVING ${Math.round(b.reviveProgress * 100)}%`;
+        mod = 'is-reviving';
+      }
+
+      chip.className = `squad-chip ${mod}`;
+      const name = document.createElement('span');
+      name.className = 'squad-chip__name';
+      name.textContent = b.isPlayer ? 'YOU' : b.name;
+      const status = document.createElement('span');
+      status.className = 'squad-chip__state';
+      status.textContent = state;
+      chip.append(name, status);
+
+      if (b.downed || reviving) {
+        const track = document.createElement('div');
+        track.className = 'squad-chip__bar';
+        const fill = document.createElement('div');
+        fill.className = 'squad-chip__fill';
+        fill.style.width = `${Math.round(
+          (reviving ? b.reviveProgress : b.bleedoutTimer / BLEEDOUT_MAX_SEC) * 100
+        )}%`;
+        track.appendChild(fill);
+        chip.appendChild(track);
+      }
+
+      this.squadStatusEl.appendChild(chip);
+    }
+    this.squadStatusEl.classList.toggle('hidden', this.squadStatusEl.childElementCount === 0);
+    this.squadStatusEl.classList.toggle('is-alarm', anyDown);
+  }
+
+  private updateDownedUi(snapshot: SimulationSnapshot): void {
+    const player = snapshot.player;
+    const downed = Boolean(player && player.downed && snapshot.phase === 'playing');
+
+    let reviverPct = 0;
+    if (downed && player) {
+      for (let i = 0; i < snapshot.brawlers.length; i++) {
+        const b = snapshot.brawlers[i];
+        if (b.reviveTargetId === player.id) {
+          reviverPct = Math.max(reviverPct, Math.round(b.reviveProgress * 100));
+        }
+      }
+    }
+
+    const bleed = player ? Math.max(0, Math.ceil(player.bleedoutTimer)) : 0;
+    const key = downed ? `1|${bleed}|${reviverPct}` : '0';
+    if (key === this.lastDownedKey) return;
+    this.lastDownedKey = key;
+
+    this.downedOverlayEl.classList.toggle('hidden', !downed);
+    if (!downed || !player) return;
+
+    const beingRevived = reviverPct > 0;
+    this.downedTitleEl.textContent = beingRevived ? 'BEING REVIVED' : 'YOU ARE DOWNED';
+    this.downedTimerEl.textContent = beingRevived
+      ? `${reviverPct}%`
+      : `BLEED OUT IN ${bleed}s`;
+    this.downedBarFillEl.style.width = beingRevived
+      ? `${reviverPct}%`
+      : `${Math.max(0, Math.min(100, Math.round((bleed / BLEEDOUT_MAX_SEC) * 100)))}%`;
+    this.downedBarFillEl.classList.toggle('is-revive', beingRevived);
+    this.downedHintEl.textContent = beingRevived
+      ? 'Hold on — a teammate is pulling you up.'
+      : 'A teammate within 1.5 tiles revives you automatically.';
+  }
+
+  private updateCalloutFeed(snapshot: SimulationSnapshot): void {
+    const all = Array.isArray(snapshot.callouts) ? snapshot.callouts : [];
+    const recent = all.length > 4 ? all.slice(-4) : all;
+    const key = recent.map((c) => c.id).join('|');
+    if (key === this.lastCalloutFeedKey) return;
+    this.lastCalloutFeedKey = key;
+
+    this.calloutFeedEl.innerHTML = '';
+    this.calloutFeedEl.classList.toggle('hidden', recent.length === 0);
+    for (let i = 0; i < recent.length; i++) {
+      this.calloutFeedEl.appendChild(this.createCalloutRow(recent[i]));
+    }
+  }
+
+  private createCalloutRow(callout: BotCallout): HTMLDivElement {
+    const row = document.createElement('div');
+    row.className = `callout-feed-row is-${callout.kind}`;
+
+    const icon = document.createElement('span');
+    icon.className = 'callout-feed-row__icon';
+    icon.textContent =
+      callout.kind === 'revive'
+        ? '✚'
+        : callout.kind === 'danger'
+          ? '⚠'
+          : callout.kind === 'objective'
+            ? '◈'
+            : callout.kind === 'assist'
+              ? '⚡'
+              : callout.kind === 'status'
+                ? '●'
+                : '☠';
+
+    const name = document.createElement('span');
+    name.className = 'callout-feed-row__name';
+    name.textContent = callout.brawlerName;
+
+    const text = document.createElement('span');
+    text.className = 'callout-feed-row__text';
+    text.textContent = callout.text;
+
+    row.append(icon, name, text);
+    return row;
+  }
+
+  private updateOutbreakBanner(o: OutbreakState): void {
+    const now = performance.now();
+    if (o.squadWiped && !this.lastOutbreakWiped) {
+      this.outbreakBannerUntil = now + 4000;
+    } else if (
+      o.intermissionTimer > 0 &&
+      !this.lastOutbreakIntermission &&
+      o.round > 0 &&
+      !o.squadWiped
+    ) {
+      this.outbreakBannerUntil = now + 2200;
+    }
+    this.lastOutbreakWiped = o.squadWiped;
+    this.lastOutbreakIntermission = o.intermissionTimer > 0;
+
+    let text = '';
+    let mod = '';
+    if (o.squadWiped) {
+      text = '☠ SQUAD WIPED';
+      mod = 'is-wipe';
+    } else if (now < this.outbreakBannerUntil) {
+      text = `✔ ROUND ${o.round} CLEARED`;
+      mod = 'is-clear';
+    }
+
+    const key = `${text}|${mod}`;
+    if (key === this.lastOutbreakBannerKey) return;
+    this.lastOutbreakBannerKey = key;
+    this.outbreakBannerEl.className = text
+      ? `outbreak-banner ${mod}`
+      : 'outbreak-banner hidden';
+    if (text) {
+      this.outbreakBannerEl.textContent = text;
+    }
+  }
+
+  // ================= POST-MATCH COUNTER ANIMATION =================
+
+  private markCounter(el: HTMLElement, to: number, compact = false): void {
+    el.dataset.countTo = String(to);
+    el.dataset.countCompact = compact ? '1' : '0';
+    el.textContent = '0';
+  }
+
+  private startCounters(): void {
+    this.stopCounters();
+    const nodes =
+      this.matchEndOverlayEl.querySelectorAll<HTMLElement>('[data-count-to]');
+    if (nodes.length === 0) return;
+
+    const startedAt = performance.now();
+    nodes.forEach((el, idx) => {
+      const to = Number(el.dataset.countTo ?? '0');
+      const compact = el.dataset.countCompact === '1';
+      const format = compact
+        ? (v: number): string => formatCompactNum(v)
+        : (v: number): string => String(Math.round(v));
+      el.textContent = format(0);
+      this.counterTargets.push({
+        el,
+        to,
+        delay: idx * COUNTER_STAGGER_MS,
+        format,
+      });
+    });
+
+    const tick = (nowMs: number): void => {
+      let active = false;
+      for (let i = 0; i < this.counterTargets.length; i++) {
+        const t = this.counterTargets[i];
+        const local = nowMs - startedAt - t.delay;
+        if (local <= 0) {
+          active = true;
+          continue;
+        }
+        const p = Math.min(1, local / COUNTER_DURATION_MS);
+        const eased = 1 - Math.pow(1 - p, 3);
+        const text = t.format(t.to * eased);
+        if (t.el.textContent !== text) {
+          t.el.textContent = text;
+        }
+        if (p < 1) active = true;
+      }
+      if (active) {
+        this.counterRafId = requestAnimationFrame(tick);
+      } else {
+        this.counterRafId = 0;
+      }
+    };
+    this.counterRafId = requestAnimationFrame(tick);
+  }
+
+  private stopCounters(): void {
+    if (this.counterRafId !== 0) {
+      cancelAnimationFrame(this.counterRafId);
+      this.counterRafId = 0;
+    }
+    this.counterTargets = [];
   }
 
   private updateAbilityCluster(player: BrawlerState | null): void {
@@ -1574,7 +2132,158 @@ export class Hud {
     this.gadgetBtn.prepend(gadgetRing.svg);
     this.gadgetBtn.appendChild(this.gadgetCdTextEl);
 
-    cluster.append(this.attackBtn, this.superBtn, this.flashBtn, this.gadgetBtn);
+    // Interact Button (Dead Circuit only: hold to buy / repair)
+    this.interactBtn = document.createElement('button');
+    this.interactBtn.type = 'button';
+    this.interactBtn.className = 'ability-btn ability-btn--interact hidden';
+    this.interactBtn.setAttribute('data-hud-interactive', 'true');
+    this.interactBtn.innerHTML = `
+      <span class="ability-btn__glyph">⚙</span>
+      <span class="ability-key-hint">B / Y</span>
+      <span class="ability-btn__label">INTERACT</span>
+    `;
+    this.interactBtn.dataset.tooltipTitle = 'Interact (B / Gamepad Y)';
+    this.interactBtn.dataset.tooltip =
+      'Hold near a Dead Circuit station to buy, or near a Breach Point to repair a plank.';
+
+    cluster.append(
+      this.interactBtn,
+      this.attackBtn,
+      this.superBtn,
+      this.flashBtn,
+      this.gadgetBtn
+    );
+
+    // ================= DEAD CIRCUIT HUD =================
+    this.outbreakHudEl = document.createElement('div');
+    this.outbreakHudEl.className = 'outbreak-hud hidden';
+
+    const roundRow = document.createElement('div');
+    roundRow.className = 'outbreak-round-row';
+    this.outbreakRoundEl = document.createElement('span');
+    this.outbreakRoundEl.className = 'outbreak-round-tag';
+    this.outbreakTypeEl = document.createElement('span');
+    this.outbreakTypeEl.className = 'outbreak-round-type';
+    this.outbreakTitleEl = document.createElement('span');
+    this.outbreakTitleEl.className = 'outbreak-round-title';
+    this.outbreakRemainingEl = document.createElement('span');
+    this.outbreakRemainingEl.className = 'outbreak-remaining-tag';
+    this.outbreakIntermissionEl = document.createElement('span');
+    this.outbreakIntermissionEl.className = 'outbreak-intermission-tag hidden';
+    roundRow.append(
+      this.outbreakRoundEl,
+      this.outbreakTypeEl,
+      this.outbreakTitleEl,
+      this.outbreakRemainingEl,
+      this.outbreakIntermissionEl
+    );
+
+    const salvageRow = document.createElement('div');
+    salvageRow.className = 'outbreak-salvage-row';
+    const salvageLabel = document.createElement('span');
+    salvageLabel.className = 'outbreak-salvage-label';
+    salvageLabel.textContent = 'SQUAD SALVAGE';
+    this.salvageValEl = document.createElement('span');
+    this.salvageValEl.className = 'outbreak-salvage-val';
+    this.doubleSalvageChipEl = document.createElement('span');
+    this.doubleSalvageChipEl.className = 'outbreak-surge-chip is-salvage hidden';
+    this.overclockChipEl = document.createElement('span');
+    this.overclockChipEl.className = 'outbreak-surge-chip is-overclock hidden';
+    salvageRow.append(
+      salvageLabel,
+      this.salvageValEl,
+      this.doubleSalvageChipEl,
+      this.overclockChipEl
+    );
+
+    this.breachRowEl = document.createElement('div');
+    this.breachRowEl.className = 'outbreak-breach-row';
+
+    this.nextRoundBtn = document.createElement('button');
+    this.nextRoundBtn.type = 'button';
+    this.nextRoundBtn.className = 'outbreak-next-round-btn hidden';
+    this.nextRoundBtn.setAttribute('data-hud-interactive', 'true');
+    this.nextRoundBtn.dataset.tooltipTitle = 'Start Next Round';
+    this.nextRoundBtn.dataset.tooltip =
+      'Skip the remaining intermission and start the next round immediately.';
+    this.nextRoundBtn.addEventListener('click', () => {
+      synth.unlock();
+      synth.play('uiClick');
+      this.onStartNextRound?.();
+    });
+
+    this.outbreakHudEl.append(
+      roundRow,
+      salvageRow,
+      this.breachRowEl,
+      this.nextRoundBtn
+    );
+
+    // Buy / repair prompt
+    this.promptEl = document.createElement('div');
+    this.promptEl.className = 'outbreak-prompt hidden';
+    const promptHead = document.createElement('div');
+    promptHead.className = 'outbreak-prompt__head';
+    this.promptLabelEl = document.createElement('div');
+    this.promptLabelEl.className = 'outbreak-prompt__label';
+    this.promptCostEl = document.createElement('span');
+    this.promptCostEl.className = 'outbreak-prompt__cost';
+    promptHead.append(this.promptLabelEl, this.promptCostEl);
+    this.promptDetailEl = document.createElement('div');
+    this.promptDetailEl.className = 'outbreak-prompt__detail';
+    const promptTrack = document.createElement('div');
+    promptTrack.className = 'outbreak-prompt__track';
+    this.promptBarFillEl = document.createElement('div');
+    this.promptBarFillEl.className = 'outbreak-prompt__fill';
+    promptTrack.appendChild(this.promptBarFillEl);
+    this.promptKeyEl = document.createElement('span');
+    this.promptKeyEl.className = 'outbreak-prompt__key';
+    this.promptKeyEl.textContent = 'HOLD B / Y';
+    this.promptEl.append(promptHead, this.promptDetailEl, promptTrack, this.promptKeyEl);
+
+    // Squad status (downed / bleed-out / revive progress)
+    this.squadStatusEl = document.createElement('div');
+    this.squadStatusEl.className = 'squad-status hidden';
+
+    // Teammate callout feed
+    this.calloutFeedEl = document.createElement('div');
+    this.calloutFeedEl.className = 'callout-feed hidden';
+
+    // Local player downed overlay
+    this.downedOverlayEl = document.createElement('div');
+    this.downedOverlayEl.className = 'downed-overlay hidden';
+    this.downedTitleEl = document.createElement('div');
+    this.downedTitleEl.className = 'downed-overlay__title';
+    this.downedTimerEl = document.createElement('span');
+    this.downedTimerEl.className = 'downed-overlay__timer';
+    const downedTrack = document.createElement('div');
+    downedTrack.className = 'downed-overlay__track';
+    this.downedBarFillEl = document.createElement('div');
+    this.downedBarFillEl.className = 'downed-overlay__fill';
+    downedTrack.appendChild(this.downedBarFillEl);
+    this.downedHintEl = document.createElement('div');
+    this.downedHintEl.className = 'downed-overlay__hint';
+    this.downedOverlayEl.append(
+      this.downedTitleEl,
+      this.downedTimerEl,
+      downedTrack,
+      this.downedHintEl
+    );
+
+    // Round clear / squad wipe banner
+    this.outbreakBannerEl = document.createElement('div');
+    this.outbreakBannerEl.className = 'outbreak-banner hidden';
+
+    // Cinematic letterbox bars
+    this.letterboxEl = document.createElement('div');
+    this.letterboxEl.className = 'hud-letterbox hidden';
+    const barTop = document.createElement('div');
+    barTop.className = 'hud-letterbox__bar hud-letterbox__bar--top';
+    const barBottom = document.createElement('div');
+    barBottom.className = 'hud-letterbox__bar hud-letterbox__bar--bottom';
+    this.letterboxHintEl = document.createElement('div');
+    this.letterboxHintEl.className = 'hud-letterbox__hint hidden';
+    this.letterboxEl.append(barTop, barBottom, this.letterboxHintEl);
 
     // ================= PAUSE MODAL =================
     this.pauseOverlayEl = document.createElement('div');
@@ -1760,8 +2469,15 @@ export class Hud {
     this.matchEndOverlayEl.appendChild(card);
 
     this.root.append(
+      this.letterboxEl,
       topBar,
+      this.outbreakHudEl,
       this.calloutBannerEl,
+      this.outbreakBannerEl,
+      this.squadStatusEl,
+      this.calloutFeedEl,
+      this.downedOverlayEl,
+      this.promptEl,
       topRight,
       this.countdownEl,
       cluster,

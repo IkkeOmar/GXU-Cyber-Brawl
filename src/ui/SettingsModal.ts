@@ -23,6 +23,7 @@ export class SettingsModal {
 
   private muteBtn!: HTMLButtonElement;
   private musicToggleBtn!: HTMLButtonElement;
+  private announcerBtn!: HTMLButtonElement;
   private masterRange!: HTMLInputElement;
   private masterValEl!: HTMLSpanElement;
   private sfxRange!: HTMLInputElement;
@@ -136,7 +137,19 @@ export class SettingsModal {
       synth.play('uiClick');
     });
 
-    audioToggleRow.append(this.muteBtn, this.musicToggleBtn);
+    this.announcerBtn = document.createElement('button');
+    this.announcerBtn.type = 'button';
+    this.announcerBtn.className = 'settings-toggle-btn settings-toggle-btn--wide';
+    this.announcerBtn.dataset.tooltipTitle = 'Announcer Voice';
+    this.announcerBtn.dataset.tooltip =
+      'Spoken callouts for rounds, multi-kills and match results. Music ducks under each line.';
+    this.announcerBtn.addEventListener('click', () => {
+      synth.unlock();
+      saveSettings({ announcer: !loadSettings().announcer });
+      synth.play('uiClick');
+    });
+
+    audioToggleRow.append(this.muteBtn, this.musicToggleBtn, this.announcerBtn);
 
     const masterRow = this.createSliderRow('Master Volume', 0, 100, 1, (pct) => {
       saveSettings({ masterVolume: pct / 100 });
@@ -248,6 +261,7 @@ export class SettingsModal {
       <span><b>LMB</b></span><span>Auto-Attack (Tap = Smart Auto-Aim)</span>
       <span><b>RMB / E</b></span><span>Super Ability</span>
       <span><b>Q</b></span><span>Class Gadget</span>
+      <span><b>B</b></span><span>Interact — Dead Circuit buy / repair (Gamepad: Y)</span>
       <span><b>Space / Shift</b></span><span>Universal Flash (3.8t Blink)</span>
       <span><b>Esc / F3</b></span><span>Pause Menu / Performance Debug</span>
     `;
@@ -328,6 +342,12 @@ export class SettingsModal {
     this.musicToggleBtn.textContent = s.musicEnabled
       ? 'SYNTH LOOP: ON'
       : 'SYNTH LOOP: OFF';
+
+    this.announcerBtn.classList.toggle('is-active', s.announcer);
+    this.announcerBtn.classList.toggle('is-off', !s.announcer);
+    this.announcerBtn.textContent = s.announcer
+      ? 'ANNOUNCER: ON'
+      : 'ANNOUNCER: OFF';
 
     const masterPct = Math.round(s.masterVolume * 100);
     this.masterRange.value = String(masterPct);

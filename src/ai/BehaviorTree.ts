@@ -10,6 +10,7 @@ import {
   tileToWorldCenter,
   worldToTile,
 } from '../data/maps';
+import { isPveMode } from '../types';
 import type {
   BotDifficulty,
   BrawlerState,
@@ -23,15 +24,48 @@ import type {
   Vec2,
   ZoneState,
 } from '../types';
+import {
+  AimErrorModel,
+  CalloutBag,
+  PerceptionMemory,
+  clamp,
+  createSeededRng,
+  derivePersonality,
+  hashString,
+  normalizeAngle,
+  sampleLogNormal,
+  sampleRange,
+  type BotPersonality,
+  type RngFn,
+} from './BotSenses';
 import type { Pathfinder } from './Pathfinder';
 import type { SteeringRequest } from './Steering';
 
+/**
+ * Difficulty only changes decisions — reaction time, aim, dodge commitment, cadence.
+ * It never touches damage, health or speed.
+ */
 export interface DifficultyProfile {
   difficulty: BotDifficulty;
   btIntervalSec: number;
-  reactionDelaySec: number;
-  aimSpreadRad: number;
+  /** Mean / SD of the log-normal reaction delay drawn per newly perceived target. */
+  reactionMeanSec: number;
+  reactionSdSec: number;
+  /** Initial aim error band (degrees) — always inside the 4–8° human band. */
+  aimStartErrorMinDeg: number;
+  aimStartErrorMaxDeg: number;
+  /** Tracking time for the error to decay (always inside 0.4–0.8 s). */
+  aimSettleMinSec: number;
+  aimSettleMaxSec: number;
+  /** Overshoot past the target, as a fraction of the initial error (15–25 %). */
+  aimOvershootMin: number;
+  aimOvershootMax: number;
+  /** Residual wobble floor — the error never converges to exactly zero. */
+  aimFloorDeg: number;
+  /** Capped angular slew of the applied aim. */
+  aimSlewDegPerSec: number;
   aimLeadFactor: number;
+  /** Chance to commit to a dodge against a threat that would actually hit. */
   dodgeChance: number;
   superChance: number;
   flashChance: number;
@@ -39,50 +73,91 @@ export interface DifficultyProfile {
   tacticalObjectChance: number;
   fireDelayMultiplier: number;
   firePauseSec: number;
+  /** Telegraphed wind-up before supers / gadgets, and the punishable recovery after. */
+  windupMinSec: number;
+  windupMaxSec: number;
+  recoveryMinSec: number;
+  recoveryMaxSec: number;
 }
 
 export const DIFFICULTY_PROFILES: Record<BotDifficulty, DifficultyProfile> = {
   easy: {
     difficulty: 'easy',
     btIntervalSec: 0.18,
-    reactionDelaySec: 0.42,
-    aimSpreadRad: 0.18,
+    reactionMeanSec: 0.45,
+    reactionSdSec: 0.13,
+    aimStartErrorMinDeg: 6.0,
+    aimStartErrorMaxDeg: 8.0,
+    aimSettleMinSec: 0.65,
+    aimSettleMaxSec: 0.8,
+    aimOvershootMin: 0.2,
+    aimOvershootMax: 0.25,
+    aimFloorDeg: 1.6,
+    aimSlewDegPerSec: 210,
     aimLeadFactor: 0.2,
-    dodgeChance: 0.25,
+    dodgeChance: 0.2,
     superChance: 0.5,
     flashChance: 0.12,
     gadgetChance: 0.3,
     tacticalObjectChance: 0.35,
     fireDelayMultiplier: 1.3,
     firePauseSec: 0.44,
+    windupMinSec: 0.22,
+    windupMaxSec: 0.25,
+    recoveryMinSec: 0.4,
+    recoveryMaxSec: 0.5,
   },
   normal: {
     difficulty: 'normal',
     btIntervalSec: 0.1,
-    reactionDelaySec: 0.16,
-    aimSpreadRad: 0.08,
+    reactionMeanSec: 0.35,
+    reactionSdSec: 0.1,
+    aimStartErrorMinDeg: 4.5,
+    aimStartErrorMaxDeg: 7.0,
+    aimSettleMinSec: 0.5,
+    aimSettleMaxSec: 0.7,
+    aimOvershootMin: 0.16,
+    aimOvershootMax: 0.24,
+    aimFloorDeg: 1.1,
+    aimSlewDegPerSec: 320,
     aimLeadFactor: 0.68,
-    dodgeChance: 0.74,
+    dodgeChance: 0.4,
     superChance: 0.88,
     flashChance: 0.58,
     gadgetChance: 0.68,
     tacticalObjectChance: 0.75,
     fireDelayMultiplier: 1.04,
     firePauseSec: 0.24,
+    windupMinSec: 0.17,
+    windupMaxSec: 0.22,
+    recoveryMinSec: 0.28,
+    recoveryMaxSec: 0.38,
   },
   hard: {
     difficulty: 'hard',
     btIntervalSec: 0.08,
-    reactionDelaySec: 0.05,
-    aimSpreadRad: 0.025,
+    reactionMeanSec: 0.3,
+    reactionSdSec: 0.09,
+    aimStartErrorMinDeg: 4.0,
+    aimStartErrorMaxDeg: 5.5,
+    aimSettleMinSec: 0.4,
+    aimSettleMaxSec: 0.55,
+    aimOvershootMin: 0.15,
+    aimOvershootMax: 0.2,
+    aimFloorDeg: 0.8,
+    aimSlewDegPerSec: 440,
     aimLeadFactor: 0.96,
-    dodgeChance: 0.96,
+    dodgeChance: 0.6,
     superChance: 1.0,
     flashChance: 0.92,
     gadgetChance: 0.95,
     tacticalObjectChance: 0.98,
     fireDelayMultiplier: 1.0,
     firePauseSec: 0.12,
+    windupMinSec: 0.15,
+    windupMaxSec: 0.18,
+    recoveryMinSec: 0.22,
+    recoveryMaxSec: 0.3,
   },
 };
 
@@ -93,6 +168,16 @@ export interface BotDecision {
   wantSuper: boolean;
   wantFlash: boolean;
   wantGadget: boolean;
+  /** Dead Circuit: hold Interact to repair a Breach Point. */
+  wantInteract: boolean;
+  /** True when the AI is deliberately holding an aim bearing (drives `isAiming`). */
+  aimLock: boolean;
+  /** Movement magnitude scale (zombie shamble). 1 = full speed. */
+  moveScale: number;
+  /** Additive heading noise in radians (zombie shamble wobble). */
+  moveNoiseRad: number;
+  /** True while the bot is wedged and therefore operating at reduced effectiveness. */
+  wedged: boolean;
   btStatus: string;
   activeNode: string;
   intent: string;
@@ -104,8 +189,20 @@ export interface BotDecision {
 interface DangerAssessment {
   score: number;
   critical: boolean;
+  /** True only when a threat would actually hit the bot (dodge-worthy). */
+  wouldHit: boolean;
   escapePos: Vec2 | null;
   fleeCenter: Vec2 | null;
+}
+
+/** Teammate roles — exactly one per bot, re-evaluated every 3–5 s, never mid-fight. */
+export type BotRole = 'anchor' | 'entry' | 'support';
+
+type ObjectiveKind = 'none' | 'control' | 'core' | 'overcharge' | 'supply' | 'leash';
+
+interface ObjectiveChoice {
+  kind: ObjectiveKind;
+  score: number;
 }
 
 type BTDefinition = ConstructorParameters<typeof BehaviourTree>[0];
@@ -130,6 +227,12 @@ const BOT_BEHAVIOR_TREE_DEF: BTDefinition = {
         while: { call: 'canRetreat' },
         children: [{ type: 'action', call: 'retreatToSafety' }],
       },
+      // Reviving a downed ally outranks everything except staying alive.
+      {
+        type: 'sequence',
+        while: { call: 'canReviveAlly' },
+        children: [{ type: 'action', call: 'reviveAlly' }],
+      },
       {
         type: 'sequence',
         while: { call: 'canHealAlly' },
@@ -137,23 +240,14 @@ const BOT_BEHAVIOR_TREE_DEF: BTDefinition = {
       },
       {
         type: 'sequence',
-        while: { call: 'canGrabOvercharge' },
-        children: [{ type: 'action', call: 'grabOvercharge' }],
+        while: { call: 'canRepairBreach' },
+        children: [{ type: 'action', call: 'repairBreach' }],
       },
+      // Explicit objective utility: the highest-scoring objective wins.
       {
         type: 'sequence',
-        while: { call: 'canGrabSupplyDrop' },
-        children: [{ type: 'action', call: 'grabSupplyDrop' }],
-      },
-      {
-        type: 'sequence',
-        while: { call: 'canContestControl' },
-        children: [{ type: 'action', call: 'contestControl' }],
-      },
-      {
-        type: 'sequence',
-        while: { call: 'canContestCore' },
-        children: [{ type: 'action', call: 'contestCore' }],
+        while: { call: 'canObjective' },
+        children: [{ type: 'action', call: 'pursueObjective' }],
       },
       {
         type: 'sequence',
@@ -178,6 +272,41 @@ const GADGET_PROJECTILE_SPEEDS: Readonly<Record<string, number>> = {
   jester_mirrorshot: 820,
 };
 
+/** How far a bot can see — same eyes as the player, no omniscience. */
+const VIEW_RANGE_PX = 10 * TILE_SIZE;
+/** Minimum time a target is kept before the bot may switch (anti-jitter). */
+const TARGET_DWELL_SEC = 1.0;
+/** A teammate stands this close to a downed ally until the sim completes the revive. */
+const REVIVE_STAND_PX = 1.2 * TILE_SIZE;
+/** Repair hold radius for a Breach Point (matches the sim's 1.6-tile rule). */
+const REPAIR_STAND_PX = 1.45 * TILE_SIZE;
+/** Zombie lunge: telegraphed tell, short burst, helpless recovery, 3–5 s cooldown. */
+const LUNGE_TELL_MIN_SEC = 0.6;
+const LUNGE_TELL_MAX_SEC = 0.8;
+const LUNGE_BURST_SEC = 0.32;
+const LUNGE_RECOVER_SEC = 0.5;
+const LUNGE_COOLDOWN_MIN_SEC = 3.0;
+const LUNGE_COOLDOWN_MAX_SEC = 5.0;
+/** Spitter is briefly helpless after spitting. */
+const SPITTER_HELPLESS_SEC = 0.9;
+/** Brute / boss telegraph their slams for much longer than a PvP wind-up. */
+const BRUTE_WINDUP_MIN_SEC = 0.9;
+const BRUTE_WINDUP_MAX_SEC = 1.2;
+const BOSS_WINDUP_MIN_SEC = 0.8;
+const BOSS_WINDUP_MAX_SEC = 1.1;
+/** Encirclement: the pack spreads over ±60° of approach arc around its prey. */
+const PACK_ARC_SPAN_RAD = 2.1;
+/** Wedged bots stop acting at full effectiveness for this long. */
+const WEDGED_RECOVERY_SEC = 1.2;
+
+const CALLOUT_LINES = {
+  enemy: ['Contact spotted!', 'Enemy in sight!', 'Hostile on my side!', 'I see one!'],
+  assist: ['On your target!', 'Helping you out!', 'Focusing your mark!'],
+  objective: ['Moving on the objective.', 'Objective is mine.', 'Pushing the objective.'],
+  danger: ['Heavy incoming!', 'Watch the telegraph!', 'Big one right here!'],
+  status: ["I'm hurt!", 'Need backup!', 'Low on health!'],
+} as const;
+
 function isMeleeThreat(b: BrawlerState): boolean {
   if (b.isZombie) {
     return b.zombieArchetype !== 'spitter';
@@ -189,11 +318,13 @@ function isMeleeThreat(b: BrawlerState): boolean {
 }
 
 function hashBotSlot(botId: string): number {
-  let h = 0;
-  for (let i = 0; i < botId.length; i++) {
-    h = (h * 31 + botId.charCodeAt(i)) | 0;
-  }
-  return Math.abs(h);
+  return hashString(botId);
+}
+
+function preferredRole(classId: BrawlerState['classId']): BotRole {
+  if (classId === 'mech' || classId === 'brawler') return 'anchor';
+  if (classId === 'assassin' || classId === 'jester') return 'entry';
+  return 'support';
 }
 
 /**
@@ -207,6 +338,15 @@ export class BotBehaviorAgent {
   private readonly tree: BehaviourTree;
   private readonly pathfinder: Pathfinder;
   private profile: DifficultyProfile;
+  private rng: RngFn;
+  private personality: BotPersonality;
+
+  // Senses (no omniscience) and human-like aim
+  private readonly perception = new PerceptionMemory();
+  private readonly aimModel = new AimErrorModel();
+  private readonly callouts = new CalloutBag();
+  private readonly perceptionLos = (from: Vec2, to: Vec2): boolean =>
+    this.pathfinder.hasLineOfSight(from, to, 4);
 
   // Tick & reaction timers
   private btTimer: number;
@@ -216,6 +356,10 @@ export class BotBehaviorAgent {
   private strafeSign = 1;
   private padCommitTimer = 0;
   private committedPadId: string | null = null;
+  private targetDwell = 0;
+  private roleTimer = 0;
+  private modeHoldTimer = 0;
+  private wedgedTimer = 0;
 
   // Hysteresis & tactical memory
   private isRetreating = false;
@@ -227,6 +371,31 @@ export class BotBehaviorAgent {
   private lastKnownEnemyPos: Vec2 | null = null;
   private lastKnownEnemyAge = 99;
   private lastTargetId: string | null = null;
+  private lastEngageMode: 'seek' | 'arrive' | 'flee' = 'seek';
+  private role: BotRole = 'support';
+  private readonly playerDuelSec = new Map<string, number>();
+  private humanPlayer: BrawlerState | null = null;
+  private lastCalloutEnemyId: string | null = null;
+
+  // Telegraphed wind-up / punishable recovery for supers & gadgets
+  private windupKind: 'super' | 'gadget' | null = null;
+  private windupTimer = 0;
+  private windupAim = 0;
+  private pendingRecoverySec = 0;
+  private recoveryTimer = 0;
+  private desiredAim = 0;
+
+  // Zombie lunge state machine (tell -> burst -> recovery)
+  private lungePhase: 'idle' | 'tell' | 'burst' | 'recover' = 'idle';
+  private lungeTimer = 0;
+  private lungeCooldown = 0;
+  private lungeAngle = 0;
+  private helplessTimer = 0;
+  private shambleNoise = 0;
+  private shambleNoiseTarget = 0;
+  private shambleTimer = 0;
+  private readonly scratchLungeGoal: Vec2 = { x: 0, y: 0 };
+  private readonly scratchLungePath: Vec2[] = [];
 
   // Scratch vectors to avoid per-tick garbage collection spikes
   private readonly scratchBotPos: Vec2 = { x: 0, y: 0 };
@@ -238,6 +407,7 @@ export class BotBehaviorAgent {
   private currentDanger: DangerAssessment = {
     score: 0,
     critical: false,
+    wouldHit: false,
     escapePos: null,
     fleeCenter: null,
   };
@@ -246,6 +416,9 @@ export class BotBehaviorAgent {
   private currentCore: CorePickup | null = null;
   private currentOvercharge: OverchargeNodeState | null = null;
   private currentSupplyDrop: SupplyDropState | null = null;
+  private currentReviveTarget: BrawlerState | null = null;
+  private currentBreach: { x: number; y: number; planks: number; maxPlanks: number } | null = null;
+  private readonly objective: ObjectiveChoice = { kind: 'none', score: 0 };
   private currentActiveNode = 'combatEngage';
   private currentBtStatus = 'RUNNING';
 
@@ -255,14 +428,19 @@ export class BotBehaviorAgent {
     botId: string,
     profile: DifficultyProfile,
     pathfinder: Pathfinder,
-    staggerOffsetSec = 0
+    staggerOffsetSec = 0,
+    rng: RngFn = createSeededRng(hashString(botId))
   ) {
     this.botId = botId;
     this.botSlotHash = hashBotSlot(botId);
     this.profile = profile;
     this.pathfinder = pathfinder;
+    this.rng = rng;
+    this.personality = derivePersonality(botId, this.rng);
     this.btTimer = staggerOffsetSec;
     this.strafeSign = (this.botSlotHash & 1) === 0 ? 1 : -1;
+    this.role = preferredRole('medic');
+    this.desiredAim = -Math.PI * 0.5;
 
     this.decision = {
       steering: {
@@ -276,6 +454,11 @@ export class BotBehaviorAgent {
       wantSuper: false,
       wantFlash: false,
       wantGadget: false,
+      wantInteract: false,
+      aimLock: false,
+      moveScale: 1,
+      moveNoiseRad: 0,
+      wedged: false,
       btStatus: 'READY',
       activeNode: 'combatEngage',
       intent: 'initializing',
@@ -291,16 +474,14 @@ export class BotBehaviorAgent {
       dodgeHazard: () => this.actDodgeHazard(),
       canRetreat: () => this.guardRetreat(),
       retreatToSafety: () => this.actRetreat(),
+      canReviveAlly: () => this.guardReviveAlly(),
+      reviveAlly: () => this.actReviveAlly(),
       canHealAlly: () => this.guardHealAlly(),
       healInjuredAlly: () => this.actHealAlly(),
-      canGrabOvercharge: () => this.guardGrabOvercharge(),
-      grabOvercharge: () => this.actGrabOvercharge(),
-      canGrabSupplyDrop: () => this.guardGrabSupplyDrop(),
-      grabSupplyDrop: () => this.actGrabSupplyDrop(),
-      canContestControl: () => this.guardContestControl(),
-      contestControl: () => this.actContestControl(),
-      canContestCore: () => this.guardContestCore(),
-      contestCore: () => this.actContestCore(),
+      canRepairBreach: () => this.guardRepairBreach(),
+      repairBreach: () => this.actRepairBreach(),
+      canObjective: () => this.guardObjective(),
+      pursueObjective: () => this.actObjective(),
       canBushAmbush: () => this.guardBushAmbush(),
       bushAmbush: () => this.actBushAmbush(),
       combatEngage: () => this.actCombatEngage(),
@@ -313,8 +494,38 @@ export class BotBehaviorAgent {
     this.profile = profile;
   }
 
+  /** Randomness always comes from the simulation's seeded stream. */
+  public setRng(rng: RngFn): void {
+    this.rng = rng;
+  }
+
+  public getRole(): BotRole {
+    return this.role;
+  }
+
+  public getPersonality(): BotPersonality {
+    return this.personality;
+  }
+
+  /** Steering reports repeated unstuck events; a wedged bot drops to reduced effectiveness. */
+  public reportStuck(level: number): void {
+    if (level >= 2) {
+      this.wedgedTimer = WEDGED_RECOVERY_SEC;
+      this.objective.kind = 'none';
+      this.objective.score = 0;
+    }
+  }
+
   public reset(bot: BrawlerState): void {
     this.tree.reset();
+    this.perception.reset();
+    this.aimModel.reset(bot.team === 'blue' ? -Math.PI * 0.5 : Math.PI * 0.5);
+    this.callouts.reset();
+    this.personality = derivePersonality(this.botId, this.rng);
+    this.perception.setMemorySec(this.personality.memorySec);
+    this.playerDuelSec.clear();
+    this.humanPlayer = null;
+    this.lastCalloutEnemyId = null;
     this.isRetreating = false;
     this.ambushTimer = 0;
     this.ambushCooldown = 0;
@@ -326,15 +537,55 @@ export class BotBehaviorAgent {
     this.lastKnownEnemyPos = null;
     this.lastKnownEnemyAge = 99;
     this.lastTargetId = null;
+    this.lastEngageMode = 'seek';
+    this.modeHoldTimer = 0;
     this.reactionTimer = 0;
     this.fireGateTimer = 0;
+    this.targetDwell = 0;
+    this.roleTimer = 0;
+    this.wedgedTimer = 0;
+    this.windupKind = null;
+    this.windupTimer = 0;
+    this.recoveryTimer = 0;
+    this.pendingRecoverySec = 0;
+    this.lungePhase = 'idle';
+    this.lungeTimer = 0;
+    this.lungeCooldown = 0;
+    this.helplessTimer = 0;
+    this.shambleNoise = 0;
+    this.shambleNoiseTarget = 0;
+    this.shambleTimer = 0;
+    this.currentTarget = null;
+    this.currentInjuredAlly = null;
+    this.currentCore = null;
+    this.currentOvercharge = null;
+    this.currentSupplyDrop = null;
+    this.currentReviveTarget = null;
+    this.currentBreach = null;
+    this.objective.kind = 'none';
+    this.objective.score = 0;
+    this.currentDanger.score = 0;
+    this.currentDanger.critical = false;
+    this.currentDanger.wouldHit = false;
+    this.currentDanger.escapePos = null;
+    this.currentDanger.fleeCenter = null;
     // Symmetrical initial facing toward arena center (no Blue/Red directional bias)
-    this.decision.aimAngle = bot.team === 'blue' ? -Math.PI * 0.5 : Math.PI * 0.5;
+    this.desiredAim = bot.team === 'blue' ? -Math.PI * 0.5 : Math.PI * 0.5;
+    this.decision.aimAngle = this.desiredAim;
     this.decision.wantAttack = false;
     this.decision.wantSuper = false;
     this.decision.wantFlash = false;
     this.decision.wantGadget = false;
+    this.decision.wantInteract = false;
+    this.decision.aimLock = false;
+    this.decision.moveScale = 1;
+    this.decision.moveNoiseRad = 0;
+    this.decision.wedged = false;
     this.decision.steering.path = [];
+    this.decision.steering.targetPos = null;
+    this.decision.steering.fleePos = null;
+    this.decision.steering.strafeSign = 0;
+    this.decision.steering.strafeWeight = 0;
   }
 
   /**
@@ -345,42 +596,105 @@ export class BotBehaviorAgent {
   public update(match: MatchState, bot: BrawlerState, dt: number): BotDecision {
     this.currentMatch = match;
     this.currentBot = bot;
+    const decision = this.decision;
 
     // Clear one-shot triggers from previous 60 Hz frame
-    this.decision.wantAttack = false;
-    this.decision.wantSuper = false;
-    this.decision.wantFlash = false;
-    this.decision.wantGadget = false;
+    decision.wantAttack = false;
+    decision.wantSuper = false;
+    decision.wantFlash = false;
+    decision.wantGadget = false;
+    decision.wantInteract = false;
+    decision.aimLock = false;
+    decision.wedged = false;
+    decision.moveScale = 1;
+    decision.moveNoiseRad = 0;
 
-    if (!bot.alive || bot.stunTimer > 0) {
-      if (!bot.alive) {
+    if (!bot.alive || bot.stunTimer > 0 || bot.downed) {
+      if (!bot.alive || bot.downed) {
         this.isRetreating = false;
         this.ambushBushPos = null;
         this.committedPadId = null;
         this.padCommitTimer = 0;
+        this.windupKind = null;
+        this.recoveryTimer = 0;
+        this.lungePhase = 'idle';
+        this.lastTargetId = null;
+        this.aimModel.clearTarget();
       }
-      this.decision.intent = bot.stunTimer > 0 ? 'stunned' : 'respawning';
-      this.decision.btStatus = 'IDLE';
-      this.decision.steering.mode = 'hold';
-      this.decision.steering.path = [];
-      this.decision.steering.targetPos = null;
-      this.decision.steering.fleePos = null;
-      return this.decision;
+      decision.intent = bot.downed
+        ? 'downed'
+        : bot.stunTimer > 0
+          ? 'stunned'
+          : 'respawning';
+      decision.btStatus = 'IDLE';
+      decision.steering.mode = 'hold';
+      decision.steering.path = [];
+      decision.steering.targetPos = null;
+      decision.steering.fleePos = null;
+      decision.steering.strafeSign = 0;
+      decision.steering.strafeWeight = 0;
+      return decision;
     }
 
     // While launched airborne from a Jump Pad, track target aim and wait for landing
     if (bot.jumpAirTimer > 0) {
       this.committedPadId = null;
       this.padCommitTimer = 0;
-      this.decision.intent = 'airborne_jump';
-      this.decision.btStatus = 'AIRBORNE';
-      this.decision.steering.mode = 'hold';
-      this.decision.steering.path = [];
-      this.decision.steering.targetPos = null;
-      this.decision.steering.fleePos = null;
-      return this.decision;
+      decision.intent = 'airborne_jump';
+      decision.btStatus = 'AIRBORNE';
+      decision.steering.mode = 'hold';
+      decision.steering.path = [];
+      decision.steering.targetPos = null;
+      decision.steering.fleePos = null;
+      decision.steering.strafeSign = 0;
+      decision.steering.strafeWeight = 0;
+      return decision;
     }
 
+    this.tickTimers(dt);
+
+    if (this.btTimer <= 0) {
+      this.btTimer = bot.isZombie
+        ? Math.max(0.12, this.profile.btIntervalSec)
+        : this.profile.btIntervalSec;
+      // Actions write the *desired* bearing; applyAim() turns it into the applied aim.
+      decision.aimAngle = this.desiredAim;
+      this.refreshPerception(match, bot);
+      this.tree.step();
+      this.desiredAim = decision.aimAngle;
+      this.currentBtStatus = this.tree.getState();
+      decision.btStatus = this.currentBtStatus;
+      decision.activeNode = this.currentActiveNode;
+      decision.dangerScore = this.currentDanger.score;
+    } else if (decision.steering.targetPos) {
+      // O(1) cached path read at 60 Hz — zero raycasts between BT ticks!
+      const cached = this.pathfinder.getPath(bot.id);
+      if (cached.length > 0) {
+        decision.steering.path = cached;
+      }
+    }
+
+    this.applyWindup(dt);
+    this.applyZombieLunge(bot, dt);
+    this.applyAim(bot, dt);
+    this.applyShamble(bot, dt);
+
+    if (this.wedgedTimer > 0) {
+      // A wedged bot must not keep full effectiveness.
+      decision.wedged = true;
+      decision.wantAttack = false;
+      decision.wantSuper = false;
+      decision.wantGadget = false;
+      decision.wantInteract = false;
+      if (decision.intent !== 'wedged_recover') {
+        decision.intent = 'wedged_recover';
+      }
+    }
+
+    return decision;
+  }
+
+  private tickTimers(dt: number): void {
     this.btTimer -= dt;
     this.reactionTimer = Math.max(0, this.reactionTimer - dt);
     this.fireGateTimer = Math.max(0, this.fireGateTimer - dt);
@@ -391,83 +705,482 @@ export class BotBehaviorAgent {
       this.committedPadId = null;
     }
     this.lastKnownEnemyAge += dt;
+    this.targetDwell += dt;
+    this.roleTimer -= dt;
+    this.modeHoldTimer -= dt;
+    this.wedgedTimer = Math.max(0, this.wedgedTimer - dt);
+    this.lungeCooldown = Math.max(0, this.lungeCooldown - dt);
+    this.helplessTimer = Math.max(0, this.helplessTimer - dt);
+    this.aimModel.advance(dt);
+    this.callouts.tick(dt);
     this.strafeTimer -= dt;
     if (this.strafeTimer <= 0) {
-      this.strafeTimer = 0.65 + Math.random() * 0.85;
-      this.strafeSign = Math.random() < 0.5 ? 1 : -1;
+      this.strafeTimer = 0.65 + this.rng() * 0.85;
+      this.strafeSign = this.rng() < 0.5 ? 1 : -1;
+    }
+  }
+
+  /**
+   * Telegraphed wind-up before supers / gadgets, then a punishable recovery in which the
+   * bot stands still and cannot act.
+   */
+  private applyWindup(dt: number): void {
+    const decision = this.decision;
+    if (this.windupKind !== null) {
+      this.windupTimer -= dt;
+      decision.aimAngle = this.windupAim;
+      this.desiredAim = this.windupAim;
+      decision.aimLock = true;
+      decision.wantAttack = false;
+      if (this.windupTimer <= 0) {
+        if (this.windupKind === 'super') {
+          decision.wantSuper = true;
+        } else {
+          decision.wantGadget = true;
+        }
+        this.windupKind = null;
+        this.recoveryTimer = this.pendingRecoverySec;
+      }
+      return;
     }
 
-    if (this.btTimer <= 0) {
-      this.btTimer = bot.isZombie
-        ? Math.max(0.12, this.profile.btIntervalSec)
-        : this.profile.btIntervalSec;
-      this.refreshPerception(match, bot);
-      this.tree.step();
-      this.currentBtStatus = this.tree.getState();
-      this.decision.btStatus = this.currentBtStatus;
-      this.decision.activeNode = this.currentActiveNode;
-      this.decision.dangerScore = this.currentDanger.score;
-    } else if (this.decision.steering.targetPos) {
-      // O(1) cached path read at 60 Hz — zero raycasts between BT ticks!
-      const cached = this.pathfinder.getPath(bot.id);
-      if (cached.length > 0) {
-        this.decision.steering.path = cached;
+    if (this.recoveryTimer > 0) {
+      this.recoveryTimer = Math.max(0, this.recoveryTimer - dt);
+      decision.wantAttack = false;
+      decision.wantSuper = false;
+      decision.wantGadget = false;
+      decision.steering.mode = 'hold';
+      decision.steering.path = [];
+      decision.steering.targetPos = null;
+      decision.steering.fleePos = null;
+      decision.steering.strafeSign = 0;
+      decision.steering.strafeWeight = 0;
+      decision.intent = 'recovery';
+    }
+  }
+
+  /** Schedules a telegraphed wind-up; returns false when one is already running. */
+  private requestWindup(
+    kind: 'super' | 'gadget',
+    aimAngle: number,
+    minSec?: number,
+    maxSec?: number
+  ): boolean {
+    if (this.windupKind !== null || this.recoveryTimer > 0) return false;
+    this.windupKind = kind;
+    this.windupTimer = sampleRange(
+      this.rng,
+      minSec ?? this.profile.windupMinSec,
+      maxSec ?? this.profile.windupMaxSec
+    );
+    this.pendingRecoverySec = sampleRange(
+      this.rng,
+      this.profile.recoveryMinSec,
+      this.profile.recoveryMaxSec
+    );
+    this.windupAim = aimAngle;
+    return true;
+  }
+
+  /** Zombie lunge: 0.6–0.8 s tell, short full-speed burst, ~0.5 s helpless recovery. */
+  private applyZombieLunge(bot: BrawlerState, dt: number): void {
+    if (!bot.isZombie || this.lungePhase === 'idle') return;
+    const decision = this.decision;
+    this.lungeTimer -= dt;
+
+    if (this.lungePhase === 'tell') {
+      decision.steering.mode = 'hold';
+      decision.steering.path = [];
+      decision.steering.targetPos = null;
+      decision.steering.fleePos = null;
+      decision.steering.strafeSign = 0;
+      decision.steering.strafeWeight = 0;
+      decision.wantAttack = false;
+      decision.aimAngle = this.lungeAngle;
+      this.desiredAim = this.lungeAngle;
+      decision.aimLock = true;
+      decision.intent = 'zombie_lunge_tell';
+      if (this.lungeTimer <= 0) {
+        this.lungePhase = 'burst';
+        this.lungeTimer = LUNGE_BURST_SEC;
+      }
+      return;
+    }
+
+    if (this.lungePhase === 'burst') {
+      const goal = this.scratchLungeGoal;
+      goal.x = bot.x + Math.cos(this.lungeAngle) * 2.2 * TILE_SIZE;
+      goal.y = bot.y + Math.sin(this.lungeAngle) * 2.2 * TILE_SIZE;
+      this.scratchLungePath.length = 0;
+      this.scratchLungePath.push(goal);
+      decision.steering.mode = 'seek';
+      decision.steering.path = this.scratchLungePath;
+      decision.steering.targetPos = goal;
+      decision.steering.fleePos = null;
+      decision.steering.strafeSign = 0;
+      decision.steering.strafeWeight = 0;
+      decision.moveScale = 1;
+      decision.moveNoiseRad = 0;
+      decision.aimAngle = this.lungeAngle;
+      this.desiredAim = this.lungeAngle;
+      decision.aimLock = true;
+      decision.intent = 'zombie_lunge_burst';
+      if (bot.ammo >= 1 && bot.fireCooldown <= 0) {
+        decision.wantAttack = true;
+      }
+      if (this.lungeTimer <= 0) {
+        this.lungePhase = 'recover';
+        this.lungeTimer = LUNGE_RECOVER_SEC;
+      }
+      return;
+    }
+
+    decision.steering.mode = 'hold';
+    decision.steering.path = [];
+    decision.steering.targetPos = null;
+    decision.steering.fleePos = null;
+    decision.steering.strafeSign = 0;
+    decision.steering.strafeWeight = 0;
+    decision.wantAttack = false;
+    decision.intent = 'zombie_lunge_recover';
+    if (this.lungeTimer <= 0) {
+      this.lungePhase = 'idle';
+      this.lungeCooldown = sampleRange(
+        this.rng,
+        LUNGE_COOLDOWN_MIN_SEC,
+        LUNGE_COOLDOWN_MAX_SEC
+      );
+    }
+  }
+
+  /** Turns the desired bearing into the applied aim: human error + capped slew. */
+  private applyAim(bot: BrawlerState, dt: number): void {
+    const slewRadPerSec = (this.profile.aimSlewDegPerSec * Math.PI) / 180;
+    if (bot.isZombie) {
+      // Zombies do not aim like marksmen: they face where they shamble.
+      this.decision.aimAngle = this.desiredAim;
+      return;
+    }
+    this.decision.aimAngle = this.aimModel.apply(this.desiredAim, slewRadPerSec, dt);
+    if (this.currentTarget !== null && this.perception.isVisible(this.currentTarget.id)) {
+      this.decision.aimLock = true;
+    }
+  }
+
+  /** Per-zombie angular noise so a pack never moves in lockstep. */
+  private applyShamble(bot: BrawlerState, dt: number): void {
+    if (!bot.isZombie) return;
+    this.shambleTimer -= dt;
+    if (this.shambleTimer <= 0) {
+      this.shambleTimer = sampleRange(this.rng, 0.45, 1.0);
+      this.shambleNoiseTarget = sampleRange(this.rng, -0.3, 0.3);
+    }
+    this.shambleNoise +=
+      (this.shambleNoiseTarget - this.shambleNoise) * Math.min(1, dt * 3);
+    if (this.lungePhase === 'idle') {
+      this.decision.moveNoiseRad = this.shambleNoise;
+    }
+  }
+
+  private findHumanPlayer(match: MatchState, bot: BrawlerState): BrawlerState | null {
+    for (let i = 0; i < match.brawlers.length; i++) {
+      const other = match.brawlers[i];
+      if (other.isPlayer && other.team === bot.team) return other;
+    }
+    return null;
+  }
+
+  /** Tracks how long the human player has been duelling each enemy (last-hit courtesy). */
+  private trackPlayerDuels(match: MatchState): void {
+    const player = this.humanPlayer;
+    const interval = this.profile.btIntervalSec;
+    for (let i = 0; i < match.brawlers.length; i++) {
+      const enemy = match.brawlers[i];
+      if (player === null || enemy.team === player.team || !enemy.alive) {
+        if (this.playerDuelSec.size > 0) this.playerDuelSec.delete(enemy.id);
+        continue;
+      }
+      const engaged = enemy.lastDamagedBy === player.id;
+      const prev = this.playerDuelSec.get(enemy.id) ?? 0;
+      const next = engaged ? prev + interval : Math.max(0, prev - interval * 2);
+      if (next <= 0) {
+        this.playerDuelSec.delete(enemy.id);
+      } else {
+        this.playerDuelSec.set(enemy.id, next);
       }
     }
-
-    return this.decision;
   }
 
   private refreshPerception(match: MatchState, bot: BrawlerState): void {
-    this.currentTarget = this.selectBestEnemy(match, bot);
+    this.humanPlayer = this.findHumanPlayer(match, bot);
+    this.trackPlayerDuels(match);
 
     if (bot.isZombie) {
+      this.currentTarget = this.selectZombiePrey(match, bot);
       this.currentDanger.score = 0;
       this.currentDanger.critical = false;
+      this.currentDanger.wouldHit = false;
       this.currentDanger.escapePos = null;
       this.currentDanger.fleeCenter = null;
       this.currentInjuredAlly = null;
       this.currentCore = null;
       this.currentOvercharge = null;
       this.currentSupplyDrop = null;
+      this.currentReviveTarget = null;
+      this.currentBreach = null;
+      this.objective.kind = 'none';
+      this.objective.score = 0;
+      this.updateTargetMemory(bot, false);
       return;
     }
 
+    this.perception.setMemorySec(this.personality.memorySec);
+    this.perception.update(match, bot, match.elapsed, VIEW_RANGE_PX, this.perceptionLos);
+    this.currentTarget = this.selectBestEnemy(match, bot);
     this.currentDanger = this.assessDanger(match, bot);
     this.currentInjuredAlly =
       bot.classId === 'medic' ? this.selectInjuredAlly(match, bot) : null;
     this.currentCore =
       match.config.mode === 'core_grab' ? this.selectBestCore(match, bot) : null;
     this.currentOvercharge = this.selectBestOvercharge(match, bot);
-    this.currentSupplyDrop =
-      match.config.mode === 'horde' ? this.selectBestSupplyDrop(match, bot) : null;
+    this.currentSupplyDrop = isPveMode(match.config.mode)
+      ? this.selectBestSupplyDrop(match, bot)
+      : null;
+    this.currentReviveTarget = this.selectReviveTarget(match, bot);
+    this.currentBreach = this.selectBreachRepair(match, bot);
+    this.selectObjective(match, bot);
+    this.maybeUpdateRole(match, bot);
+    this.updateTargetMemory(bot, true);
+    this.rollDodge();
+    this.maybeEmitCallouts(match, bot);
+  }
 
-    if (this.currentTarget) {
+  /**
+   * Remembers the last known position of a perceived enemy and draws a fresh
+   * log-normal reaction delay + aim error profile whenever the target changes.
+   */
+  private updateTargetMemory(bot: BrawlerState, humanLike: boolean): void {
+    const target = this.currentTarget;
+    if (target) {
       if (!this.lastKnownEnemyPos) {
-        this.lastKnownEnemyPos = { x: this.currentTarget.x, y: this.currentTarget.y };
+        this.lastKnownEnemyPos = { x: target.x, y: target.y };
       } else {
-        this.lastKnownEnemyPos.x = this.currentTarget.x;
-        this.lastKnownEnemyPos.y = this.currentTarget.y;
+        this.lastKnownEnemyPos.x = target.x;
+        this.lastKnownEnemyPos.y = target.y;
       }
       this.lastKnownEnemyAge = 0;
-      if (this.lastTargetId !== this.currentTarget.id) {
-        this.lastTargetId = this.currentTarget.id;
-        this.reactionTimer = this.profile.reactionDelaySec;
+
+      if (this.lastTargetId !== target.id) {
+        this.lastTargetId = target.id;
+        this.targetDwell = 0;
+        if (humanLike) {
+          const mistake = this.rng() < this.personality.mistakeChance;
+          const jitter = this.personality.reactionJitter;
+          const mean = this.profile.reactionMeanSec * jitter * (mistake ? 1.9 : 1);
+          const sd = this.profile.reactionSdSec * jitter * (mistake ? 1.6 : 1);
+          this.reactionTimer = clamp(sampleLogNormal(this.rng, mean, sd), 0.12, 1.1);
+          this.aimModel.beginTarget(target.id, this.rng, {
+            minErrorDeg: this.profile.aimStartErrorMinDeg,
+            maxErrorDeg: this.profile.aimStartErrorMaxDeg,
+            minSettleSec: this.profile.aimSettleMinSec,
+            maxSettleSec: this.profile.aimSettleMaxSec,
+            minOvershoot: this.profile.aimOvershootMin,
+            maxOvershoot: this.profile.aimOvershootMax,
+            floorDeg: this.profile.aimFloorDeg,
+            mistakeScale: mistake ? 1.6 : 1,
+          });
+        }
       }
     } else {
       this.lastTargetId = null;
+      this.aimModel.clearTarget();
     }
+    void bot;
+  }
 
-    if (this.currentDanger.score >= 0.45) {
-      if (this.currentDanger.critical && this.profile.difficulty !== 'easy') {
-        // Reliably react to critical telegraphs (Boss Slams, Cluster Bombs, Gravity Wells)
-        this.dodgeCommitted = true;
-      } else if (this.dodgeRollCooldown <= 0) {
-        this.dodgeCommitted = Math.random() < this.profile.dodgeChance;
-        this.dodgeRollCooldown = 0.4;
+  /**
+   * Dodge commitment: only against threats that would actually hit, on a 1.5–3 s cooldown,
+   * with a difficulty-scaled chance (easy ~20 %, normal ~40 %, hard ~60 %).
+   */
+  private rollDodge(): void {
+    const danger = this.currentDanger;
+    if (danger.score >= 0.45 && danger.wouldHit) {
+      if (this.dodgeRollCooldown <= 0) {
+        this.dodgeCommitted = this.rng() < this.profile.dodgeChance;
+        this.dodgeRollCooldown = this.dodgeCommitted
+          ? sampleRange(this.rng, 1.5, 3.0)
+          : 0.35;
       }
     } else {
       this.dodgeCommitted = false;
+    }
+  }
+
+  private isMidFight(bot: BrawlerState): boolean {
+    if (this.windupKind !== null || this.recoveryTimer > 0) return true;
+    if (this.currentReviveTarget !== null) return true;
+    const target = this.currentTarget;
+    if (target === null) return false;
+    return Math.hypot(target.x - bot.x, target.y - bot.y) < 6.5 * TILE_SIZE;
+  }
+
+  /** One role per teammate; re-evaluated every 3–5 s and never mid-fight. */
+  private maybeUpdateRole(match: MatchState, bot: BrawlerState): void {
+    if (this.roleTimer > 0) return;
+    if (this.isMidFight(bot)) {
+      this.roleTimer = 0.5;
+      return;
+    }
+    this.role = this.assignRole(match, bot);
+    this.roleTimer = sampleRange(this.rng, 3, 5);
+  }
+
+  /**
+   * Deterministic team-level role assignment: every bot derives the same table from the
+   * roster, so each teammate ends up with a different role.
+   */
+  private assignRole(match: MatchState, bot: BrawlerState): BotRole {
+    const mates: BrawlerState[] = [];
+    for (let i = 0; i < match.brawlers.length; i++) {
+      const other = match.brawlers[i];
+      if (other.team !== bot.team || other.isPlayer || other.isZombie) continue;
+      if (!other.alive && other.id !== bot.id) continue;
+      mates.push(other);
+    }
+    mates.sort((a, b) => hashBotSlot(a.id) - hashBotSlot(b.id));
+
+    const taken: Record<BotRole, boolean> = { anchor: false, entry: false, support: false };
+    const order: BotRole[] = ['entry', 'anchor', 'support'];
+    let mine: BotRole = preferredRole(bot.classId);
+
+    for (let i = 0; i < mates.length; i++) {
+      const mate = mates[i];
+      const pref = preferredRole(mate.classId);
+      let role: BotRole = pref;
+      if (taken[role]) {
+        role = order.find((candidate) => !taken[candidate]) ?? pref;
+      }
+      taken[role] = true;
+      if (mate.id === bot.id) mine = role;
+    }
+    return mine;
+  }
+
+  private maybeEmitCallouts(match: MatchState, bot: BrawlerState): void {
+    if (this.humanPlayer === null || bot.team !== 'blue') return;
+    if (!this.callouts.canEmit()) return;
+    const personality = this.personality;
+
+    const revive = this.currentReviveTarget;
+    if (revive) {
+      const lines = [
+        `${revive.name} is down — reviving!`,
+        `Picking ${revive.name} up!`,
+        `Hold on ${revive.name}, I got you!`,
+      ];
+      if (
+        this.callouts.tryEmit(
+          match,
+          bot,
+          'revive',
+          lines,
+          this.rng,
+          personality.chatterRate,
+          revive.x,
+          revive.y
+        )
+      ) {
+        return;
+      }
+    }
+
+    // Danger: a special zombie the bot can actually see.
+    const visible = this.perception.getVisible();
+    for (let i = 0; i < visible.length; i++) {
+      const ref = visible[i].ref;
+      if (!ref || !ref.isZombie) continue;
+      if (ref.zombieArchetype !== 'brute' && ref.zombieArchetype !== 'boss') continue;
+      if (Math.hypot(ref.x - bot.x, ref.y - bot.y) > 8 * TILE_SIZE) continue;
+      if (
+        this.callouts.tryEmit(
+          match,
+          bot,
+          'danger',
+          CALLOUT_LINES.danger,
+          this.rng,
+          personality.chatterRate,
+          ref.x,
+          ref.y
+        )
+      ) {
+        return;
+      }
+    }
+
+    const target = this.currentTarget;
+    if (target && this.lastCalloutEnemyId !== target.id) {
+      this.lastCalloutEnemyId = target.id;
+      if (
+        this.callouts.tryEmit(
+          match,
+          bot,
+          'enemy',
+          CALLOUT_LINES.enemy,
+          this.rng,
+          personality.chatterRate,
+          target.x,
+          target.y
+        )
+      ) {
+        return;
+      }
+    }
+
+    if (target && (this.playerDuelSec.get(target.id) ?? 0) > 0.4) {
+      if (
+        this.callouts.tryEmit(
+          match,
+          bot,
+          'assist',
+          CALLOUT_LINES.assist,
+          this.rng,
+          personality.chatterRate,
+          target.x,
+          target.y
+        )
+      ) {
+        return;
+      }
+    }
+
+    if (this.objective.kind !== 'none' && this.objective.score > 500) {
+      if (
+        this.callouts.tryEmit(
+          match,
+          bot,
+          'objective',
+          CALLOUT_LINES.objective,
+          this.rng,
+          personality.chatterRate,
+          bot.x,
+          bot.y
+        )
+      ) {
+        return;
+      }
+    }
+
+    if (bot.hp / Math.max(1, bot.maxHp) < 0.3) {
+      this.callouts.tryEmit(
+        match,
+        bot,
+        'status',
+        CALLOUT_LINES.status,
+        this.rng,
+        personality.chatterRate,
+        bot.x,
+        bot.y
+      );
     }
   }
 
