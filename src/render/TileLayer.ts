@@ -75,6 +75,21 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
+function strokeArc(
+  g: Graphics,
+  cx: number,
+  cy: number,
+  r: number,
+  start: number,
+  end: number,
+  style: { color: number; width: number; alpha: number; cap?: 'butt' | 'round' | 'square' },
+  anticlockwise = false
+): void {
+  g.moveTo(cx + Math.cos(start) * r, cy + Math.sin(start) * r)
+    .arc(cx, cy, r, start, end, anticlockwise)
+    .stroke(style);
+}
+
 export class TileLayer {
   public readonly floorContainer = new Container();
   public readonly groundFxContainer = new Container();
@@ -651,7 +666,25 @@ export class TileLayer {
     }
 
     // Jump Pads, Overcharge Nodes, Supply Drops, and Cyber Control Zone
-    this.drawObjectives(jumpPads, overchargeNodes, controlZone, supplyDrops, mode, elapsed);
+    let playerX = -9999;
+    let playerY = -9999;
+    for (let i = 0; i < brawlers.length; i++) {
+      if (brawlers[i].isPlayer && brawlers[i].alive) {
+        playerX = brawlers[i].x;
+        playerY = brawlers[i].y;
+        break;
+      }
+    }
+    this.drawObjectives(
+      jumpPads,
+      overchargeNodes,
+      controlZone,
+      supplyDrops,
+      mode,
+      elapsed,
+      playerX,
+      playerY
+    );
 
     // Bush translucency + soft additive glow halos under bushes
     const revealDistSq = (TILE_SIZE * 1.25) ** 2;
@@ -745,7 +778,9 @@ export class TileLayer {
     controlZone: ControlZoneState | null,
     supplyDrops: SupplyDropState[],
     mode: GameMode,
-    elapsed: number
+    elapsed: number,
+    playerX: number,
+    playerY: number
   ): void {
     const gg = this.objectiveGroundGfx;
     const ag = this.objectiveAdditiveGfx;
@@ -778,26 +813,47 @@ export class TileLayer {
         .circle(x, y, radius * 0.72)
         .stroke({ color: ringColor, width: 1.4, alpha: 0.25 + pulse * 0.15 });
 
-      // Animated progress rings (Blue sweeps clockwise from top, Red sweeps counter-clockwise from top)
+      // Animated progress rings (strictly moveTo-anchored arcs!)
       const blueFrac = clamp(blueProgress / 100, 0, 1);
       const redFrac = clamp(redProgress / 100, 0, 1);
       const startTop = -Math.PI * 0.5;
 
       if (blueFrac > 0.005) {
-        ag.arc(x, y, radius + 3, startTop, startTop + Math.PI * 2 * blueFrac)
-          .stroke({ color: 0x22e6ff, width: 5.5, alpha: 0.92, cap: 'round' });
+        strokeArc(ag, x, y, radius + 3, startTop, startTop + Math.PI * 2 * blueFrac, {
+          color: 0x22e6ff,
+          width: 5.5,
+          alpha: 0.92,
+          cap: 'round',
+        });
       }
       if (redFrac > 0.005) {
-        ag.arc(x, y, radius - 4, startTop, startTop - Math.PI * 2 * redFrac, true)
-          .stroke({ color: 0xff3b5c, width: 5.0, alpha: 0.9, cap: 'round' });
+        strokeArc(
+          ag,
+          x,
+          y,
+          radius - 4,
+          startTop,
+          startTop - Math.PI * 2 * redFrac,
+          {
+            color: 0xff3b5c,
+            width: 5.0,
+            alpha: 0.9,
+            cap: 'round',
+          },
+          true
+        );
       }
 
       // Rotating outer tactical brackets
       const rot = elapsed * (contested ? 1.6 : 0.55);
       for (let k = 0; k < 4; k++) {
         const a0 = rot + (k * Math.PI) / 2;
-        ag.arc(x, y, radius + 9 + pulse * 2.5, a0 - 0.24, a0 + 0.24)
-          .stroke({ color: ringColor, width: 2.6, alpha: 0.72 + pulse * 0.24, cap: 'round' });
+        strokeArc(ag, x, y, radius + 9 + pulse * 2.5, a0 - 0.24, a0 + 0.24, {
+          color: ringColor,
+          width: 2.6,
+          alpha: 0.72 + pulse * 0.24,
+          cap: 'round',
+        });
       }
 
       // Contested / Overtime expanding shockwave pulse inside ring
@@ -814,13 +870,15 @@ export class TileLayer {
       this.addLightPool(x, y, radius * 1.15, ringColor, 0.22 + pulse * 0.1);
     }
 
-    // 2. Jump Pads (glowing directional chevrons + landing preview + trigger burst)
+    // 2. Jump Pads (diegetic sequential chevron recharge + local landing cue when player is near)
+    const nearPadDistSq = (TILE_SIZE * 4.5) ** 2;
     for (let i = 0; i < jumpPads.length; i++) {
       const pad = jumpPads[i];
       const ready = pad.cooldown <= 0.02;
+      const pct = ready ? 1 : clamp(1 - pad.cooldown / Math.max(0.1, pad.maxCooldown), 0, 1);
       const r = Math.max(18, pad.radius || 22);
       const pulse = 0.5 + 0.5 * Math.sin(elapsed * 5.2 + i * 1.3);
-      const padColor = ready ? 0x22e6ff : 0x64748b;
+      const padColor = ready ? 0x22e6ff : 0x38bdf8;
 
       // Armored octagonal launch plate
       gg.circle(pad.x, pad.y, r + 3)
@@ -830,18 +888,21 @@ export class TileLayer {
         .circle(pad.x, pad.y, r - 2)
         .fill({ color: 0x111c33, alpha: 0.95 });
 
-      // Glowing outer energy rim
-      ag.circle(pad.x, pad.y, r)
-        .stroke({ color: padColor, width: ready ? 2.4 : 1.5, alpha: ready ? 0.75 + pulse * 0.22 : 0.35 });
+      // Glowing outer energy rim + rising inner recharge fill
+      ag.circle(pad.x, pad.y, r).stroke({
+        color: padColor,
+        width: ready ? 2.4 : 1.5,
+        alpha: ready ? 0.78 + pulse * 0.2 : 0.22 + pct * 0.35,
+      });
+
+      const cosA = Math.cos(pad.angle);
+      const sinA = Math.sin(pad.angle);
+      const nx = -sinA;
+      const ny = cosA;
 
       if (ready) {
         // 3 animated scrolling directional chevrons along launch angle
-        const cosA = Math.cos(pad.angle);
-        const sinA = Math.sin(pad.angle);
-        const nx = -sinA;
-        const ny = cosA;
         const cycle = (elapsed * 2.2) % 1;
-
         for (let k = 0; k < 3; k++) {
           const t = (cycle + k / 3) % 1;
           const dist = -10 + t * 22;
@@ -856,22 +917,50 @@ export class TileLayer {
             .stroke({ color: 0x67e8f9, width: 2.6, alpha: chevAlpha, cap: 'round' });
         }
 
-        // Subtle landing target chevron ring & trajectory dots
-        ag.circle(pad.targetX, pad.targetY, 13)
-          .stroke({ color: 0x22e6ff, width: 1.4, alpha: 0.24 + pulse * 0.14 });
-        for (let s = 1; s <= 3; s++) {
-          const frac = s / 4;
-          const dx = pad.x + (pad.targetX - pad.x) * frac;
-          const dy = pad.y + (pad.targetY - pad.y) * frac;
-          ag.circle(dx, dy, 2).fill({ color: 0x38bdf8, alpha: 0.26 });
+        // Only show landing target cue subtly when the human player is near this pad
+        const dxp = playerX - pad.x;
+        const dyp = playerY - pad.y;
+        if (dxp * dxp + dyp * dyp <= nearPadDistSq) {
+          ag.circle(pad.targetX, pad.targetY, 13).stroke({
+            color: 0x22e6ff,
+            width: 1.5,
+            alpha: 0.26 + pulse * 0.14,
+          });
+          for (let s = 1; s <= 3; s++) {
+            const frac = s / 4;
+            ag.circle(
+              pad.x + (pad.targetX - pad.x) * frac,
+              pad.y + (pad.targetY - pad.y) * frac,
+              2
+            ).fill({ color: 0x38bdf8, alpha: 0.28 });
+          }
         }
 
         this.addLightPool(pad.x, pad.y, 44 + pulse * 6, 0x22e6ff, 0.24 + pulse * 0.08);
       } else {
-        // Cooldown sweep arc
-        const pct = clamp(1 - pad.cooldown / Math.max(0.1, pad.maxCooldown), 0, 1);
-        ag.arc(pad.x, pad.y, r - 4, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * pct)
-          .stroke({ color: 0x38bdf8, width: 2.6, alpha: 0.7 });
+        // Diegetic recharge: rising inner cyan core + 3 sequential chevrons lighting bottom-to-top
+        ag.circle(pad.x, pad.y, Math.max(3, (r - 5) * pct)).fill({
+          color: 0x22e6ff,
+          alpha: 0.08 + pct * 0.14,
+        });
+        for (let k = 0; k < 3; k++) {
+          const dist = -8 + k * 8;
+          const cx = pad.x + cosA * dist;
+          const cy = pad.y + sinA * dist;
+          const fillFrac = clamp((pct - k / 3) * 3, 0, 1);
+          const lit = fillFrac > 0.05;
+          const wing = 8.0;
+          const back = 5.0;
+          ag.moveTo(cx - cosA * back + nx * wing, cy - sinA * back + ny * wing)
+            .lineTo(cx, cy)
+            .lineTo(cx - cosA * back - nx * wing, cy - sinA * back - ny * wing)
+            .stroke({
+              color: lit ? 0x67e8f9 : 0x334155,
+              width: lit ? 2.4 : 1.6,
+              alpha: lit ? 0.28 + fillFrac * 0.65 : 0.35,
+              cap: 'round',
+            });
+        }
       }
 
       // Dramatic launch trigger burst pulse
@@ -883,13 +972,12 @@ export class TileLayer {
       }
     }
 
-    // 3. Overcharge Holographic Nodes
+    // 3. Overcharge Holographic Nodes (diegetic materializing crystal instead of sweep ring)
     for (let i = 0; i < overchargeNodes.length; i++) {
       const node = overchargeNodes[i];
       const r = Math.max(16, node.radius || 20);
       const pulse = 0.5 + 0.5 * Math.sin(elapsed * 5.8 + node.pulsePhase);
 
-      // Dark hexagonal cyber socket base
       gg.circle(node.x, node.y, r + 1)
         .fill({ color: 0x0b1020, alpha: 0.85 })
         .circle(node.x, node.y, r + 1)
@@ -899,13 +987,11 @@ export class TileLayer {
         const bob = Math.sin(elapsed * 4.2 + node.pulsePhase) * 4;
         const ny = node.y - 10 + bob;
 
-        // Rotating holographic energy rings
         ag.circle(node.x, node.y, r + 3 + pulse * 3)
           .stroke({ color: 0xfacc15, width: 2.2, alpha: 0.65 + pulse * 0.3 })
           .circle(node.x, node.y, r * 0.72)
           .fill({ color: 0xf59e0b, alpha: 0.2 + pulse * 0.1 });
 
-        // Floating golden-cyan diamond core + lightning bolt sigil
         const dr = 11 + pulse * 2;
         ag.poly([node.x, ny - dr, node.x + dr * 0.78, ny, node.x, ny + dr, node.x - dr * 0.78, ny])
           .fill({ color: 0xfacc15, alpha: 0.88 })
@@ -920,7 +1006,6 @@ export class TileLayer {
           node.x, ny - 1,
         ]).fill({ color: 0xffffff, alpha: 0.98 });
 
-        // Orbiting holographic sparks
         for (let k = 0; k < 3; k++) {
           const a = elapsed * 3.4 + (k * Math.PI * 2) / 3 + node.pulsePhase;
           ag.circle(node.x + Math.cos(a) * (r + 2), node.y - 6 + Math.sin(a) * 8, 2.4)
@@ -929,10 +1014,21 @@ export class TileLayer {
 
         this.addLightPool(node.x, node.y, 52 + pulse * 10, 0xfacc15, 0.3 + pulse * 0.14);
       } else {
-        // Respawn recharge arc
+        // Diegetic recharge: smoothly materialize & grow the crystal inside pedestal 22% -> 100%
         const pct = clamp(1 - node.respawnTimer / Math.max(0.1, node.respawnDuration), 0, 1);
-        ag.arc(node.x, node.y, r - 4, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * pct)
-          .stroke({ color: 0xf59e0b, width: 2.4, alpha: 0.65 });
+        const matScale = 0.22 + 0.78 * pct;
+        const dr = 11 * matScale;
+        const ny = node.y - 3 - pct * 6;
+        const alphaMat = 0.18 + pct * 0.62;
+
+        ag.circle(node.x, node.y, Math.max(3, r * 0.68 * pct)).fill({
+          color: 0xf59e0b,
+          alpha: 0.08 + pct * 0.12,
+        });
+        ag.poly([node.x, ny - dr, node.x + dr * 0.78, ny, node.x, ny + dr, node.x - dr * 0.78, ny])
+          .fill({ color: 0xfacc15, alpha: alphaMat * 0.65 })
+          .poly([node.x, ny - dr, node.x + dr * 0.78, ny, node.x, ny + dr, node.x - dr * 0.78, ny])
+          .stroke({ color: 0x38bdf8, width: 1.4, alpha: alphaMat });
       }
     }
 
@@ -1003,7 +1099,6 @@ export class TileLayer {
         const x = entry.col * TILE_SIZE;
         const y = entry.row * TILE_SIZE;
         const cx = x + TILE_SIZE * 0.5;
-        const cy = y + TILE_SIZE * 0.5;
         const progress = clamp(1 - entry.remaining / 1.5, 0, 1);
         const pulse = 0.5 + 0.5 * Math.sin(elapsed * 16);
         const holoColor = progress > 0.72 ? crateGlowColor : accentColor;
@@ -1027,15 +1122,18 @@ export class TileLayer {
 
         const pad = 4;
         const boxW = TILE_SIZE - pad * 2;
-        this.respawnTelegraphGfx
-          .roundRect(x + pad, y + pad, boxW, boxW, 6)
-          .fill({ color: holoColor, alpha: 0.1 + pulse * 0.08 })
-          .roundRect(x + pad, y + pad, boxW, boxW, 6)
-          .stroke({ color: holoColor, width: 2, alpha: 0.55 + pulse * 0.35 });
+        const fillH = Math.max(2, boxW * progress);
+        const fillY = y + pad + (boxW - fillH);
 
+        // Diegetic bottom-to-top holographic crate reconstruction (no floating progress circle)
         this.respawnTelegraphGfx
-          .arc(cx, cy, 12, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * progress)
-          .stroke({ color: 0xffffff, width: 2.4, alpha: 0.9 });
+          .roundRect(x + pad, y + pad, boxW, boxW, 6)
+          .stroke({ color: holoColor, width: 1.6, alpha: 0.42 + pulse * 0.2 })
+          .roundRect(x + pad + 2, fillY, boxW - 4, fillH, 4)
+          .fill({ color: holoColor, alpha: 0.14 + progress * 0.18 })
+          .moveTo(x + pad + 2, fillY)
+          .lineTo(x + TILE_SIZE - pad - 2, fillY)
+          .stroke({ color: 0xe0f2fe, width: 2.2, alpha: 0.8 + pulse * 0.2 });
       }
     }
 

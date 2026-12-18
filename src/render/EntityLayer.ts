@@ -135,6 +135,21 @@ function parseHex(hex: string): number {
   return parseInt(hex.replace('#', ''), 16);
 }
 
+function strokeArc(
+  g: Graphics,
+  cx: number,
+  cy: number,
+  r: number,
+  start: number,
+  end: number,
+  style: { color: number; width: number; alpha: number; cap?: 'butt' | 'round' | 'square' },
+  anticlockwise = false
+): void {
+  g.moveTo(cx + Math.cos(start) * r, cy + Math.sin(start) * r)
+    .arc(cx, cy, r, start, end, anticlockwise)
+    .stroke(style);
+}
+
 export class EntityLayer {
   public readonly groundFxContainer = new Container();
   public readonly overheadContainer = new Container();
@@ -1370,7 +1385,7 @@ export class EntityLayer {
         const fistX = Math.cos(attackAngle) * 28;
         const fistY = cy + Math.sin(attackAngle) * 22;
         const shockR = 16 + (1 - atkNorm) * 18;
-        g.arc(0, cy, 36, attackAngle - 0.72, attackAngle + 0.72).stroke({
+        strokeArc(g, 0, cy, 36, attackAngle - 0.72, attackAngle + 0.72, {
           color: 0xff7b29,
           width: 7 * atkNorm + 2,
           alpha: 0.9 * flashAlpha,
@@ -1385,13 +1400,13 @@ export class EntityLayer {
         }
       } else if (b.classId === 'mech') {
         const span = 1.8;
-        g.arc(0, cy, 44 * scaleMult, attackAngle - span * 0.5, attackAngle + span * 0.5).stroke({
+        strokeArc(g, 0, cy, 44 * scaleMult, attackAngle - span * 0.5, attackAngle + span * 0.5, {
           color: 0xfbbf24,
           width: 8 * atkNorm + 3,
           alpha: 0.88 * flashAlpha,
           cap: 'round',
         });
-        g.arc(0, cy, 34 * scaleMult, attackAngle - span * 0.45, attackAngle + span * 0.45).stroke({
+        strokeArc(g, 0, cy, 34 * scaleMult, attackAngle - span * 0.45, attackAngle + span * 0.45, {
           color: 0x38bdf8,
           width: 4,
           alpha: 0.85 * flashAlpha,
@@ -1409,13 +1424,13 @@ export class EntityLayer {
         g.circle(cx, sy, 7).fill({ color: 0x4ade80, alpha: 0.65 * flashAlpha });
       } else if (isMelee) {
         const span = 1.95;
-        g.arc(0, cy, 40, attackAngle - span * 0.5, attackAngle + span * 0.5).stroke({
+        strokeArc(g, 0, cy, 40, attackAngle - span * 0.5, attackAngle + span * 0.5, {
           color: 0xff2ebd,
           width: 7 * atkNorm + 2,
           alpha: 0.9 * flashAlpha,
           cap: 'round',
         });
-        g.arc(0, cy, 31, attackAngle - span * 0.42, attackAngle + span * 0.42).stroke({
+        strokeArc(g, 0, cy, 31, attackAngle - span * 0.42, attackAngle + span * 0.42, {
           color: 0x22e6ff,
           width: 3,
           alpha: 0.85 * flashAlpha,

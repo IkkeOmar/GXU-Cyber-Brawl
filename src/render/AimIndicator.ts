@@ -7,6 +7,20 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
+function strokeArc(
+  g: Graphics,
+  cx: number,
+  cy: number,
+  r: number,
+  start: number,
+  end: number,
+  style: { color: number; width: number; alpha: number; cap?: 'butt' | 'round' | 'square' }
+): void {
+  g.moveTo(cx + Math.cos(start) * r, cy + Math.sin(start) * r)
+    .arc(cx, cy, r, start, end)
+    .stroke(style);
+}
+
 export class AimIndicator {
   public readonly container = new Container();
   private readonly gfx = new Graphics();
@@ -180,7 +194,7 @@ export class AimIndicator {
       .stroke({ color: 0xff9f43, width: 2.4, alpha: 0.85 });
 
     // Inner sweep lines & forward punch arrow
-    g.arc(px, py, rangePx * 0.62, start + 0.08, end - 0.08).stroke({
+    strokeArc(g, px, py, rangePx * 0.62, start + 0.08, end - 0.08, {
       color: 0xffd166,
       width: 1.4,
       alpha: 0.45,
@@ -223,7 +237,7 @@ export class AimIndicator {
       .closePath()
       .fill({ color: 0xfbbf24, alpha: 0.2 });
 
-    g.arc(px, py, rangePx, start, end).stroke({ color: 0xfde047, width: 3.5, alpha: 0.92 });
+    strokeArc(g, px, py, rangePx, start, end, { color: 0xfde047, width: 3.5, alpha: 0.92 });
     g.moveTo(px, py)
       .lineTo(px + Math.cos(start) * rangePx, py + Math.sin(start) * rangePx)
       .moveTo(px, py)
@@ -232,7 +246,7 @@ export class AimIndicator {
 
     // Radial cleave ribs
     for (let rFrac of [0.45, 0.75]) {
-      g.arc(px, py, rangePx * rFrac, start + 0.12, end - 0.12).stroke({
+      strokeArc(g, px, py, rangePx * rFrac, start + 0.12, end - 0.12, {
         color: 0xfef08a,
         width: 1.4,
         alpha: 0.45,
@@ -357,8 +371,8 @@ export class AimIndicator {
         .closePath()
         .fill({ color: 0xc084fc, alpha: 0.22 });
 
-      g.arc(px, py, rangePx, start, end).stroke({ color: 0xf472b6, width: 3, alpha: 0.95 });
-      g.arc(px, py, rangePx * 0.72, start + 0.1, end - 0.1).stroke({
+      strokeArc(g, px, py, rangePx, start, end, { color: 0xf472b6, width: 3, alpha: 0.95 });
+      strokeArc(g, px, py, rangePx * 0.72, start + 0.1, end - 0.1, {
         color: 0xe879f9,
         width: 1.8,
         alpha: 0.7,
@@ -537,8 +551,8 @@ export class AimIndicator {
         .closePath()
         .fill({ color: 0xff2ebd, alpha: 0.22 });
 
-      g.arc(px, py, rangePx, start, end).stroke({ color: 0xff2ebd, width: 3.4, alpha: 0.95 });
-      g.arc(px, py, rangePx * 0.72, start + 0.1, end - 0.1).stroke({
+      strokeArc(g, px, py, rangePx, start, end, { color: 0xff2ebd, width: 3.4, alpha: 0.95 });
+      strokeArc(g, px, py, rangePx * 0.72, start + 0.1, end - 0.1, {
         color: 0xa855f7,
         width: 1.8,
         alpha: 0.7,

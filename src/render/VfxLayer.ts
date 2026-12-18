@@ -50,6 +50,21 @@ function parseHex(hex: string | undefined, fallback = 0x22e6ff): number {
   return Number.isNaN(n) ? fallback : n;
 }
 
+function strokeArc(
+  g: Graphics,
+  cx: number,
+  cy: number,
+  r: number,
+  start: number,
+  end: number,
+  style: { color: number; width: number; alpha: number; cap?: 'butt' | 'round' | 'square' },
+  anticlockwise = false
+): void {
+  g.moveTo(cx + Math.cos(start) * r, cy + Math.sin(start) * r)
+    .arc(cx, cy, r, start, end, anticlockwise)
+    .stroke(style);
+}
+
 export class VfxLayer {
   public readonly groundContainer = new Container();
   public readonly additiveContainer = new Container();
@@ -415,13 +430,13 @@ export class VfxLayer {
           g.circle(z.x, z.y, r).fill({ color: 0xff7b29, alpha: 0.14 * fade });
           for (let k = 0; k < 3; k++) {
             const a0 = spin + (k * Math.PI * 2) / 3;
-            g.arc(z.x, z.y, r * 0.92, a0, a0 + 1.35).stroke({
+            strokeArc(g, z.x, z.y, r * 0.92, a0, a0 + 1.35, {
               color: 0xff7b29,
               width: 5,
               alpha: 0.9 * fade,
               cap: 'round',
             });
-            g.arc(z.x, z.y, r * 0.65, a0 + 0.4, a0 + 1.5).stroke({
+            strokeArc(g, z.x, z.y, r * 0.65, a0 + 0.4, a0 + 1.5, {
               color: 0xffd166,
               width: 3,
               alpha: 0.8 * fade,
@@ -866,13 +881,13 @@ export class VfxLayer {
         case 'dagger_slash': {
           const r = Math.max(28, p.radius || 38);
           const arcSpan = 1.65;
-          g.arc(rx, ry, r, p.angle - arcSpan * 0.5, p.angle + arcSpan * 0.5).stroke({
+          strokeArc(g, rx, ry, r, p.angle - arcSpan * 0.5, p.angle + arcSpan * 0.5, {
             color: 0xc084fc,
             width: 8,
             alpha: 0.9,
             cap: 'round',
           });
-          g.arc(rx, ry, r * 0.78, p.angle - arcSpan * 0.45, p.angle + arcSpan * 0.45).stroke({
+          strokeArc(g, rx, ry, r * 0.78, p.angle - arcSpan * 0.45, p.angle + arcSpan * 0.45, {
             color: 0xf472b6,
             width: 4.2,
             alpha: 0.94,
@@ -892,19 +907,19 @@ export class VfxLayer {
         case 'jester_slash': {
           const r = Math.max(30, p.radius || 46);
           const arcSpan = 1.95;
-          g.arc(rx, ry, r, p.angle - arcSpan * 0.5, p.angle + arcSpan * 0.5).stroke({
+          strokeArc(g, rx, ry, r, p.angle - arcSpan * 0.5, p.angle + arcSpan * 0.5, {
             color: 0xff2ebd,
             width: 8.5,
             alpha: 0.92,
             cap: 'round',
           });
-          g.arc(rx, ry, r * 0.76, p.angle - arcSpan * 0.42, p.angle + arcSpan * 0.42).stroke({
+          strokeArc(g, rx, ry, r * 0.76, p.angle - arcSpan * 0.42, p.angle + arcSpan * 0.42, {
             color: 0x22e6ff,
             width: 4.2,
             alpha: 0.9,
             cap: 'round',
           });
-          g.arc(rx, ry, r * 0.92, p.angle - arcSpan * 0.34, p.angle + arcSpan * 0.34).stroke({
+          strokeArc(g, rx, ry, r * 0.92, p.angle - arcSpan * 0.34, p.angle + arcSpan * 0.34, {
             color: 0xffffff,
             width: 2.2,
             alpha: 0.92,
@@ -933,13 +948,13 @@ export class VfxLayer {
         case 'melee_cone': {
           const arcSpan = 1.25;
           const r = Math.max(24, p.radius || 34);
-          g.arc(rx, ry, r, p.angle - arcSpan * 0.5, p.angle + arcSpan * 0.5).stroke({
+          strokeArc(g, rx, ry, r, p.angle - arcSpan * 0.5, p.angle + arcSpan * 0.5, {
             color: 0xff7b29,
             width: 8.5,
             alpha: 0.92,
             cap: 'round',
           });
-          g.arc(rx, ry, r * 0.75, p.angle - arcSpan * 0.4, p.angle + arcSpan * 0.4).stroke({
+          strokeArc(g, rx, ry, r * 0.75, p.angle - arcSpan * 0.4, p.angle + arcSpan * 0.4, {
             color: 0xffd166,
             width: 3.6,
             alpha: 0.92,
@@ -957,19 +972,19 @@ export class VfxLayer {
         case 'cleave_arc': {
           const arcSpan = 1.75;
           const r = Math.max(28, p.radius || 38);
-          g.arc(rx, ry, r, p.angle - arcSpan * 0.5, p.angle + arcSpan * 0.5).stroke({
+          strokeArc(g, rx, ry, r, p.angle - arcSpan * 0.5, p.angle + arcSpan * 0.5, {
             color: 0xfbbf24,
             width: 9.5,
             alpha: 0.92,
             cap: 'round',
           });
-          g.arc(rx, ry, r * 0.75, p.angle - arcSpan * 0.42, p.angle + arcSpan * 0.42).stroke({
+          strokeArc(g, rx, ry, r * 0.75, p.angle - arcSpan * 0.42, p.angle + arcSpan * 0.42, {
             color: 0x38bdf8,
             width: 4.5,
             alpha: 0.88,
             cap: 'round',
           });
-          g.arc(rx, ry, r * 0.88, p.angle - arcSpan * 0.35, p.angle + arcSpan * 0.35).stroke({
+          strokeArc(g, rx, ry, r * 0.88, p.angle - arcSpan * 0.35, p.angle + arcSpan * 0.35, {
             color: 0xffffff,
             width: 2.2,
             alpha: 0.88,
