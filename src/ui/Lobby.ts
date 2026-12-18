@@ -13,6 +13,7 @@ import type {
   SettingsState,
   TeamSize,
 } from '../types';
+import { AbilityPreview } from './AbilityPreview';
 import { SettingsModal } from './SettingsModal';
 import { hideTooltip, initCyberTooltips } from './tooltip';
 import {
@@ -100,6 +101,7 @@ function speakerIconSvg(muted: boolean): string {
 export class Lobby {
   private readonly root: HTMLDivElement;
   private readonly onPlay: (config: MatchConfig) => void;
+  private readonly abilityPreview: AbilityPreview;
   private readonly settingsModal: SettingsModal;
   private readonly unsubSettings: () => void;
   private readonly unsubPwa: () => void;
@@ -184,6 +186,7 @@ export class Lobby {
 
     this.root = document.createElement('div');
     this.root.className = 'lobby-screen';
+    this.abilityPreview = new AbilityPreview();
     this.buildDom();
     options.parent.appendChild(this.root);
 
@@ -212,6 +215,7 @@ export class Lobby {
 
   public show(): void {
     this.root.classList.remove('hidden');
+    this.abilityPreview.setVisible(true);
     this.syncMuteButton();
     this.syncCareerPill();
     this.syncPveMastery();
@@ -220,6 +224,7 @@ export class Lobby {
 
   public hide(): void {
     hideTooltip();
+    this.abilityPreview.setVisible(false);
     this.settingsModal.close();
     this.root.classList.add('hidden');
   }
@@ -238,6 +243,7 @@ export class Lobby {
     this.unsubSettings();
     this.unsubPwa();
     this.unsubGamepad();
+    this.abilityPreview.destroy();
     this.settingsModal.destroy();
     this.root.remove();
   }
@@ -458,16 +464,28 @@ export class Lobby {
       short.textContent = gdef.shortDesc;
 
       btn.append(icon, name, short);
+      btn.addEventListener('pointerenter', () => {
+        synth.play('uiHover');
+        this.abilityPreview.setSelection(this.config.playerClassId, gadgetId);
+        this.abilityPreview.setTab('gadget');
+      });
       btn.addEventListener('click', () => {
         synth.unlock();
         synth.play('uiClick');
         this.config.playerGadgetId = gadgetId;
         this.syncGadgetSelection();
+        this.abilityPreview.setTab('gadget');
       });
 
       this.gadgetButtons.set(gadgetId, btn);
       gadgetRow.appendChild(btn);
     }
+    gadgetRow.addEventListener('pointerleave', () => {
+      this.abilityPreview.setSelection(
+        this.config.playerClassId,
+        this.config.playerGadgetId
+      );
+    });
 
     const gadgetInfo = document.createElement('div');
     gadgetInfo.className = 'gadget-info';
@@ -597,6 +615,11 @@ export class Lobby {
     this.autoDescEl = document.createElement('div');
     this.autoDescEl.className = 'ability-info__desc';
     autoBox.append(autoTag, this.autoTitleEl, this.autoDescEl);
+    autoBox.addEventListener('pointerenter', () => this.abilityPreview.setTab('auto'));
+    autoBox.addEventListener('click', () => {
+      synth.play('uiClick');
+      this.abilityPreview.setTab('auto');
+    });
 
     const superBox = document.createElement('div');
     superBox.className = 'ability-info ability-info--super';
@@ -608,6 +631,11 @@ export class Lobby {
     this.superDescEl = document.createElement('div');
     this.superDescEl.className = 'ability-info__desc';
     superBox.append(superTag, this.superTitleEl, this.superDescEl);
+    superBox.addEventListener('pointerenter', () => this.abilityPreview.setTab('super'));
+    superBox.addEventListener('click', () => {
+      synth.play('uiClick');
+      this.abilityPreview.setTab('super');
+    });
 
     abilities.append(autoBox, superBox);
 
@@ -622,8 +650,21 @@ export class Lobby {
     this.pveCyberModDescEl = document.createElement('div');
     this.pveCyberModDescEl.className = 'pve-cybermod-card__desc';
     this.pveCyberModCardEl.append(modTag, this.pveCyberModTitleEl, this.pveCyberModDescEl);
+    this.pveCyberModCardEl.addEventListener('pointerenter', () =>
+      this.abilityPreview.setTab('pve')
+    );
+    this.pveCyberModCardEl.addEventListener('click', () => {
+      synth.play('uiClick');
+      this.abilityPreview.setTab('pve');
+    });
 
-    preview.append(hero, statsGrid, abilities, this.pveCyberModCardEl);
+    preview.append(
+      hero,
+      statsGrid,
+      abilities,
+      this.pveCyberModCardEl,
+      this.abilityPreview.root
+    );
     charBody.append(grid, preview);
     charPanel.append(header, this.pveMasteryBarEl, gadgetSection, charBody);
 
@@ -1005,6 +1046,7 @@ export class Lobby {
     this.gadgetTitleEl.textContent = def.name;
     this.gadgetDescEl.textContent = def.desc;
     this.gadgetCooldownEl.textContent = `${def.cooldownSec}s COOLDOWN`;
+    this.abilityPreview.setSelection(this.config.playerClassId, selected);
   }
 
   private syncClassSelection(): void {
@@ -1072,6 +1114,7 @@ export class Lobby {
       this.pveCyberModDescEl.textContent = def.hordePerk.summary;
       this.pveCyberModCardEl.style.borderColor = def.hordePerk.colorHex;
     }
+    this.abilityPreview.setSelection(selectedId, this.config.playerGadgetId);
   }
 
   private syncMatchOptions(): void {

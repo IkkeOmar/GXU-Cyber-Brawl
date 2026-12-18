@@ -25,7 +25,7 @@
 
 .lobby-frame {
   width: min(1220px, 100%);
-  height: min(768px, 100%);
+  height: min(848px, 100%);
   max-height: 100%;
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
@@ -288,16 +288,17 @@
   box-shadow:
     inset 0 0 24px rgba(34, 230, 255, 0.08),
     0 12px 30px rgba(0, 0, 0, 0.5);
-  padding: 12px 14px;
-  gap: 10px;
+  padding: 10px 12px;
+  gap: 7px;
   min-height: 0;
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .preview-hero {
   position: relative;
   flex: 1 1 0;
-  min-height: 132px;
+  min-height: 92px;
   border-radius: 10px;
   overflow: hidden;
   display: flex;
@@ -445,10 +446,16 @@
   border-radius: 10px;
   border: 1px solid rgba(255, 255, 255, 0.09);
   background: rgba(10, 17, 29, 0.78);
-  padding: 8px 10px;
+  padding: 6px 9px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ability-info:hover {
+  background: rgba(16, 26, 44, 0.92);
 }
 
 .ability-info--auto {
@@ -3091,4 +3098,99 @@
   color: #fef08a;
   background: linear-gradient(90deg, rgba(46, 16, 12, 0.96), rgba(64, 24, 10, 0.96));
   box-shadow: 0 0 28px rgba(255, 123, 41, 0.65);
+}
+
+/* ===================== LIVE ABILITY PREVIEW (LOBBY) ===================== */
+.ability-preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 11px;
+  background: rgba(7, 12, 22, 0.9);
+  border: 1px solid rgba(34, 230, 255, 0.34);
+  flex-shrink: 0;
+}
+
+.ability-preview-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ability-preview-caption {
+  font-family: var(--font-display);
+  font-size: 0.62rem;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.ability-preview-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.ability-preview-tab {
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(13, 21, 37, 0.9);
+  color: var(--text-secondary);
+  font-family: var(--font-display);
+  font-size: 0.54rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  transition: all 120ms ease;
+}
+
+.ability-preview-tab:hover {
+  border-color: rgba(34, 230, 255, 0.6);
+  color: #ffffff;
+}
+
+.ability-preview-tab.is-active {
+  border-color: var(--neon-cyan);
+  background: rgba(34, 230, 255, 0.2);
+  color: #ffffff;
+  box-shadow: 0 0 10px rgba(34, 230, 255, 0.28);
+}
+
+.ability-preview-stage {
+  position: relative;
+  width: 100%;
+  height: 118px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #060b14;
+}
+
+.ability-preview-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ability-preview-badge {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(6, 11, 20, 0.85);
+  border: 1px solid rgba(34, 230, 255, 0.35);
+  font-family: var(--font-display);
+  font-size: 0.5rem;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: var(--neon-cyan);
+  pointer-events: none;
 }
