@@ -65,17 +65,19 @@ export class AimIndicator {
       case 'assassin':
         this.drawAssassinAim(px, py, angle, player.ammo, player.maxAmmo, superActive, elapsed);
         break;
-      case 'hunter':
+      case 'hunter': {
+        const scoped = player.gadgetId === 'hunter_scope' && player.gadget.active;
         this.drawHunterLaser(
           px,
           py,
           angle,
-          superActive ? 11.0 * TILE_SIZE : maxRangePx,
+          superActive ? 11.0 * TILE_SIZE : scoped ? maxRangePx * 1.25 : maxRangePx,
           grid,
-          superActive,
+          superActive || scoped,
           elapsed
         );
         break;
+      }
       case 'hazard': {
         const targetDist = this.resolveTargetDistance(input, maxRangePx, 0.85);
         const radius = (def.aoeRadiusTiles ?? 2.0) * TILE_SIZE;
@@ -384,16 +386,22 @@ export class AimIndicator {
     const ex = px + Math.cos(angle) * hitDist;
     const ey = py + Math.sin(angle) * hitDist;
 
-    // Crisp thin cyan sniper laser sight
+    // Soft additive laser glow + crisp thin cyan sniper laser sight
+    const pulse = 0.5 + 0.5 * Math.sin(elapsed * 12);
     g.moveTo(px, py).lineTo(ex, ey).stroke({
       color: 0x22e6ff,
-      width: superActive ? 4.5 : 2,
-      alpha: 0.92,
+      width: superActive ? 9 : 5,
+      alpha: 0.22 + pulse * 0.1,
+    });
+    g.moveTo(px, py).lineTo(ex, ey).stroke({
+      color: 0x22e6ff,
+      width: superActive ? 4.5 : 2.2,
+      alpha: 0.94,
     });
     g.moveTo(px, py).lineTo(ex, ey).stroke({
       color: 0xe0f2fe,
-      width: 1,
-      alpha: 0.9,
+      width: 1.1,
+      alpha: 0.94,
     });
 
     // Sniper crosshair reticle at impact/max range

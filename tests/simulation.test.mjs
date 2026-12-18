@@ -1,0 +1,596 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const PROJECT_ROOT = path.resolve(import.meta.dirname, '..');
+
+let mod;
+let tmpBundlePath;
+
+function neutralInput(overrides = {}) {
+  return {
+    moveX: 0,
+    moveY: 0,
+    aimX: 0,
+    aimY: -1,
+    aimAngle: -Math.PI * 0.5,
+    isAiming: false,
+    attackPressed: false,
+    attackJustPressed: false,
+    superPressed: false,
+    superJustPressed: false,
+    flashJustPressed: false,
+    gadgetJustPressed: false,
+    autoAim: false,
+    ...overrides,
+  };
+}
+
+function assertAllFinite(sim, label = 'state') {
+  const s = sim.state;
+  for (const field of ['elapsed', 'matchTimeRemaining', 'blueScore', 'redScore', 'blueCountdownTimer', 'redCountdownTimer']) {
+    assert.ok(Number.isFinite(s[field]), `${label}.${field} must be finite, got ${s[field]}`);
+  }
+  if (s.controlZone) {
+    assert.ok(Number.isFinite(s.controlZone.blueProgress), `${label}.controlZone.blueProgress NaN`);
+    assert.ok(Number.isFinite(s.controlZone.redProgress), `${label}.controlZone.redProgress NaN`);
+  }
+  for (const b of s.brawlers) {
+    for (const f of ['x', 'y', 'vx', 'vy', 'hp', 'ammo', 'superCharge', 'aimAngle', 'shieldHp']) {
+      assert.ok(Number.isFinite(b[f]), `${label}.brawler(${b.id}/${b.classId}).${f} must be finite, got ${b[f]}`);
+    }
+  }
+  for (const p of s.projectiles) {
+    assert.ok(Number.isFinite(p.x) && Number.isFinite(p.y), `${label}.proj(${p.kind}).xy NaN`);
+  }
+}
+
+/**
+ * Finds a clear open spot near map center where two brawlers have unobstructed LOS.
+ */
+function placeCombatPair(sim, brawlerA, brawlerB, distPx = 96) {
+  const tileSize = mod.TILE_SIZE;
+  const cx = 10 * tileSize + tileSize * 0.5;
+  const cy = 16 * tileSize + tileSize * 0.5;
+
+  // Try vertical alignment around central pit first
+  const candidates = [
+    { ax: cx, ay: cy + distPx * 0.5, bx: cx, by: cy - distPx * 0.5 },
+    { ax: cx - distPx * 0.5, ay: cy, bx: cx + distPx * 0.5, by: cy },
+    { ax: 10 * tileSize + 24, ay: 15 * tileSize + 24, bx: 10 * tileSize + 24, by: 13 * tileSize + 24 },
+  ];
+
+  for (const c of candidates) {
+    const colA = Math.floor(c.ax / tileSize);
+    const rowA = Math.floor(c.ay / tileSize);
+    const colB = Math.floor(c.bx / tileSize);
+    const rowB = Math.floor(c.by / tileSize);
+    if (
+      sim.map.isWalkableAt(colA, rowA) &&
+      sim.map.isWalkableAt(colB, rowB) &&
+      sim.map.hasLineOfSight(c.ax, c.ay, c.bx, c.by)
+    ) {
+      brawlerA.x = c.ax;
+      brawlerA.y = c.ay;
+      brawlerA.prevX = c.ax;
+      brawlerA.prevY = c.ay;
+      brawlerB.x = c.bx;
+      brawlerB.y = c.by;
+      brawlerB.prevX = c.bx;
+      brawlerB.prevY = c.by;
+      return Math.atan2(c.by - c.ay, c.bx - c.ax);
+    }
+  }
+
+  brawlerA.x = cx;
+  brawlerA.y = cy + 40;
+  brawlerB.x = cx;
+  brawlerB.y = cy - 40;
+  return -Math.PI * 0.5;
+}
+
+function startActiveMatch(overrides = {}) {
+  const sim = new mod.Simulation();
+  sim.startMatch({
+    playerClassId: 'brawler',
+    playerGadgetId: 'brawler_grapple',
+    teamSize: 3,
+    mapId: 'cavern',
+    mode: 'core_grab',
+    difficulty: 'normal',
+    botComp: 'balanced',
+    ...overrides,
+  });
+  sim.state.phase = 'playing';
+  sim.state.countdownTimer = 0;
+  for (const b of sim.state.brawlers) {
+    b.spawnProtectTimer = 0;
+    if ('spawnShieldTimer' in b) b.spawnShieldTimer = 0;
+  }
+  return sim;
+}
+
+function parkOtherBrawlers(sim, keepIds) {
+  const keep = new Set(keepIds);
+  for (const b of sim.state.brawlers) {
+    if (!keep.has(b.id)) {
+      b.alive = false;
+      b.respawnTimer = 999;
+    }
+  }
+}
+
+before(async () => {
+  const esbuild = await import('esbuild');
+  const res = await esbuild.build({
+    stdin: {
+      contents: `
+        export { Simulation, FIXED_DT } from './src/core/Simulation.ts';
+        export { BotManager } from './src/ai/BotManager.ts';
+        export { CLASS_ORDER, CLASSES } from './src/data/classes.ts';
+        export { GADGETS_BY_CLASS, GADGETS } from './src/data/gadgets.ts';
+        export { MAPS, MAP_ORDER, TILE_SIZE } from './src/data/maps.ts';
+      `,
+      resolveDir: PROJECT_ROOT,
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    banner: {
+      js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
+    },
+    write: false,
+    logLevel: 'silent',
+  });
+
+  tmpBundlePath = path.join(os.tmpdir(), `gxu-test-suite-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpBundlePath, res.outputFiles[0].text, 'utf8');
+  mod = await import(pathToFileURL(tmpBundlePath).href);
+});
+
+after(() => {
+  if (tmpBundlePath && fs.existsSync(tmpBundlePath)) {
+    fs.unlinkSync(tmpBundlePath);
+  }
+});
+
+describe('Classes: all 8 auto-attacks and supers', () => {
+  it('every class executes auto-attack and super cleanly without NaNs', () => {
+    for (const classId of mod.CLASS_ORDER) {
+      const gadgetId = mod.GADGETS_BY_CLASS[classId][0];
+      const sim = startActiveMatch({ playerClassId: classId, playerGadgetId: gadgetId });
+      const player = sim.state.brawlers.find((b) => b.isPlayer);
+      const enemy = sim.state.brawlers.find((b) => b.team === 'red');
+      const ally = sim.state.brawlers.find((b) => b.team === 'blue' && !b.isPlayer);
+      assert.ok(player && enemy && ally);
+      parkOtherBrawlers(sim, [player.id, enemy.id, ally.id]);
+
+      const aimAngle = placeCombatPair(sim, player, enemy, 88);
+      // Put injured ally along same line for medic heal check
+      ally.x = enemy.x;
+      ally.y = enemy.y + 30;
+      ally.hp = Math.round(ally.maxHp * 0.4);
+      const startAllyHp = ally.hp;
+      const startEnemyHp = enemy.hp;
+      const startAmmo = player.ammo;
+
+      // Auto-attack
+      sim.step(
+        mod.FIXED_DT,
+        neutralInput({
+          aimAngle,
+          aimX: Math.cos(aimAngle) * 88,
+          aimY: Math.sin(aimAngle) * 88,
+          isAiming: true,
+          attackPressed: true,
+          attackJustPressed: true,
+        })
+      );
+      for (let t = 0; t < 25; t++) {
+        sim.step(mod.FIXED_DT, neutralInput({ aimAngle }));
+      }
+
+      assert.ok(player.ammo < startAmmo || player.reloadTimer > 0, `${classId} auto must consume ammo`);
+      if (classId === 'medic') {
+        assert.ok(
+          ally.hp > startAllyHp || enemy.hp < startEnemyHp || enemy.poisonTimer > 0,
+          `medic auto should heal ally or damage/poison enemy`
+        );
+      } else {
+        assert.ok(
+          enemy.hp < startEnemyHp || enemy.burnTimer > 0 || enemy.poisonTimer > 0 || sim.state.zones.length > 0,
+          `${classId} auto should affect enemy or spawn zone (enemyHp=${enemy.hp}/${startEnemyHp})`
+        );
+      }
+
+      // Reset enemy HP and fire Super
+      enemy.hp = enemy.maxHp;
+      enemy.alive = true;
+      player.superCharge = 1;
+      player.fireCooldown = 0;
+      const angle2 = placeCombatPair(sim, player, enemy, 88);
+
+      sim.step(
+        mod.FIXED_DT,
+        neutralInput({
+          aimAngle: angle2,
+          aimX: Math.cos(angle2) * 88,
+          aimY: Math.sin(angle2) * 88,
+          isAiming: true,
+          superPressed: true,
+          superJustPressed: true,
+        })
+      );
+      for (let t = 0; t < 45; t++) {
+        sim.step(mod.FIXED_DT, neutralInput({ aimAngle: angle2 }));
+      }
+
+      assert.ok(player.superCharge < 1, `${classId} super must consume superCharge`);
+      assertAllFinite(sim, `class_${classId}`);
+    }
+  });
+});
+
+describe('Gadgets: all 24 gadgets trigger and function cleanly', () => {
+  it('all 24 gadgets activate, enter cooldown or consume charge, and produce no NaNs', () => {
+    for (const classId of mod.CLASS_ORDER) {
+      for (const gadgetId of mod.GADGETS_BY_CLASS[classId]) {
+        const sim = startActiveMatch({ playerClassId: classId, playerGadgetId: gadgetId });
+        const player = sim.state.brawlers.find((b) => b.isPlayer);
+        const enemy = sim.state.brawlers.find((b) => b.team === 'red');
+        const ally = sim.state.brawlers.find((b) => b.team === 'blue' && !b.isPlayer);
+        parkOtherBrawlers(sim, [player.id, enemy.id, ally.id]);
+
+        const aimAngle = placeCombatPair(sim, player, enemy, 96);
+        ally.x = player.x + 64;
+        ally.y = player.y;
+        ally.hp = Math.round(ally.maxHp * 0.4);
+        player.hp = Math.round(player.maxHp * 0.5);
+
+        sim.step(
+          mod.FIXED_DT,
+          neutralInput({
+            aimAngle,
+            aimX: Math.cos(aimAngle) * 96,
+            aimY: Math.sin(aimAngle) * 96,
+            isAiming: true,
+            gadgetJustPressed: true,
+          })
+        );
+
+        // Special check for 2-press mech_damagebank
+        if (gadgetId === 'mech_damagebank') {
+          assert.ok(player.gadget.active, 'mech_damagebank 1st press must activate banking');
+          sim.applyDamage(player, 1000, enemy, false);
+          assert.ok(player.gadget.charge > 0, 'mech_damagebank must store absorbed damage');
+          sim.step(
+            mod.FIXED_DT,
+            neutralInput({
+              aimAngle,
+              aimX: Math.cos(aimAngle) * 96,
+              aimY: Math.sin(aimAngle) * 96,
+              gadgetJustPressed: true,
+            })
+          );
+          assert.ok(player.gadget.cooldown > 0, 'mech_damagebank 2nd press must discharge & enter cooldown');
+        } else {
+          const activated =
+            player.gadget.cooldown > 0 ||
+            player.gadget.active ||
+            (gadgetId === 'hunter_mines' && player.gadget.charges < 3) ||
+            sim.state.projectiles.length > 0 ||
+            sim.state.zones.length > 0;
+          assert.ok(activated, `Gadget ${gadgetId} did not activate`);
+        }
+
+        for (let t = 0; t < 60; t++) {
+          sim.step(mod.FIXED_DT, neutralInput({ aimAngle }));
+        }
+        assertAllFinite(sim, `gadget_${gadgetId}`);
+      }
+    }
+  });
+});
+
+describe('Game Modes: core_grab, bounty, and control', () => {
+  it('core_grab awards victory after holding 10+ cores for countdown and drops cores on death', () => {
+    const sim = startActiveMatch({ mode: 'core_grab' });
+    const player = sim.state.brawlers.find((b) => b.isPlayer);
+    const enemy = sim.state.brawlers.find((b) => b.team === 'red');
+    parkOtherBrawlers(sim, [player.id, enemy.id]);
+
+    // Verify death drops held cores
+    player.coresHeld = 3;
+    sim.applyDamage(player, 99999, enemy, false);
+    assert.equal(player.alive, false);
+    assert.equal(player.coresHeld, 0);
+    assert.ok(sim.state.cores.length >= 3, 'Dead carrier must drop cores');
+
+    // Revive and test 10-core countdown victory
+    player.alive = true;
+    player.hp = player.maxHp;
+    player.coresHeld = 10;
+    enemy.coresHeld = 0;
+
+    for (let t = 0; t < 16 * 60 + 10; t++) {
+      sim.step(mod.FIXED_DT, neutralInput());
+      if (sim.state.phase === 'gameover') break;
+    }
+    assert.equal(sim.state.phase, 'gameover');
+    assert.equal(sim.state.winner, 'blue');
+  });
+
+  it('bounty awards victim bountyValue (2..7 stars) on kill, escalates streak, and ends match at winBountyScore', () => {
+    const sim = startActiveMatch({ mode: 'bounty', teamSize: 1 });
+    const player = sim.state.brawlers.find((b) => b.isPlayer);
+    const enemy = sim.state.brawlers.find((b) => b.team === 'red');
+    assert.equal(player.bountyValue, 2, 'bountyValue must start at 2');
+    assert.equal(enemy.bountyValue, 2, 'enemy bountyValue must start at 2');
+    sim.state.winBountyScore = 5;
+
+    // 1st kill awards 2 stars and raises killer bountyValue to 3
+    sim.applyDamage(enemy, 99999, player, false);
+    assert.equal(sim.state.blueScore, 2);
+    assert.equal(player.bountyValue, 3);
+
+    // Enemy kills player -> awards 3 stars to red and resets player bountyValue to 2
+    enemy.alive = true;
+    enemy.hp = enemy.maxHp;
+    enemy.spawnProtectTimer = 0;
+    if ('spawnShieldTimer' in enemy) enemy.spawnShieldTimer = 0;
+    sim.applyDamage(player, 99999, enemy, false);
+    assert.equal(sim.state.redScore, 3);
+    assert.equal(player.bountyValue, 2);
+
+    // Revive player and kill enemy again -> blueScore reaches 4, then 6 >= winBountyScore -> gameover
+    player.alive = true;
+    player.hp = player.maxHp;
+    player.spawnProtectTimer = 0;
+    sim.applyDamage(enemy, 99999, player, false);
+    enemy.alive = true;
+    enemy.hp = enemy.maxHp;
+    enemy.spawnProtectTimer = 0;
+    sim.applyDamage(enemy, 99999, player, false);
+
+    sim.step(mod.FIXED_DT, neutralInput());
+    assert.ok(sim.state.blueScore >= 5);
+    assert.equal(sim.state.phase, 'gameover');
+    assert.equal(sim.state.winner, 'blue');
+  });
+
+  it('horde PvE mode spawns Cyber-Zombies, advances waves via intermission, spawns boss, and detects squad wipe', () => {
+    const sim = startActiveMatch({ mode: 'horde', teamSize: 2, mapId: 'cavern' });
+    assert.ok(sim.state.horde, 'Simulation must initialize horde state in horde mode');
+    assert.equal(sim.state.horde.wave, 1);
+    assert.equal(sim.state.horde.maxWaves, 5);
+
+    const zombies = sim.state.brawlers.filter((b) => b.team === 'red');
+    assert.ok(zombies.length > 0, 'Horde wave 1 must spawn red zombies');
+    for (const z of zombies) {
+      assert.equal(z.isZombie, true, 'Horde red units must have isZombie=true');
+    }
+
+    const player = sim.state.brawlers.find((b) => b.isPlayer);
+    // Clear all remaining zombies in Wave 1
+    for (let safety = 0; safety < 200; safety++) {
+      const aliveZ = sim.state.brawlers.filter((b) => b.team === 'red' && b.alive);
+      if (aliveZ.length === 0 && sim.state.horde.zombiesRemaining === 0) break;
+      for (const z of aliveZ) {
+        z.spawnProtectTimer = 0;
+        sim.applyDamage(z, 99999, player, false);
+      }
+      sim.step(mod.FIXED_DT, neutralInput());
+    }
+    assert.ok(sim.state.horde.intermissionTimer > 0, 'Clearing wave 1 must enter intermission');
+
+    // Step through 3.5s intermission -> Wave 2 starts
+    for (let t = 0; t < 260; t++) {
+      sim.step(mod.FIXED_DT, neutralInput());
+      if (sim.state.horde.wave === 2) break;
+    }
+    assert.equal(sim.state.horde.wave, 2, 'Horde must advance to wave 2 after intermission');
+
+    // Verify supplyDrops array exists on horde state (contract-v3)
+    assert.ok(Array.isArray(sim.state.horde.supplyDrops), 'Horde state must expose supplyDrops array');
+
+    // Full Blue squad wipe -> Red (Zombie) victory
+    const zAny = sim.state.brawlers.find((b) => b.team === 'red' && b.alive) ?? zombies[0];
+    for (const b of sim.state.brawlers) {
+      if (b.team === 'blue' && b.alive) {
+        b.spawnProtectTimer = 0;
+        sim.applyDamage(b, 99999, zAny, false);
+      }
+    }
+    sim.step(mod.FIXED_DT, neutralInput());
+    assert.equal(sim.state.phase, 'gameover');
+    assert.equal(sim.state.winner, 'red');
+  });
+
+  it('control mode captures 0->100%, pauses when contested, and triggers overtime at 99%', () => {
+    const sim = startActiveMatch({ mode: 'control', mapId: 'cavern' });
+    const cz = sim.state.controlZone;
+    assert.ok(cz, 'Simulation must initialize controlZone in control mode');
+
+    const player = sim.state.brawlers.find((b) => b.isPlayer);
+    const enemy = sim.state.brawlers.find((b) => b.team === 'red');
+    parkOtherBrawlers(sim, [player.id, enemy.id]);
+
+    // Move blue inside zone, red far outside -> blue progress increases
+    player.x = cz.x;
+    player.y = cz.y;
+    enemy.x = 100;
+    enemy.y = 100;
+    for (let t = 0; t < 120; t++) {
+      sim.step(mod.FIXED_DT, neutralInput());
+    }
+    assert.ok(cz.blueProgress > 0, `blueProgress should rise when uncontested, got ${cz.blueProgress}`);
+
+    // Contested: move enemy into zone too -> progress pauses
+    enemy.x = cz.x + 12;
+    enemy.y = cz.y;
+    const beforeBlue = cz.blueProgress;
+    for (let t = 0; t < 30; t++) {
+      sim.step(mod.FIXED_DT, neutralInput());
+    }
+    assert.equal(cz.contested, true, 'controlZone must mark contested when both teams inside');
+    assert.ok(Math.abs(cz.blueProgress - beforeBlue) < 0.01, 'blueProgress must pause while contested');
+
+    // Overtime check at 99%+ while contested
+    cz.blueProgress = 99.5;
+    sim.step(mod.FIXED_DT, neutralInput());
+    assert.equal(sim.state.phase, 'playing', 'Match must stay in Overtime while losing team contests at 99%');
+    assert.equal(cz.overtime, true, 'controlZone.overtime must be true when contested at >=99%');
+
+    // Enemy leaves -> blue hits 100% and wins
+    enemy.x = 100;
+    enemy.y = 100;
+    for (let t = 0; t < 60; t++) {
+      sim.step(mod.FIXED_DT, neutralInput());
+      if (sim.state.phase === 'gameover') break;
+    }
+    assert.equal(sim.state.phase, 'gameover');
+    assert.equal(sim.state.winner, 'blue');
+  });
+});
+
+describe('Arena Mechanics: Jump Pads, Overcharge Nodes, and Crate Respawns', () => {
+  it('Jump Pads launch brawlers across target tile and enter cooldown', () => {
+    const sim = startActiveMatch({ mapId: 'cavern' });
+    assert.ok(sim.state.jumpPads.length > 0, 'Map must initialize jumpPads');
+    const pad = sim.state.jumpPads[0];
+    const player = sim.state.brawlers.find((b) => b.isPlayer);
+    parkOtherBrawlers(sim, [player.id]);
+
+    player.x = pad.x;
+    player.y = pad.y;
+    sim.step(mod.FIXED_DT, neutralInput());
+
+    assert.ok(player.jumpAirTimer > 0, 'Stepping on Jump Pad must set jumpAirTimer > 0');
+    assert.ok(pad.cooldown > 0, 'Jump Pad must enter cooldown after launch');
+
+    for (let t = 0; t < 90; t++) {
+      sim.step(mod.FIXED_DT, neutralInput());
+      if (player.jumpAirTimer <= 0) break;
+    }
+    assert.equal(player.jumpAirTimer, 0);
+    const distToTarget = Math.hypot(player.x - pad.targetX, player.y - pad.targetY);
+    assert.ok(distToTarget < 24, `Brawler should land near target (${distToTarget.toFixed(1)}px away)`);
+  });
+
+  it('Overcharge Nodes grant overcharge buff and enter respawn timer', () => {
+    const sim = startActiveMatch({ mapId: 'cavern' });
+    assert.ok(sim.state.overchargeNodes.length > 0, 'Map must initialize overchargeNodes');
+    const node = sim.state.overchargeNodes[0];
+    const player = sim.state.brawlers.find((b) => b.isPlayer);
+    parkOtherBrawlers(sim, [player.id]);
+
+    // Ensure node is active
+    node.active = true;
+    node.respawnTimer = 0;
+    player.x = node.x;
+    player.y = node.y;
+
+    sim.step(mod.FIXED_DT, neutralInput());
+    assert.ok(player.overchargeTimer > 0, 'Picking up Overcharge Node must set overchargeTimer > 0');
+    assert.equal(node.active, false, 'Overcharge Node must deactivate on pickup');
+    assert.ok(node.respawnTimer > 0, 'Overcharge Node must start respawn timer');
+  });
+
+  it('Destructible crates break into floor and respawn after timer expires', () => {
+    const sim = startActiveMatch({ mapId: 'cavern' });
+    let crateCol = -1;
+    let crateRow = -1;
+    for (let r = 0; r < sim.state.grid.length && crateCol === -1; r++) {
+      for (let c = 0; c < sim.state.grid[r].length; c++) {
+        if (sim.state.grid[r][c] === 2) {
+          crateCol = c;
+          crateRow = r;
+          break;
+        }
+      }
+    }
+    assert.ok(crateCol >= 0, 'Map must contain at least one destructible crate');
+
+    const destroyed = sim.map.damageCrate(crateCol, crateRow, 99999);
+    assert.equal(destroyed, true);
+    assert.equal(sim.state.grid[crateRow][crateCol], 0);
+    assert.ok(sim.state.crateRespawns.length > 0, 'Broken crate must queue a crateRespawn entry');
+
+    // Move all brawlers away from the crate so nothing blocks respawn
+    for (const b of sim.state.brawlers) {
+      b.alive = false;
+      b.respawnTimer = 999;
+    }
+
+    const totalSec = sim.state.crateRespawns[0].total;
+    const ticksNeeded = Math.ceil((totalSec + 1.0) / mod.FIXED_DT);
+    for (let t = 0; t < ticksNeeded; t++) {
+      sim.step(mod.FIXED_DT, neutralInput());
+    }
+    assert.equal(sim.state.grid[crateRow][crateCol], 2, 'Crate must respawn back to TileType 2');
+  });
+});
+
+describe('Invariants: 1000-tick Zero-NaN & Match Reset Memory Cleanup', () => {
+  it('runs 1000 ticks with BotManager across all 4 modes & 4 maps with zero NaNs', () => {
+    const modes = ['core_grab', 'bounty', 'control', 'horde'];
+    for (let i = 0; i < mod.MAP_ORDER.length; i++) {
+      const mapId = mod.MAP_ORDER[i];
+      const mode = modes[i % modes.length];
+      const sim = startActiveMatch({ mapId, mode, teamSize: 3, botComp: 'random' });
+      for (const b of sim.state.brawlers) b.isPlayer = false;
+      const bm = new mod.BotManager();
+      bm.reset(sim);
+
+      for (let t = 0; t < 1000; t++) {
+        const inputs = bm.update(sim, mod.FIXED_DT);
+        sim.step(mod.FIXED_DT, inputs.get('player') ?? neutralInput(), inputs);
+        if (t % 50 === 0) assertAllFinite(sim, `${mode}_${mapId}_t${t}`);
+        if (sim.state.phase === 'gameover') break;
+      }
+      assertAllFinite(sim, `${mode}_${mapId}_end`);
+    }
+  });
+
+  it('20 consecutive startMatch/step/resetToLobby cycles leave zero residual pool or array leaks', () => {
+    const sim = new mod.Simulation();
+    const bm = new mod.BotManager();
+
+    for (let cycle = 0; cycle < 20; cycle++) {
+      sim.startMatch({
+        playerClassId: mod.CLASS_ORDER[cycle % mod.CLASS_ORDER.length],
+        playerGadgetId: mod.GADGETS_BY_CLASS[mod.CLASS_ORDER[cycle % mod.CLASS_ORDER.length]][0],
+        teamSize: 3,
+        mapId: mod.MAP_ORDER[cycle % mod.MAP_ORDER.length],
+        mode: cycle % 2 === 0 ? 'core_grab' : 'bounty',
+        difficulty: 'normal',
+        botComp: 'random',
+      });
+      sim.state.phase = 'playing';
+      sim.state.countdownTimer = 0;
+      for (const b of sim.state.brawlers) b.isPlayer = false;
+      bm.reset(sim);
+
+      for (let t = 0; t < 90; t++) {
+        const inputs = bm.update(sim, mod.FIXED_DT);
+        sim.step(mod.FIXED_DT, inputs.get('player') ?? neutralInput(), inputs);
+      }
+      sim.resetToLobby();
+
+      assert.equal(sim.state.brawlers.length, 0);
+      assert.equal(sim.state.cores.length, 0);
+      assert.equal(sim.state.crateRespawns.length, 0);
+      assert.equal(sim.state.projectiles.length, 0);
+      assert.equal(sim.state.zones.length, 0);
+      const pools = sim.getPoolStats();
+      assert.equal(pools.projectiles.active, 0);
+      assert.equal(pools.zones.active, 0);
+      assert.equal(pools.popups.active, 0);
+      assert.equal(pools.particles.active, 0);
+    }
+  });
+});

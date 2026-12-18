@@ -42,30 +42,36 @@ interface BotSteeringAgent {
   needsRepath: boolean;
 }
 
-const NEIGHBOR_RADIUS_PX = 96;
-const WAYPOINT_REACH_RADIUS_PX = 30;
+const NEIGHBOR_RADIUS_PX = 84;
+const WAYPOINT_REACH_RADIUS_PX = 28;
 const FINAL_STOP_RADIUS_PX = 14;
-const WALL_FEELER_DIST_PX = 34;
-const WALL_REPEL_DIST_PX = 25;
-const STUCK_WINDOW_SEC = 0.55;
-const STUCK_MIN_MOVE_PX = 14;
-const UNSTUCK_DURATION_SEC = 0.55;
-const UNSTUCK_CLEARANCE_PX = 21;
+const WALL_FEELER_DIST_PX = 30;
+const WALL_REPEL_DIST_PX = 21.5;
+const STUCK_WINDOW_SEC = 0.52;
+const STUCK_MIN_MOVE_PX = 16;
+const UNSTUCK_DURATION_SEC = 0.48;
+const UNSTUCK_CLEARANCE_PX = 20.5;
+const SEPARATION_WEIGHT = 3800;
 
 /**
  * 60 Hz Yuka steering controller that combines path waypoint following
  * (Seek / Arrive), hazard/threat evasion (Flee), ally/enemy Separation,
- * and local wall-corner avoidance into normalized (moveX, moveY) inputs.
+ * and wall-corner gliding into normalized (moveX, moveY) inputs with
+ * zero per-tick object allocations.
  */
 export class SteeringSystem {
   private readonly agents = new Map<string, BotSteeringAgent>();
   private readonly allVehicles = new Map<string, Vehicle>();
+  private readonly aliveIdSet = new Set<string>();
   private readonly tempForce = new Vector3();
   private readonly tempSmooth = new Vector3();
+  private readonly wallAvoidScratch: Vec2 = { x: 0, y: 0 };
+  private readonly moveOut: Vec2 = { x: 0, y: 0 };
 
   public reset(): void {
     this.agents.clear();
     this.allVehicles.clear();
+    this.aliveIdSet.clear();
   }
 
   /**
@@ -73,11 +79,12 @@ export class SteeringSystem {
    * the human player so bots also steer cleanly around them).
    */
   public syncEntities(brawlers: readonly BrawlerState[]): void {
-    const aliveIds = new Set<string>();
+    this.aliveIdSet.clear();
 
-    for (const b of brawlers) {
+    for (let i = 0; i < brawlers.length; i++) {
+      const b = brawlers[i];
       if (!b.alive) continue;
-      aliveIds.add(b.id);
+      this.aliveIdSet.add(b.id);
 
       let vehicle = this.allVehicles.get(b.id);
       if (!vehicle) {
@@ -98,7 +105,7 @@ export class SteeringSystem {
     }
 
     for (const [id, vehicle] of this.allVehicles) {
-      if (!aliveIds.has(id)) {
+      if (!this.aliveIdSet.has(id)) {
         vehicle.active = false;
         const agent = this.agents.get(id);
         if (agent) {
@@ -125,6 +132,7 @@ export class SteeringSystem {
 
   /**
    * Computes normalized (moveX, moveY) movement inputs for a single bot at 60 Hz.
+   * Note: returns a shared scratch Vec2 — caller must read x/y before the next computeMove call.
    */
   public computeMove(
     bot: BrawlerState,
@@ -135,6 +143,18 @@ export class SteeringSystem {
   ): Vec2 {
     const agent = this.getOrCreateAgent(bot);
     const vehicle = agent.vehicle;
+
+    // Airborne on a Jump Pad: no steering, reset stuck timers so flight isn't flagged stuck
+    if (bot.jumpAirTimer > 0) {
+      agent.stuckTimer = 0;
+      agent.unstuckTimer = 0;
+      agent.lastProgressX = bot.x;
+      agent.lastProgressY = bot.y;
+      agent.lastPathRef = null;
+      this.moveOut.x = 0;
+      this.moveOut.y = 0;
+      return this.moveOut;
+    }
 
     if (req.mode === 'hold') {
       agent.stuckTimer = 0;
@@ -149,17 +169,20 @@ export class SteeringSystem {
       const udx = agent.unstuckX - bot.x;
       const udy = agent.unstuckY - bot.y;
       const uDist = Math.hypot(udx, udy);
-      if (uDist > 4) {
-        return { x: udx / uDist, y: udy / uDist };
+      if (uDist > 5) {
+        this.moveOut.x = udx / uDist;
+        this.moveOut.y = udy / uDist;
+        return this.moveOut;
       }
       agent.unstuckTimer = 0;
     }
 
-    // Populate Yuka neighbor list for SeparationBehavior
+    // Populate Yuka neighbor list for SeparationBehavior (exclude airborne brawlers)
     vehicle.neighbors.length = 0;
     const neighborRadiusSq = NEIGHBOR_RADIUS_PX * NEIGHBOR_RADIUS_PX;
-    for (const other of brawlers) {
-      if (!other.alive || other.id === bot.id) continue;
+    for (let i = 0; i < brawlers.length; i++) {
+      const other = brawlers[i];
+      if (!other.alive || other.id === bot.id || other.jumpAirTimer > 0) continue;
       const dx = other.x - bot.x;
       const dy = other.y - bot.y;
       if (dx * dx + dy * dy <= neighborRadiusSq) {
@@ -170,14 +193,14 @@ export class SteeringSystem {
       }
     }
 
-    // Track waypoint progression along the current A* path
-    const waypoint = this.selectCurrentWaypoint(bot, agent, req);
+    // Track waypoint progression along the current A* path safely (never jump across walls)
+    const waypoint = this.selectCurrentWaypoint(bot, agent, req, grid);
 
     agent.seek.active = false;
     agent.arrive.active = false;
     agent.flee.active = false;
     agent.separation.active = vehicle.neighbors.length > 0;
-    agent.separation.weight = 6500;
+    agent.separation.weight = req.mode === 'flee' ? SEPARATION_WEIGHT * 0.55 : SEPARATION_WEIGHT;
 
     if (req.mode === 'hold') {
       if (req.targetPos) {
@@ -186,14 +209,15 @@ export class SteeringSystem {
           agent.arrive.active = true;
           agent.arrive.target.set(req.targetPos.x, req.targetPos.y, 0);
           agent.arrive.tolerance = req.arriveTolerance ?? 8;
-        } else {
-          // Completely still inside bush or at hold point (only nudge if crowded)
-          if (vehicle.neighbors.length === 0) {
-            return { x: 0, y: 0 };
-          }
+        } else if (vehicle.neighbors.length === 0) {
+          this.moveOut.x = 0;
+          this.moveOut.y = 0;
+          return this.moveOut;
         }
       } else if (vehicle.neighbors.length === 0) {
-        return { x: 0, y: 0 };
+        this.moveOut.x = 0;
+        this.moveOut.y = 0;
+        return this.moveOut;
       }
     } else if (req.mode === 'arrive' && waypoint) {
       const isFinal =
@@ -204,7 +228,9 @@ export class SteeringSystem {
           agent.stuckTimer = 0;
           agent.lastProgressX = bot.x;
           agent.lastProgressY = bot.y;
-          return { x: 0, y: 0 };
+          this.moveOut.x = 0;
+          this.moveOut.y = 0;
+          return this.moveOut;
         }
         agent.arrive.active = true;
         agent.arrive.weight = 1.0;
@@ -224,7 +250,7 @@ export class SteeringSystem {
 
     if (req.fleePos) {
       agent.flee.active = true;
-      agent.flee.weight = req.mode === 'flee' ? 1.45 : 0.9;
+      agent.flee.weight = req.mode === 'flee' ? 1.35 : 0.85;
       agent.flee.panicDistance = 320;
       agent.flee.target.set(req.fleePos.x, req.fleePos.y, 0);
     }
@@ -237,31 +263,42 @@ export class SteeringSystem {
     let vx = vehicle.velocity.x + this.tempForce.x * dt;
     let vy = vehicle.velocity.y + this.tempForce.y * dt;
 
-    // If velocity was zero (e.g., starting from rest), ensure immediate responsiveness from steering force
+    // Immediate responsiveness from rest
     if (Math.hypot(vx, vy) < 12 && Math.hypot(this.tempForce.x, this.tempForce.y) > 1) {
       vx = this.tempForce.x;
       vy = this.tempForce.y;
     }
 
-    // Add optional lateral strafing during ranged combat
+    // Add wall-aware lateral strafing during ranged combat (never strafe directly into a wall)
     if (req.strafeSign && req.strafeWeight && req.targetPos) {
       const toTargetX = req.targetPos.x - bot.x;
       const toTargetY = req.targetPos.y - bot.y;
       const len = Math.hypot(toTargetX, toTargetY);
       if (len > 1) {
-        const perpX = (-toTargetY / len) * req.strafeSign;
-        const perpY = (toTargetX / len) * req.strafeSign;
+        let perpX = (-toTargetY / len) * req.strafeSign;
+        let perpY = (toTargetX / len) * req.strafeSign;
+        const probeDist = 28;
+        if (this.isPointBlocked(bot.x + perpX * probeDist, bot.y + perpY * probeDist, grid)) {
+          // Flip strafe direction if blocked on chosen side; cancel if both sides are tight
+          if (!this.isPointBlocked(bot.x - perpX * probeDist, bot.y - perpY * probeDist, grid)) {
+            perpX = -perpX;
+            perpY = -perpY;
+          } else {
+            perpX = 0;
+            perpY = 0;
+          }
+        }
         vx += perpX * vehicle.maxSpeed * req.strafeWeight;
         vy += perpY * vehicle.maxSpeed * req.strafeWeight;
       }
     }
 
-    // Add local wall/crate avoidance feelers so bots glide around corners cleanly
-    const wallAvoid = this.computeWallAvoidance(bot, vx, vy, grid);
-    vx += wallAvoid.x * vehicle.maxSpeed * 1.15;
-    vy += wallAvoid.y * vehicle.maxSpeed * 1.15;
+    // Gentle wall/crate avoidance feelers so bots glide around corners without oscillating
+    this.computeWallAvoidance(bot, vx, vy, grid, this.wallAvoidScratch);
+    vx += this.wallAvoidScratch.x * vehicle.maxSpeed * 0.78;
+    vy += this.wallAvoidScratch.y * vehicle.maxSpeed * 0.78;
 
-    // Smooth steering output across recent frames to prevent oscillation
+    // Smooth steering output across recent frames to prevent micro-jitter
     this.tempForce.set(vx, vy, 0);
     agent.smoother.calculate(this.tempForce, this.tempSmooth);
 
@@ -269,19 +306,21 @@ export class SteeringSystem {
     const outY = this.tempSmooth.y;
     const mag = Math.hypot(outX, outY);
     if (mag < 4) {
-      return { x: 0, y: 0 };
+      this.moveOut.x = 0;
+      this.moveOut.y = 0;
+      return this.moveOut;
     }
 
     // Convert to normalized [-1, 1] movement input; scale down smoothly when arriving close
     let scale = 1.0;
     if (req.mode === 'arrive' && req.targetPos) {
       const distToGoal = Math.hypot(req.targetPos.x - bot.x, req.targetPos.y - bot.y);
-      if (distToGoal < 48) {
-        scale = Math.max(0.25, distToGoal / 48);
+      if (distToGoal < 44) {
+        scale = Math.max(0.28, distToGoal / 44);
       }
     }
 
-    // Stuck detection when actively trying to navigate (req.mode !== 'hold')
+    // Stuck & oscillation detection when actively navigating
     if (req.mode !== 'hold') {
       agent.stuckTimer += dt;
       if (agent.stuckTimer >= STUCK_WINDOW_SEC) {
@@ -295,6 +334,8 @@ export class SteeringSystem {
 
         if (movedDist < STUCK_MIN_MOVE_PX) {
           const escapeTileCenter = this.findBestUnstuckNeighbor(bot, grid, req.targetPos);
+          // Reset smoother history so stale oscillating vectors don't fight the escape
+          agent.smoother = new Smoother(3);
           if (escapeTileCenter) {
             agent.unstuckTimer = UNSTUCK_DURATION_SEC;
             agent.unstuckX = escapeTileCenter.x;
@@ -304,7 +345,9 @@ export class SteeringSystem {
             const udy = escapeTileCenter.y - bot.y;
             const uDist = Math.hypot(udx, udy);
             if (uDist > 1) {
-              return { x: udx / uDist, y: udy / uDist };
+              this.moveOut.x = udx / uDist;
+              this.moveOut.y = udy / uDist;
+              return this.moveOut;
             }
           } else {
             agent.needsRepath = true;
@@ -313,10 +356,9 @@ export class SteeringSystem {
       }
     }
 
-    return {
-      x: (outX / mag) * scale,
-      y: (outY / mag) * scale,
-    };
+    this.moveOut.x = (outX / mag) * scale;
+    this.moveOut.y = (outY / mag) * scale;
+    return this.moveOut;
   }
 
   private getOrCreateAgent(bot: BrawlerState): BotSteeringAgent {
@@ -341,7 +383,7 @@ export class SteeringSystem {
       arrive.active = false;
       flee.active = false;
       separation.active = true;
-      separation.weight = 6500;
+      separation.weight = SEPARATION_WEIGHT;
 
       vehicle.steering.add(seek);
       vehicle.steering.add(arrive);
@@ -407,7 +449,6 @@ export class SteeringSystem {
         const distFromBot = Math.hypot(center.x - bot.x, center.y - bot.y);
         if (distFromBot < 12) continue;
 
-        // Prefer open tiles with maximum neighboring walkability + loose progress toward target
         let openNeighbors = 0;
         for (let oy = -1; oy <= 1; oy++) {
           for (let ox = -1; ox <= 1; ox++) {
@@ -416,7 +457,7 @@ export class SteeringSystem {
           }
         }
 
-        let score = openNeighbors * 20 + (dx === 0 || dy === 0 ? 15 : 0);
+        let score = openNeighbors * 22 + (dx === 0 || dy === 0 ? 14 : 0);
         if (targetPos) {
           const toTargetX = targetPos.x - bot.x;
           const toTargetY = targetPos.y - bot.y;
@@ -425,7 +466,7 @@ export class SteeringSystem {
             const dot =
               ((center.x - bot.x) / distFromBot) * (toTargetX / toTargetLen) +
               ((center.y - bot.y) / distFromBot) * (toTargetY / toTargetLen);
-            score += dot * 25;
+            score += dot * 26;
           }
         }
 
@@ -458,16 +499,19 @@ export class SteeringSystem {
     const maxCol = Math.floor((x + radiusPx) / TILE_SIZE);
     const minRow = Math.floor((y - radiusPx) / TILE_SIZE);
     const maxRow = Math.floor((y + radiusPx) / TILE_SIZE);
+    const rSq = radiusPx * radiusPx;
 
     for (let r = minRow; r <= maxRow; r++) {
+      const rowArr = grid[r];
+      if (!rowArr) return false;
       for (let c = minCol; c <= maxCol; c++) {
-        const tile = grid[r]?.[c];
+        const tile = rowArr[c];
         if (tile !== 0 && tile !== 3 && tile !== 4) {
           const rx = Math.max(c * TILE_SIZE, Math.min(x, (c + 1) * TILE_SIZE));
           const ry = Math.max(r * TILE_SIZE, Math.min(y, (r + 1) * TILE_SIZE));
           const dx = x - rx;
           const dy = y - ry;
-          if (dx * dx + dy * dy < radiusPx * radiusPx) {
+          if (dx * dx + dy * dy < rSq) {
             return false;
           }
         }
@@ -476,10 +520,33 @@ export class SteeringSystem {
     return true;
   }
 
+  private hasSegmentClearance(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    grid: TileType[][]
+  ): boolean {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1e-3) return true;
+    const steps = Math.max(1, Math.ceil(dist / 16));
+    const inv = 1 / steps;
+    for (let i = 1; i <= steps; i++) {
+      const t = i * inv;
+      if (!this.hasCircleClearance(x1 + dx * t, y1 + dy * t, 19.5, grid)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private selectCurrentWaypoint(
     bot: BrawlerState,
     agent: BotSteeringAgent,
-    req: SteeringRequest
+    req: SteeringRequest,
+    grid: TileType[][]
   ): Vec2 | null {
     const path = req.path;
     if (path.length === 0) {
@@ -490,26 +557,18 @@ export class SteeringSystem {
 
     if (agent.lastPathRef !== path) {
       agent.lastPathRef = path;
-      // Pick closest forward waypoint so newly returned async paths don't pull backward
-      let bestIdx = 0;
-      let bestDistSq = Infinity;
-      for (let i = 0; i < path.length; i++) {
-        const wp = path[i];
-        const dx = wp.x - bot.x;
-        const dy = wp.y - bot.y;
-        const d2 = dx * dx + dy * dy;
-        if (d2 < bestDistSq) {
-          bestDistSq = d2;
-          bestIdx = i;
+      // Start at 0 and only skip forward if within reach or direct unobstructed clearance to next node
+      agent.waypointIndex = 0;
+      if (path.length > 1) {
+        const wp0 = path[0];
+        const d0 = Math.hypot(wp0.x - bot.x, wp0.y - bot.y);
+        if (
+          d0 <= WAYPOINT_REACH_RADIUS_PX &&
+          this.hasSegmentClearance(bot.x, bot.y, path[1].x, path[1].y, grid)
+        ) {
+          agent.waypointIndex = 1;
         }
       }
-      if (
-        bestIdx < path.length - 1 &&
-        bestDistSq < WAYPOINT_REACH_RADIUS_PX * WAYPOINT_REACH_RADIUS_PX
-      ) {
-        bestIdx++;
-      }
-      agent.waypointIndex = bestIdx;
     }
 
     while (agent.waypointIndex < path.length - 1) {
@@ -526,21 +585,24 @@ export class SteeringSystem {
   }
 
   /**
-   * Computes local wall/crate repulsion + forward whisker avoidance so bots
-   * slide cleanly around corners without hugging walls.
+   * Computes subtle local wall/crate repulsion + forward whisker avoidance so bots
+   * glide cleanly around corners without bouncing or hugging walls.
    */
   private computeWallAvoidance(
     bot: BrawlerState,
     desiredVx: number,
     desiredVy: number,
-    grid: TileType[][]
-  ): Vec2 {
-    if (grid.length === 0) return { x: 0, y: 0 };
+    grid: TileType[][],
+    out: Vec2
+  ): void {
+    out.x = 0;
+    out.y = 0;
+    if (grid.length === 0) return;
 
     let avoidX = 0;
     let avoidY = 0;
 
-    // 1. Short-range radial push from adjacent solid tiles (wall 1 or crate 2)
+    // 1. Short-range radial push only when brushing right against a solid tile
     const botCol = Math.floor(bot.x / TILE_SIZE);
     const botRow = Math.floor(bot.y / TILE_SIZE);
 
@@ -563,18 +625,18 @@ export class SteeringSystem {
 
         if (dist < WALL_REPEL_DIST_PX && dist > 0.001) {
           const strength = (WALL_REPEL_DIST_PX - dist) / WALL_REPEL_DIST_PX;
-          avoidX += (dx / dist) * strength * 1.4;
-          avoidY += (dy / dist) * strength * 1.4;
+          avoidX += (dx / dist) * strength * 0.95;
+          avoidY += (dy / dist) * strength * 0.95;
         }
       }
     }
 
-    // 2. Forward whisker rays (left/right feelers) to steer around corners proactively
+    // 2. Forward whisker rays (left/right feelers) to smoothly curve around corners
     const speed = Math.hypot(desiredVx, desiredVy);
     if (speed > 1) {
       const heading = Math.atan2(desiredVy, desiredVx);
-      const leftAngle = heading - 0.55;
-      const rightAngle = heading + 0.55;
+      const leftAngle = heading - 0.52;
+      const rightAngle = heading + 0.52;
       const leftBlocked = this.isPointBlocked(
         bot.x + Math.cos(leftAngle) * WALL_FEELER_DIST_PX,
         bot.y + Math.sin(leftAngle) * WALL_FEELER_DIST_PX,
@@ -587,13 +649,13 @@ export class SteeringSystem {
       );
 
       if (leftBlocked && !rightBlocked) {
-        const steerAngle = heading + Math.PI * 0.45;
-        avoidX += Math.cos(steerAngle) * 0.95;
-        avoidY += Math.sin(steerAngle) * 0.95;
+        const steerAngle = heading + Math.PI * 0.42;
+        avoidX += Math.cos(steerAngle) * 0.6;
+        avoidY += Math.sin(steerAngle) * 0.6;
       } else if (rightBlocked && !leftBlocked) {
-        const steerAngle = heading - Math.PI * 0.45;
-        avoidX += Math.cos(steerAngle) * 0.95;
-        avoidY += Math.sin(steerAngle) * 0.95;
+        const steerAngle = heading - Math.PI * 0.42;
+        avoidX += Math.cos(steerAngle) * 0.6;
+        avoidY += Math.sin(steerAngle) * 0.6;
       }
     }
 
@@ -602,7 +664,8 @@ export class SteeringSystem {
       avoidX /= len;
       avoidY /= len;
     }
-    return { x: avoidX, y: avoidY };
+    out.x = avoidX;
+    out.y = avoidY;
   }
 
   private isPointBlocked(x: number, y: number, grid: TileType[][]): boolean {

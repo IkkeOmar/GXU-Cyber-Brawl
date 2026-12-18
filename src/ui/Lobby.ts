@@ -10,9 +10,22 @@ import type {
   GameMode,
   MapId,
   MatchConfig,
+  SettingsState,
   TeamSize,
 } from '../types';
+import { SettingsModal } from './SettingsModal';
 import { hideTooltip, initCyberTooltips } from './tooltip';
+import {
+  getFavoriteClass,
+  loadCareerStats,
+  loadSettings,
+  onGamepadStateChange,
+  onPwaInstallStateChange,
+  onSettingsChange,
+  saveSettings,
+  syncExternalSettings,
+  triggerPwaInstall,
+} from './uiState';
 import './ui.css';
 
 export interface LobbyOptions {
@@ -36,8 +49,16 @@ const MODE_TOOLTIPS: Record<GameMode, { title: string; desc: string }> = {
     desc: 'Collect Energy Cores spawning at the center every 7s. Hold 10+ cores for 15s (or lead when time expires) to win. Eliminated carriers drop all held cores.',
   },
   bounty: {
-    title: 'Bounty',
-    desc: 'Team deathmatch: eliminate enemy brawlers to score points. First team to reach the target score or lead at timer zero wins.',
+    title: 'Star-Bounty',
+    desc: 'High-tempo hunt: eliminations award the victim\'s ★ 2–7 bounty (first to 25 stars or lead at 2:00 wins). Fast 3s respawns & +15% Super charge!',
+  },
+  control: {
+    title: 'Cyber Control',
+    desc: 'King of the Hill: hold the central Cyber Control zone uncontested to capture 0→100%. Contested zones pause; 99% contested triggers Overtime!',
+  },
+  horde: {
+    title: 'Cyber Horde (PvE)',
+    desc: 'Co-op PvE Zombies: your Blue squad defends against 5 escalating waves of Corrupted Cyber-Zombies and Apex Bosses on Waves 3 & 5!',
   },
 };
 
@@ -77,6 +98,10 @@ function speakerIconSvg(muted: boolean): string {
 export class Lobby {
   private readonly root: HTMLDivElement;
   private readonly onPlay: (config: MatchConfig) => void;
+  private readonly settingsModal: SettingsModal;
+  private readonly unsubSettings: () => void;
+  private readonly unsubPwa: () => void;
+  private readonly unsubGamepad: () => void;
 
   private config: MatchConfig;
 
@@ -109,12 +134,19 @@ export class Lobby {
   private teamButtons = new Map<TeamSize, HTMLButtonElement>();
   private mapButtons = new Map<MapId, HTMLButtonElement>();
   private mapPreviewImgEl!: HTMLImageElement;
+  private mapBadgesEl!: HTMLDivElement;
   private mapSubtitleEl!: HTMLDivElement;
   private mapDescEl!: HTMLDivElement;
   private modeButtons = new Map<GameMode, HTMLButtonElement>();
   private difficultyButtons = new Map<BotDifficulty, HTMLButtonElement>();
   private compButtons = new Map<BotComp, HTMLButtonElement>();
+
   private muteBtn!: HTMLButtonElement;
+  private careerPillEl!: HTMLDivElement;
+  private gamepadPillEl!: HTMLSpanElement;
+  private installBtn!: HTMLButtonElement;
+  private iosHintEl!: HTMLSpanElement;
+
   private gadgetButtons = new Map<GadgetId, HTMLButtonElement>();
   private gadgetTitleEl!: HTMLDivElement;
   private gadgetDescEl!: HTMLDivElement;
@@ -122,6 +154,7 @@ export class Lobby {
 
   constructor(options: LobbyOptions) {
     initCyberTooltips();
+    loadSettings();
     this.onPlay = options.onPlay;
     this.config = {
       playerClassId: options.initialConfig?.playerClassId ?? 'hunter',
@@ -141,16 +174,39 @@ export class Lobby {
     this.buildDom();
     options.parent.appendChild(this.root);
 
+    this.settingsModal = new SettingsModal({ parent: this.root });
+
+    this.unsubSettings = onSettingsChange(() => {
+      this.syncMuteButton();
+    });
+
+    this.unsubPwa = onPwaInstallStateChange((pwaState) => {
+      this.installBtn.classList.toggle('hidden', pwaState !== 'prompt-ready');
+      this.iosHintEl.classList.toggle('hidden', pwaState !== 'ios-hint');
+    });
+
+    this.unsubGamepad = onGamepadStateChange((connected) => {
+      this.gamepadPillEl.classList.toggle('hidden', !connected);
+    });
+
     this.syncAll();
+  }
+
+  public applySettings(settings: SettingsState): void {
+    syncExternalSettings(settings);
+    this.syncMuteButton();
   }
 
   public show(): void {
     this.root.classList.remove('hidden');
     this.syncMuteButton();
+    this.syncCareerPill();
+    this.syncMatchOptions();
   }
 
   public hide(): void {
     hideTooltip();
+    this.settingsModal.close();
     this.root.classList.add('hidden');
   }
 
@@ -165,6 +221,10 @@ export class Lobby {
   }
 
   public destroy(): void {
+    this.unsubSettings();
+    this.unsubPwa();
+    this.unsubGamepad();
+    this.settingsModal.destroy();
     this.root.remove();
   }
 
@@ -195,6 +255,54 @@ export class Lobby {
 
     titleWrap.append(title, subtitle);
 
+    const headerActions = document.createElement('div');
+    headerActions.className = 'lobby-header-actions';
+
+    // Persistent Career Stats Pill
+    this.careerPillEl = document.createElement('div');
+    this.careerPillEl.className = 'career-pill';
+    this.careerPillEl.tabIndex = 0;
+
+    // Gamepad Connected Pill
+    this.gamepadPillEl = document.createElement('span');
+    this.gamepadPillEl.className = 'gamepad-pill hidden';
+    this.gamepadPillEl.textContent = '🎮 GAMEPAD';
+    this.gamepadPillEl.dataset.tooltipTitle = 'Controller Connected';
+    this.gamepadPillEl.dataset.tooltip =
+      'Left Stick: Move • Right Stick: Aim • RT/RB: Attack • LT: Super • A/LB: Flash • X/B: Gadget • Start: Pause';
+
+    // 1-Click PWA Install Button + iOS Hint
+    this.installBtn = document.createElement('button');
+    this.installBtn.type = 'button';
+    this.installBtn.className = 'install-pwa-btn hidden';
+    this.installBtn.textContent = '⬇ INSTALL GAME';
+    this.installBtn.dataset.tooltipTitle = 'Install Desktop / Mobile App';
+    this.installBtn.dataset.tooltip =
+      'Install GXU Cyber Brawl as a standalone offline-ready app with one click.';
+    this.installBtn.addEventListener('click', () => {
+      synth.unlock();
+      synth.play('uiClick');
+      void triggerPwaInstall();
+    });
+
+    this.iosHintEl = document.createElement('span');
+    this.iosHintEl.className = 'ios-install-hint hidden';
+    this.iosHintEl.textContent = 'iOS: Share → Add to Home Screen';
+
+    // Settings Modal Trigger
+    const settingsBtn = document.createElement('button');
+    settingsBtn.type = 'button';
+    settingsBtn.className = 'settings-icon-btn';
+    settingsBtn.textContent = '⚙ Settings';
+    settingsBtn.dataset.tooltipTitle = 'System Settings';
+    settingsBtn.dataset.tooltip =
+      'Adjust Master/SFX/Music audio, Graphics Quality (Low/Balanced/High), Screen Shake, and Minimap.';
+    settingsBtn.addEventListener('click', () => {
+      synth.unlock();
+      synth.play('uiClick');
+      this.settingsModal.open();
+    });
+
     this.muteBtn = document.createElement('button');
     this.muteBtn.type = 'button';
     this.muteBtn.className = 'mute-btn';
@@ -203,14 +311,23 @@ export class Lobby {
     this.muteBtn.dataset.tooltip = 'Mute or unmute procedural cyber sound effects.';
     this.muteBtn.addEventListener('click', () => {
       synth.unlock();
-      synth.toggleMute();
+      const nextMuted = !loadSettings().muted;
+      saveSettings({ muted: nextMuted });
       this.syncMuteButton();
-      if (!synth.isMuted()) {
+      if (!nextMuted) {
         synth.play('uiClick');
       }
     });
 
-    header.append(titleWrap, this.muteBtn);
+    headerActions.append(
+      this.careerPillEl,
+      this.gamepadPillEl,
+      this.installBtn,
+      this.iosHintEl,
+      settingsBtn,
+      this.muteBtn
+    );
+    header.append(titleWrap, headerActions);
 
     const charBody = document.createElement('div');
     charBody.className = 'lobby-char-body';
@@ -228,7 +345,7 @@ export class Lobby {
 
       const portrait = document.createElement('img');
       portrait.className = 'class-card__portrait';
-      portrait.src = `/assets/portraits/${classId}.png`;
+      portrait.src = `./assets/portraits/${classId}.png`;
       portrait.alt = def.name;
       portrait.draggable = false;
 
@@ -237,7 +354,7 @@ export class Lobby {
 
       const icon = document.createElement('img');
       icon.className = 'class-card__icon';
-      icon.src = `/assets/icons/${classId}.svg`;
+      icon.src = `./assets/icons/${classId}.svg`;
       icon.alt = '';
       icon.draggable = false;
 
@@ -255,11 +372,13 @@ export class Lobby {
       meta.append(roleSpan, nameSpan);
       card.append(portrait, scrim, icon, meta);
 
+      card.addEventListener('pointerenter', () => {
+        synth.play('uiHover');
+      });
       card.addEventListener('click', () => {
         synth.unlock();
         synth.play('uiClick');
         this.config.playerClassId = classId;
-        // Gadgets are class-specific: fall back to the new class's default.
         if (!GADGETS_BY_CLASS[classId].includes(this.config.playerGadgetId)) {
           this.config.playerGadgetId = DEFAULT_GADGET_BY_CLASS[classId];
         }
@@ -300,7 +419,7 @@ export class Lobby {
 
       const icon = document.createElement('img');
       icon.className = 'gadget-card__icon';
-      icon.src = `/assets/icons/gadgets/${gdef.icon}`;
+      icon.src = `./assets/icons/gadgets/${gdef.icon}`;
       icon.alt = gdef.name;
       icon.draggable = false;
 
@@ -475,7 +594,7 @@ export class Lobby {
     configCol.className = 'lobby-config-col';
 
     // 1. Team Size Card
-    const teamCard = this.createConfigCard('TEAM SIZE', '/assets/icons/team.svg');
+    const teamCard = this.createConfigCard('TEAM SIZE', './assets/icons/team.svg');
     const teamPills = document.createElement('div');
     teamPills.className = 'pill-group';
     for (const size of [1, 2, 3] as TeamSize[]) {
@@ -499,8 +618,8 @@ export class Lobby {
     }
     teamCard.appendChild(teamPills);
 
-    // 2. Map Select Card (all 4 maps)
-    const mapCard = this.createConfigCard('MAP SELECT', '/assets/icons/map.svg');
+    // 2. Map Select Card (all 4 maps + feature badges)
+    const mapCard = this.createConfigCard('MAP SELECT', './assets/icons/map.svg');
     const mapPills = document.createElement('div');
     mapPills.className = 'pill-group pill-group--maps';
     for (const mapId of MAP_ORDER) {
@@ -525,6 +644,8 @@ export class Lobby {
     this.mapPreviewImgEl = document.createElement('img');
     this.mapPreviewImgEl.alt = 'Map Preview';
     this.mapPreviewImgEl.draggable = false;
+    this.mapBadgesEl = document.createElement('div');
+    this.mapBadgesEl.className = 'map-feature-badges';
     const mapMetaOverlay = document.createElement('div');
     mapMetaOverlay.className = 'map-preview-caption';
     this.mapSubtitleEl = document.createElement('div');
@@ -532,22 +653,26 @@ export class Lobby {
     this.mapDescEl = document.createElement('div');
     this.mapDescEl.className = 'map-preview-desc';
     mapMetaOverlay.append(this.mapSubtitleEl, this.mapDescEl);
-    mapFrame.append(this.mapPreviewImgEl, mapMetaOverlay);
+    mapFrame.append(this.mapPreviewImgEl, this.mapBadgesEl, mapMetaOverlay);
     mapCard.append(mapPills, mapFrame);
 
-    // 3. Mode Card
-    const modeCard = this.createConfigCard('GAME MODE', '/assets/icons/mode.svg');
+    // 3. Mode Card (4 modes: Core Grab, Bounty, Cyber Control, Cyber Horde PvE)
+    const modeCard = this.createConfigCard('GAME MODE', './assets/icons/mode.svg');
     const modePills = document.createElement('div');
-    modePills.className = 'pill-group';
-    const modes: Array<{ id: GameMode; label: string }> = [
-      { id: 'core_grab', label: 'Core Grab' },
-      { id: 'bounty', label: 'Bounty' },
+    modePills.className = 'pill-group pill-group--modes';
+    const modes: Array<{ id: GameMode; label: string; tag: string; pve?: boolean }> = [
+      { id: 'core_grab', label: 'Core Grab', tag: 'EXTRACTION' },
+      { id: 'bounty', label: 'Bounty', tag: 'STAR HUNT' },
+      { id: 'control', label: 'Cyber Control', tag: 'KING OF THE HILL' },
+      { id: 'horde', label: 'Cyber Horde', tag: 'CO-OP PVE WAVES', pve: true },
     ];
     for (const m of modes) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'pill-btn';
-      btn.textContent = m.label;
+      btn.className = 'pill-btn mode-pill-btn';
+      btn.innerHTML = m.pve
+        ? `<span class="mode-pill-title">${m.label}<span class="mode-pve-tag">PvE</span></span><span class="mode-identity-tag">${m.tag}</span>`
+        : `<span class="mode-pill-title">${m.label}</span><span class="mode-identity-tag">${m.tag}</span>`;
       btn.dataset.tooltipTitle = MODE_TOOLTIPS[m.id].title;
       btn.dataset.tooltip = MODE_TOOLTIPS[m.id].desc;
       btn.addEventListener('click', () => {
@@ -564,7 +689,7 @@ export class Lobby {
     // 4. Bot Difficulty & Bot Comp Card
     const botCard = this.createConfigCard(
       'BOT SETTINGS',
-      '/assets/icons/difficulty.svg'
+      './assets/icons/difficulty.svg'
     );
 
     const diffRow = document.createElement('div');
@@ -646,6 +771,7 @@ export class Lobby {
       '<span><b>Mouse</b> Aim</span>',
       '<span><b>LMB</b> Attack (Tap = Auto-Aim)</span>',
       '<span><b>RMB / E</b> Super</span>',
+      '<span><b>Q</b> Gadget</span>',
       '<span><b>Space / Shift</b> Flash</span>',
       '<span><b>Esc</b> Menu</span>',
       '<span><b>F3</b> Debug</span>',
@@ -727,6 +853,30 @@ export class Lobby {
     this.syncGadgetSelection();
     this.syncMatchOptions();
     this.syncMuteButton();
+    this.syncCareerPill();
+  }
+
+  private syncCareerPill(): void {
+    const stats = loadCareerStats();
+    const winPct =
+      stats.matchesPlayed > 0
+        ? Math.round((stats.wins / stats.matchesPlayed) * 100)
+        : 0;
+    const fav = getFavoriteClass(stats);
+    const favName = fav ? CLASSES[fav].name : 'None';
+
+    if (stats.matchesPlayed === 0) {
+      this.careerPillEl.innerHTML = `<span class="career-pill__tag">CAREER</span><span class="career-pill__stat">0 MATCHES</span>`;
+      this.careerPillEl.dataset.tooltipTitle = 'Career Record';
+      this.careerPillEl.dataset.tooltip =
+        'Play your first match to track Wins, K/D/A, Horde Best Wave, Damage, Healing, and MVP awards.';
+    } else {
+      const hordeNote =
+        stats.bestHordeWave > 0 ? ` • W${stats.bestHordeWave}` : '';
+      this.careerPillEl.innerHTML = `<span class="career-pill__tag">CAREER</span><span class="career-pill__stat">${stats.wins}W-${stats.losses}L (${winPct}%) • ${stats.mvpCount} MVP${hordeNote}</span>`;
+      this.careerPillEl.dataset.tooltipTitle = `Career Stats (${stats.matchesPlayed} Matches)`;
+      this.careerPillEl.dataset.tooltip = `K/D/A: ${stats.kills}/${stats.deaths}/${stats.assists} • Best Streak: ${stats.bestStreak} • Main: ${favName} • Horde Best: Wave ${stats.bestHordeWave} (${stats.bestHordeScore} pts) • DMG: ${stats.totalDamage.toLocaleString()}`;
+    }
   }
 
   /** Highlights the equipped gadget and shows its description. */
@@ -737,8 +887,10 @@ export class Lobby {
     for (const [id, btn] of this.gadgetButtons.entries()) {
       const isSel = id === selected;
       btn.classList.toggle('is-selected', isSel);
-      // Only the current class's three gadgets are offered.
-      btn.classList.toggle('is-hidden', !GADGETS_BY_CLASS[this.config.playerClassId].includes(id));
+      btn.classList.toggle(
+        'is-hidden',
+        !GADGETS_BY_CLASS[this.config.playerClassId].includes(id)
+      );
     }
 
     this.gadgetTitleEl.textContent = def.name;
@@ -755,12 +907,12 @@ export class Lobby {
     }
 
     this.previewGlowEl.style.background = `radial-gradient(circle at 50% 40%, ${def.colorHex}, transparent 70%)`;
-    this.previewImgEl.src = `/assets/portraits/${selectedId}.png`;
+    this.previewImgEl.src = `./assets/portraits/${selectedId}.png`;
     this.previewImgEl.alt = def.name;
     this.previewRoleEl.textContent = `${def.role}:`;
     this.previewRoleEl.style.color = def.colorHex;
     this.previewNameEl.textContent = def.name;
-    this.previewBadgeEl.src = `/assets/icons/${selectedId}.svg`;
+    this.previewBadgeEl.src = `./assets/icons/${selectedId}.svg`;
 
     const hpPct = Math.round((def.hp / MAX_HP_REF) * 100);
     const dmgPct = Math.round((def.baseDmg / MAX_DMG_REF) * 100);
@@ -770,12 +922,18 @@ export class Lobby {
       (def.reloadSec - MIN_RELOAD_REF) /
         Math.max(0.2, MAX_RELOAD_REF - MIN_RELOAD_REF);
     const reloadPct = Math.max(18, Math.min(100, Math.round(reloadSpeedRatio * 100)));
-    const ammoPct = Math.max(20, Math.min(100, Math.round((def.maxAmmo / MAX_AMMO_REF) * 100)));
+    const ammoPct = Math.max(
+      20,
+      Math.min(100, Math.round((def.maxAmmo / MAX_AMMO_REF) * 100))
+    );
     const fireRateRatio =
       1 -
       (def.attackCooldownSec - MIN_FIRE_CD_REF) /
         Math.max(0.2, MAX_FIRE_CD_REF - MIN_FIRE_CD_REF);
-    const fireRatePct = Math.max(18, Math.min(100, Math.round(fireRateRatio * 100)));
+    const fireRatePct = Math.max(
+      18,
+      Math.min(100, Math.round(fireRateRatio * 100))
+    );
 
     this.statHpValEl.textContent = `${def.hp}`;
     this.statHpBarEl.style.width = `${Math.min(100, hpPct)}%`;
@@ -810,9 +968,31 @@ export class Lobby {
       btn.classList.toggle('is-active--cyan', mapId === this.config.mapId);
     }
     const mapDef = MAPS[this.config.mapId];
-    this.mapPreviewImgEl.src = `/assets/maps/${this.config.mapId}_preview.png`;
+    this.mapPreviewImgEl.src = `./assets/maps/${this.config.mapId}_preview.png`;
     this.mapSubtitleEl.textContent = mapDef.subtitle;
     this.mapDescEl.textContent = mapDef.description;
+
+    // Map Feature Badges (Jump Pads, Overcharge, Control Zone)
+    const padCount = mapDef.jumpPads?.length ?? 0;
+    const nodeCount = mapDef.overchargeNodes?.length ?? 0;
+    const hasControl = Boolean(mapDef.controlZone) || this.config.mode === 'control';
+    const badges: string[] = [];
+    if (padCount > 0) {
+      badges.push(`<span class="map-badge">⚡ ${padCount} Jump Pads</span>`);
+    }
+    if (nodeCount > 0) {
+      badges.push(
+        `<span class="map-badge map-badge--overcharge">★ ${nodeCount} Overcharge</span>`
+      );
+    }
+    if (hasControl) {
+      badges.push(`<span class="map-badge map-badge--control">◈ Control Zone</span>`);
+    }
+    if (badges.length === 0) {
+      badges.push(`<span class="map-badge">⚡ Jump Pads</span>`);
+      badges.push(`<span class="map-badge map-badge--overcharge">★ Overcharge</span>`);
+    }
+    this.mapBadgesEl.innerHTML = badges.join('');
 
     for (const [mode, btn] of this.modeButtons.entries()) {
       btn.classList.toggle('is-active--cyan', mode === this.config.mode);

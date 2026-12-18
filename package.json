@@ -8,6 +8,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
     "setup": "node scripts/launch.mjs --setup-only",
     "launcher": "node scripts/launch.mjs",
     "serve:dist": "node scripts/serve-dist.mjs"

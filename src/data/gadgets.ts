@@ -25,7 +25,7 @@ export const GADGETS: Record<GadgetId, GadgetDef> = {
     desc:
       'Fires a grapple that yanks the first enemy it touches into your face and locks them down for 0.5s (they cannot move or shoot). A tank with an active shield cannot be hooked.',
     icon: 'brawler_grapple.svg',
-    cooldownSec: 10,
+    cooldownSec: 12,
     colorHex: '#22e6ff',
   },
   brawler_wavebreak: {
@@ -71,7 +71,7 @@ export const GADGETS: Record<GadgetId, GadgetDef> = {
     desc:
       'For 5s you take 30% less damage and bank 40% of every hit you take (measured before mitigation). You cannot auto-attack while banking. Press again to discharge the stored damage at an enemy.',
     icon: 'mech_damagebank.svg',
-    cooldownSec: 10,
+    cooldownSec: 8,
     colorHex: '#a78bfa',
   },
   mech_taunt: {
@@ -82,7 +82,7 @@ export const GADGETS: Record<GadgetId, GadgetDef> = {
     desc:
       'Bellows a sonic taunt that drags all enemies within 5 tiles toward you and stuns them for 0.8s. Lets you choose a fight instead of running from one.',
     icon: 'mech_taunt.svg',
-    cooldownSec: 10,
+    cooldownSec: 12,
     colorHex: '#f472b6',
   },
 
@@ -91,11 +91,11 @@ export const GADGETS: Record<GadgetId, GadgetDef> = {
     id: 'medic_globalheal',
     classId: 'medic',
     name: 'Global Pulse',
-    shortDesc: 'Heal every ally for 40% of max HP.',
+    shortDesc: 'Heal every ally for 30% of max HP.',
     desc:
-      'A support pulse that instantly restores 40% of max HP to every ally on the field, including you.',
+      'A support pulse that instantly restores 30% of max HP to every ally on the field, including you.',
     icon: 'medic_globalheal.svg',
-    cooldownSec: 10,
+    cooldownSec: 12,
     colorHex: '#4ade80',
   },
   medic_redgun: {
@@ -165,7 +165,7 @@ export const GADGETS: Record<GadgetId, GadgetDef> = {
     desc:
       'Plants proximity mines along your path. You carry 3; each takes 15s to recharge and you need 3s between plants. Mines cannot stack on the same spot and stay invisible to every enemy class except the Neon Assassin.',
     icon: 'hunter_mines.svg',
-    cooldownSec: 3,
+    cooldownSec: 4,
     colorHex: '#fb923c',
   },
   hunter_scope: {
@@ -174,9 +174,9 @@ export const GADGETS: Record<GadgetId, GadgetDef> = {
     name: 'Cyber Scope',
     shortDesc: 'Zoom out, shoot through walls.',
     desc:
-      'For 5s your scope zooms out to reveal more of the arena and your shots punch through walls. Enemies can see the bullet direction and it leaves a fading trail for 5s.',
+      'For 4s your scope zooms out to reveal more of the arena and your shots punch through walls. Enemies can see the bullet direction and it leaves a fading trail.',
     icon: 'hunter_scope.svg',
-    cooldownSec: 10,
+    cooldownSec: 12,
     colorHex: '#38bdf8',
   },
   hunter_spotter: {
@@ -187,7 +187,7 @@ export const GADGETS: Record<GadgetId, GadgetDef> = {
     desc:
       'Fires a heavy slug that splits into 3 sub-rounds on impact, each dealing damage and applying a brief 30% slow.',
     icon: 'hunter_spotter.svg',
-    cooldownSec: 10,
+    cooldownSec: 12,
     colorHex: '#67e8f9',
   },
 
@@ -255,9 +255,9 @@ export const GADGETS: Record<GadgetId, GadgetDef> = {
     name: 'Twin Chaos',
     shortDesc: 'Two attacks, two dice rolls.',
     desc:
-      'Your next 3 attacks fire twice — once as your normal random mode and once as a bonus shot at 60% damage. Chaos squared.',
+      'Your next 4 attacks fire twice — once as your normal random mode and once as a bonus triple-card volley at 75% damage. Chaos squared.',
     icon: 'jester_twinchaos.svg',
-    cooldownSec: 10,
+    cooldownSec: 9,
     colorHex: '#f472b6',
   },
 

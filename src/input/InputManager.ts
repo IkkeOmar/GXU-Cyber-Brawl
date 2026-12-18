@@ -84,6 +84,17 @@ export class InputManager {
   private boundPads: AbilityPadElements | null = null;
   private padCleanup: (() => void) | null = null;
 
+  // HTML5 Gamepad state
+  private gamepadConnected = false;
+  private gamepadName = '';
+  private gamepadAimAngle = -Math.PI / 2;
+  private gamepadAiming = false;
+  private prevGpAttack = false;
+  private prevGpSuper = false;
+  private prevGpFlash = false;
+  private prevGpGadget = false;
+  private prevGpPause = false;
+
   constructor(options: InputManagerOptions) {
     this.rootElement = options.rootElement;
     this.getCanvasElement = options.getCanvasElement;
@@ -123,6 +134,14 @@ export class InputManager {
     return this.touchMode;
   }
 
+  public isGamepadConnected(): boolean {
+    return this.gamepadConnected;
+  }
+
+  public getGamepadName(): string {
+    return this.gamepadName;
+  }
+
   public setActive(active: boolean): void {
     this.active = active;
     if (!active) {
@@ -138,6 +157,7 @@ export class InputManager {
     this.queuedAttackJustPressed = false;
     this.queuedSuperJustPressed = false;
     this.queuedFlashJustPressed = false;
+    this.queuedGadgetJustPressed = false;
     this.queuedAutoAim = false;
     this.queuedAimAngle = null;
     this.queuedAimRatio = 1;
@@ -157,6 +177,12 @@ export class InputManager {
     }
     this.boundPads = pads;
 
+    pads.attackEl.style.touchAction = 'none';
+    pads.superEl.style.touchAction = 'none';
+    pads.flashEl.style.touchAction = 'none';
+    if (pads.gadgetEl) {
+      pads.gadgetEl.style.touchAction = 'none';
+    }
     pads.attackEl.appendChild(this.attackKnobEl);
     pads.superEl.appendChild(this.superKnobEl);
 
@@ -307,9 +333,12 @@ export class InputManager {
   }
 
   public sample(playerWorldPos: Vec2 | null, consumeEdges = true): InputState {
-    // 1. Compute movement vector (keyboard + touch move stick combined)
-    let moveX = this.touchMoveX;
-    let moveY = this.touchMoveY;
+    // 0. Poll HTML5 Gamepad (if connected)
+    const gp = this.pollGamepad(consumeEdges);
+
+    // 1. Compute movement vector (keyboard + touch move stick + gamepad left stick)
+    let moveX = this.touchMoveX + gp.moveX;
+    let moveY = this.touchMoveY + gp.moveY;
 
     if (this.keysDown.has('KeyA') || this.keysDown.has('ArrowLeft')) moveX -= 1;
     if (this.keysDown.has('KeyD') || this.keysDown.has('ArrowRight')) moveX += 1;
@@ -340,6 +369,12 @@ export class InputManager {
       aimX = Math.cos(aimAngle) * this.queuedAimRatio;
       aimY = Math.sin(aimAngle) * this.queuedAimRatio;
       isAiming = !this.queuedAutoAim;
+    } else if (gp.active && gp.isAiming) {
+      aimAngle = gp.aimAngle;
+      aimX = Math.cos(aimAngle) * gp.aimMag;
+      aimY = Math.sin(aimAngle) * gp.aimMag;
+      this.desktopLastAimAngle = aimAngle;
+      isAiming = true;
     } else if (!this.touchMode && this.mouseEverMoved && playerWorldPos) {
       const canvas = this.getCanvasElement();
       const rect = canvas?.getBoundingClientRect();
@@ -359,7 +394,7 @@ export class InputManager {
         aimY = Math.sin(aimAngle) * 2;
       }
       isAiming = true;
-    } else if (moveMag > 0.2 && !this.mouseEverMoved) {
+    } else if (moveMag > 0.2 && (!this.mouseEverMoved || gp.active)) {
       aimAngle = Math.atan2(moveY, moveX);
       aimX = Math.cos(aimAngle);
       aimY = Math.sin(aimAngle);
@@ -367,11 +402,21 @@ export class InputManager {
     }
 
     // 3. Consume one-shot action edges only on simulation ticks
-    const attackJustPressed = consumeEdges ? this.queuedAttackJustPressed : false;
-    const superJustPressed = consumeEdges ? this.queuedSuperJustPressed : false;
-    const flashJustPressed = consumeEdges ? this.queuedFlashJustPressed : false;
-    const gadgetJustPressed = consumeEdges ? this.queuedGadgetJustPressed : false;
-    const autoAim = consumeEdges ? this.queuedAutoAim : false;
+    const attackJustPressed = consumeEdges
+      ? this.queuedAttackJustPressed || gp.attackJustPressed
+      : false;
+    const superJustPressed = consumeEdges
+      ? this.queuedSuperJustPressed || gp.superJustPressed
+      : false;
+    const flashJustPressed = consumeEdges
+      ? this.queuedFlashJustPressed || gp.flashJustPressed
+      : false;
+    const gadgetJustPressed = consumeEdges
+      ? this.queuedGadgetJustPressed || gp.gadgetJustPressed
+      : false;
+    const autoAim = consumeEdges
+      ? this.queuedAutoAim || (gp.active && !gp.isAiming && (gp.attackJustPressed || gp.superJustPressed))
+      : false;
 
     if (consumeEdges) {
       this.queuedAttackJustPressed = false;
@@ -390,17 +435,154 @@ export class InputManager {
       aimY,
       aimAngle,
       isAiming,
-      attackPressed: this.mouseLeftDown || this.aimDrag?.kind === 'attack',
+      attackPressed:
+        this.mouseLeftDown ||
+        this.aimDrag?.kind === 'attack' ||
+        gp.attackPressed,
       attackJustPressed,
       superPressed:
         this.mouseRightDown ||
         this.keysDown.has('KeyE') ||
-        this.aimDrag?.kind === 'super',
+        this.aimDrag?.kind === 'super' ||
+        gp.superPressed,
       superJustPressed,
       flashJustPressed,
       gadgetJustPressed,
       autoAim,
     };
+  }
+
+  private pollGamepad(consumeEdges: boolean): {
+    active: boolean;
+    moveX: number;
+    moveY: number;
+    aimAngle: number;
+    aimMag: number;
+    isAiming: boolean;
+    attackPressed: boolean;
+    attackJustPressed: boolean;
+    superPressed: boolean;
+    superJustPressed: boolean;
+    flashJustPressed: boolean;
+    gadgetJustPressed: boolean;
+  } {
+    const empty = {
+      active: false,
+      moveX: 0,
+      moveY: 0,
+      aimAngle: this.gamepadAimAngle,
+      aimMag: 1,
+      isAiming: false,
+      attackPressed: false,
+      attackJustPressed: false,
+      superPressed: false,
+      superJustPressed: false,
+      flashJustPressed: false,
+      gadgetJustPressed: false,
+    };
+    if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
+      return empty;
+    }
+    const pads = navigator.getGamepads();
+    let pad: Gamepad | null = null;
+    for (let i = 0; i < pads.length; i++) {
+      const candidate = pads[i];
+      if (candidate && candidate.connected) {
+        pad = candidate;
+        break;
+      }
+    }
+    if (!pad) {
+      if (this.gamepadConnected) {
+        this.gamepadConnected = false;
+        this.gamepadName = '';
+        this.dispatchGamepadStatus();
+      }
+      return empty;
+    }
+    if (!this.gamepadConnected || this.gamepadName !== pad.id) {
+      this.gamepadConnected = true;
+      this.gamepadName = pad.id;
+      this.dispatchGamepadStatus();
+    }
+
+    const ax0 = pad.axes[0] ?? 0;
+    const ax1 = pad.axes[1] ?? 0;
+    const moveMag = Math.hypot(ax0, ax1);
+    let moveX = 0;
+    let moveY = 0;
+    if (moveMag > 0.16) {
+      const scaled = Math.min(1, (moveMag - 0.16) / 0.84);
+      moveX = (ax0 / moveMag) * scaled;
+      moveY = (ax1 / moveMag) * scaled;
+    }
+
+    const rx = pad.axes[2] ?? 0;
+    const ry = pad.axes[3] ?? 0;
+    const aimMag = Math.hypot(rx, ry);
+    if (aimMag > 0.24) {
+      this.gamepadAimAngle = Math.atan2(ry, rx);
+      this.gamepadAiming = true;
+    } else {
+      this.gamepadAiming = false;
+    }
+
+    const btn = (idx: number): boolean => {
+      const b = pad.buttons[idx];
+      return Boolean(b && (b.pressed || b.value > 0.35));
+    };
+
+    // Standard Gamepad mapping:
+    // RT (7) / RB (5) = Attack; LT (6) / Y (3) = Super; A (0) / LB (4) = Flash; X (2) / B (1) = Gadget; Start (9) = Pause
+    const atkNow = btn(7) || btn(5);
+    const supNow = btn(6) || btn(3);
+    const flsNow = btn(0) || btn(4);
+    const gdgNow = btn(2) || btn(1);
+    const pauseNow = btn(9);
+
+    if (pauseNow && !this.prevGpPause) {
+      this.onTogglePause?.();
+    }
+    this.prevGpPause = pauseNow;
+
+    const atkJust = atkNow && !this.prevGpAttack;
+    const supJust = supNow && !this.prevGpSuper;
+    const flsJust = flsNow && !this.prevGpFlash;
+    const gdgJust = gdgNow && !this.prevGpGadget;
+
+    if (consumeEdges) {
+      this.prevGpAttack = atkNow;
+      this.prevGpSuper = supNow;
+      this.prevGpFlash = flsNow;
+      this.prevGpGadget = gdgNow;
+    }
+
+    return {
+      active: true,
+      moveX,
+      moveY,
+      aimAngle: this.gamepadAimAngle,
+      aimMag: Math.max(0.25, Math.min(1, aimMag)),
+      isAiming: this.gamepadAiming,
+      attackPressed: atkNow,
+      attackJustPressed: atkJust,
+      superPressed: supNow,
+      superJustPressed: supJust,
+      flashJustPressed: flsJust,
+      gadgetJustPressed: gdgJust,
+    };
+  }
+
+  private dispatchGamepadStatus(): void {
+    if (typeof window === 'undefined') return;
+    window.dispatchEvent(
+      new CustomEvent('gxu:gamepad-status', {
+        detail: {
+          connected: this.gamepadConnected,
+          name: this.gamepadName,
+        },
+      })
+    );
   }
 
   public destroy(): void {
@@ -659,8 +841,24 @@ export class InputManager {
     this.moveKnobEl.style.transform = `translate(calc(-50% + ${kx.toFixed(1)}px), calc(-50% + ${ky.toFixed(1)}px))`;
   }
 
-  private readonly handleTouchStartGlobal = (): void => {
+  private readonly handleTouchStartGlobal = (e: TouchEvent): void => {
     this.enableTouchFromGesture();
+    if (this.active && e.touches.length > 1) {
+      e.preventDefault();
+    }
+  };
+
+  private readonly handleTouchMoveGlobal = (e: TouchEvent): void => {
+    if (!this.active) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('[data-hud-scrollable]')) return;
+    e.preventDefault();
+  };
+
+  private readonly handleGesturePrevent = (e: Event): void => {
+    if (this.active) {
+      e.preventDefault();
+    }
   };
 
   private readonly handleResize = (): void => {
@@ -672,12 +870,32 @@ export class InputManager {
   };
 
   private readonly handleWheel = (e: WheelEvent): void => {
-    if (e.ctrlKey || e.metaKey) {
+    if (e.ctrlKey || e.metaKey || this.active) {
       e.preventDefault();
     }
   };
 
+  private readonly handleGamepadConnected = (e: GamepadEvent): void => {
+    this.gamepadConnected = true;
+    this.gamepadName = e.gamepad.id;
+    this.dispatchGamepadStatus();
+  };
+
+  private readonly handleGamepadDisconnected = (): void => {
+    this.gamepadConnected = false;
+    this.gamepadName = '';
+    this.prevGpAttack = false;
+    this.prevGpSuper = false;
+    this.prevGpFlash = false;
+    this.prevGpGadget = false;
+    this.prevGpPause = false;
+    this.dispatchGamepadStatus();
+  };
+
   private attachGlobalListeners(): void {
+    this.touchOverlayEl.style.touchAction = 'none';
+    this.moveZoneEl.style.touchAction = 'none';
+
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('mousemove', this.handleMouseMove);
@@ -688,8 +906,15 @@ export class InputManager {
     window.addEventListener('resize', this.handleResize);
     window.addEventListener('blur', this.handleBlur);
     window.addEventListener('touchstart', this.handleTouchStartGlobal, {
-      passive: true,
+      passive: false,
     });
+    window.addEventListener('touchmove', this.handleTouchMoveGlobal, {
+      passive: false,
+    });
+    window.addEventListener('gesturestart', this.handleGesturePrevent);
+    window.addEventListener('gesturechange', this.handleGesturePrevent);
+    window.addEventListener('gamepadconnected', this.handleGamepadConnected);
+    window.addEventListener('gamepaddisconnected', this.handleGamepadDisconnected);
 
     this.moveZoneEl.addEventListener('pointerdown', this.handleMoveZoneDown);
     this.moveZoneEl.addEventListener('pointermove', this.handleMoveZoneMove);
@@ -708,6 +933,11 @@ export class InputManager {
     window.removeEventListener('resize', this.handleResize);
     window.removeEventListener('blur', this.handleBlur);
     window.removeEventListener('touchstart', this.handleTouchStartGlobal);
+    window.removeEventListener('touchmove', this.handleTouchMoveGlobal);
+    window.removeEventListener('gesturestart', this.handleGesturePrevent);
+    window.removeEventListener('gesturechange', this.handleGesturePrevent);
+    window.removeEventListener('gamepadconnected', this.handleGamepadConnected);
+    window.removeEventListener('gamepaddisconnected', this.handleGamepadDisconnected);
 
     this.moveZoneEl.removeEventListener('pointerdown', this.handleMoveZoneDown);
     this.moveZoneEl.removeEventListener('pointermove', this.handleMoveZoneMove);

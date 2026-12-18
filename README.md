@@ -6,9 +6,15 @@ A fast-paced 2.5D top-down cyberpunk arena brawler built with **TypeScript**, **
 
 ---
 
-## 🎮 Play it — one click
+## 🎮 Play it — Online, PWA Install, or One-Click Local
 
-### Windows
+### Play Online / 1-Click Install (Desktop & Mobile PWA)
+- Deployed automatically to **GitHub Pages** from `main` via [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml).
+- Click **`⬇ INSTALL GAME`** in the Lobby header (Chromium/Edge/Android) or **Share → Add to Home Screen** on iOS Safari to install **GXU Cyber Brawl** as a standalone offline-ready app (`public/manifest.webmanifest` + `public/sw.js`).
+
+### One-Click Local Launcher
+
+#### Windows
 **Double-click `PLAY GAME.bat`.**
 
 That is it. The launcher checks that Node.js and npm are installed, installs the dependencies, starts the dev server, and opens the game in your browser. If Node.js is missing, it offers to install it for you.
@@ -49,10 +55,12 @@ npm run dev
 | `npm run dev` | Start the Vite development server |
 | `npm run build` | Type-check (`tsc`) and build production bundle to `dist/` |
 | `npm run typecheck` | Run strict TypeScript checking (`tsc --noEmit`) |
+| `npm test` | Run automated simulation & mechanic tests (`node --test tests/*.test.mjs`) |
 | `npm run preview` | Preview the production build locally |
 | `npm run setup` | Install dependencies only (no server) — the same check the launcher does |
 | `npm run launcher` | Run the full launcher (checks + install + server) |
 | `npm run serve:dist` | Serve the pre-built `dist/` bundle without installing anything |
+| `node scripts/balance-sim.mjs` | Run headless multi-worker AI-vs-AI balance & CPU/heap benchmark (`--matches`, `--modes`, `--maps`, `--difficulty`, `--comp`) |
 
 ### Launcher flags
 
@@ -92,7 +100,7 @@ All gadgets have a **10 second cooldown** (Proximity Mines uses a per-mine recha
 
 | Gadget | Effect |
 | :--- | :--- |
-| **Global Pulse** | Instantly restores 40% of max HP to **every** ally on the field, including you. |
+| **Global Pulse** | Instantly restores 30% of max HP to **every** ally on the field, including you. |
 | **Red Circuit** | For 7s your weapon turns red: every damage you deal to an enemy is redirected as healing to your most wounded ally (or the nearest one). With no ally close, you heal yourself instead. |
 | **Nano Barrier** | A 4-tile nanite barrier for 5s that grants every ally inside it a 1200 HP shield. |
 
@@ -109,7 +117,7 @@ All gadgets have a **10 second cooldown** (Proximity Mines uses a per-mine recha
 | Gadget | Effect |
 | :--- | :--- |
 | **Proximity Mines** | You carry 3 mines; each takes 15s to recharge and you need 3s between plants. Mines cannot stack on the same spot and stay invisible to every enemy class **except the Neon Assassin**. |
-| **Cyber Scope** | For 5s your scope zooms out to reveal more of the arena and your shots punch through walls. Enemies can see the bullet direction and it leaves a fading trail. |
+| **Cyber Scope** | For 4s your scope zooms out to reveal more of the arena and your shots punch through walls. Enemies can see the bullet direction and it leaves a fading trail. |
 | **Spotter Rounds** | A heavy slug that splits into 3 sub-rounds on impact, each dealing damage and leaving a brief 30% slow. |
 
 ### AOE Bomber — Hazard
@@ -148,9 +156,11 @@ The game is plain TypeScript — no build step to fight, no proprietary tooling.
 | `src/entities/` | Class ability definitions |
 | `src/ai/` | Bot behaviour trees, A* pathfinding, steering |
 | `src/render/` | PixiJS renderer, tiles, VFX, HUD layer |
-| `src/ui/` | Lobby, HUD, tooltips |
-| `src/data/` | Class stats and map definitions |
-| `src/audio/synth.ts` | Procedural Web Audio synth (zero asset files) |
+| `src/ui/` | Lobby, Tactical HUD, Minimap, Settings Modal, Tooltips, Career & PWA state |
+| `src/data/` | Class stats, 24 gadgets, and 4 map definitions |
+| `src/audio/synth.ts` | Procedural Web Audio SFX + combat synth music loop (zero asset files) |
+| `tests/` | Automated simulation test suite (`simulation.test.mjs`) |
+| `scripts/balance-sim.mjs` | Headless multi-threaded AI-vs-AI balance & performance simulator |
 
 **Using AI to augment it?** The repo ships with [`AGENTS.md`](AGENTS.md) describing the architecture, conventions, and the commands an AI coding agent should run. Point Claude Code, Cursor, Codex, or any agent at the project root and it will read that file first.
 
@@ -167,10 +177,16 @@ Gadgets fire on **Q** (or **G**), or by clicking the **GADGET** button in the HU
 ### Desktop (Keyboard + Mouse)
 - **Move:** `W A S D` or `Arrow Keys`
 - **Aim:** Mouse cursor
-- **Primary Attack / Auto-Aim:** `Left Click` (or `Space`)
+- **Primary Attack / Auto-Aim:** `Left Click`
 - **Super Ability:** `E` or `Right Click`
-- **Flash (3.5-tile Blink, 16s CD):** `F` or `Shift`
-- **Gadget (10s CD):** `Q` or `G`
+- **Flash (3.8-tile Wall Blink, 10s CD):** `Space`, `Shift`, or `F`
+- **Gadget:** `Q` or `G`
+- **Pause / Settings / Debug:** `Esc` (Menu) / `F3` (Debug Overlay)
+- **Post-Match Quick Restart:** `R` or `Space`
+
+### Controller / Gamepad (Plug & Play)
+- **Left Stick:** Move • **Right Stick:** Aim (auto-aim fallback)
+- **RT / RB:** Attack • **LT:** Super • **A / LB:** Flash • **X / B:** Gadget • **Start:** Pause
 
 ### Mobile / Touch
 - **Left Pad:** Virtual movement joystick
@@ -183,23 +199,29 @@ Gadgets fire on **Q** (or **G**), or by clicking the **GADGET** button in the HU
 
 | Class | Role | HP | Damage | Range | Ammo | Reload | Primary Attack | Super Ability |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- | :--- |
-| **Cyber-Brawler** | Fighter | 5400 | 780 | 3.5t | 3 | 1.55s | **Cyber Combo** — wide melee cone | **Whirlwind Spin** — 1250 AOE dmg + 30% speed (2s) |
-| **Defender Mech** | Tank | 7000 | 920 | 2.5t | 3 | 1.45s | **Heavy Cleave** — heavy frontal arc | **Shockwave Slam** — 780 dmg + knockback + 3s team shield |
-| **Cyber-Medic** | Support | 3800 | 650 | 7.0t | 3 | 1.45s | **Bio-Pulse Bolt** — heals allies (780) / Bio-Poison (75/0.75s) | **Heal Drone** — 600 HP/s in 3.5t green ring (4s) |
-| **Neon Assassin** | Rogue | 3600 | 780 | 3.0t | 4 | 1.15s | **Shadow Combo** — 1st/last dash (720) + middle slashes (820) + Venom Poison | **Shadow Smoke Nova** — 2.5s invis + speed + 8 piercing shurikens (680 + Poison) |
-| **Cyber-Hunter** | Sniper | 3000 | 1950 | 9.5t | 1 | 1.85s | **Railgun Shot** — high-velocity thin slug | **Laser Pierce** — 2200 dmg beam (11.0t) piercing walls & foes |
-| **Hazard** | AOE Bomber | 3600 | 740 | 6.5t | 2 | 1.9s | **Lobbed Bomb** — lobs over walls + Burn (90/0.75s) | **Cluster Barrage** — 1250 dmg cap + Burn + breaks crates |
+| **Cyber-Brawler** | Fighter | 6000 | 900 | 3.8t | 3 | 1.40s | **Cyber Combo** — wide melee cone | **Whirlwind Spin** — 1250 AOE dmg + 30% speed (2s) |
+| **Defender Mech** | Tank | 7200 | 980 | 2.6t | 3 | 1.40s | **Heavy Cleave** — heavy frontal arc | **Shockwave Slam** — 780 dmg + knockback + 3s team shield |
+| **Cyber-Medic** | Support | 4000 | 650 | 7.0t | 3 | 1.45s | **Bio-Pulse Bolt** — heals allies (740) / Bio-Poison (75/0.75s) | **Heal Drone** — 560 HP/s in 3.5t green ring (4s) |
+| **Neon Assassin** | Rogue | 4200 | 860 | 3.1t | 4 | 1.05s | **Shadow Combo** — 1st/last dash (820) + middle slashes (900) + Venom Poison | **Shadow Smoke Nova** — 2.5s invis + speed + 8 piercing shurikens (720 + Poison) |
+| **Cyber-Hunter** | Sniper | 3000 | 1420 | 9.2t | 1 | 2.15s | **Railgun Shot** — high-velocity thin slug | **Laser Pierce** — 1850 dmg beam (11.0t) piercing walls & foes |
+| **Hazard** | AOE Bomber | 3900 | 810 | 6.6t | 2 | 1.75s | **Lobbed Bomb** — lobs over walls + Burn (90/0.75s) | **Cluster Barrage** — 1250 dmg cap + Burn + breaks crates |
 | **Jester** | Trickster | 4600 | 920 | 6.0t | 3 | 1.35s | **Chaos Arsenal** — random Shotgun / Collimated Gun (880) / Slash (980) | **Random Cyber-Box** — Smoke Invis, Stun Pulse, Speed+Heal, or Plasma Blast |
-| **Glitcher** | Disruptor | 4200 | 580 | 7.0t | 3 | 1.6s | **Shock Mine** — 2.5s persistent electric zone | **Gravity Well** — 4t escapable vortex (2s) + 650 dmg |
+| **Glitcher** | Disruptor | 4450 | 660 | 7.0t | 3 | 1.55s | **Shock Mine** — 2.5s persistent electric zone | **Gravity Well** — 4t escapable vortex (2s) + 650 dmg |
 
 ---
 
-## Modes, Maps & Match Options
+## Modes, Maps, Arena Mechanics & Settings
 
-- **Game Modes:**
-  - **Core Grab:** Energy Cores spawn at the central core tile every 7s. Hold 10+ team cores to start a 15s win countdown (or finish with the highest count when time expires). Eliminated carriers drop their held cores.
-  - **Bounty:** Fast-paced elimination mode where kills score points for your team.
-- **Maps (Symmetrical 21×33 Arenas, 48px tiles):**
+- **Game Modes (4 Distinct Modes):**
+  - **Core Grab:** Energy Cores spawn at the central core tile with late-game acceleration (`6.5s` → `5.2s` → `4.2s`). Hold 10+ team cores to start a 15s win countdown (or lead at timer zero). Eliminated carriers drop their held cores.
+  - **Star-Bounty:** High-tempo elimination hunt where every brawler carries a `★ 2–7` star bounty that rises with kills. First team to 25 stars (or leader at 2:00) wins; faster 3s respawns and +15% Super charge rate.
+  - **Cyber Control:** King of the Hill — hold the central capture zone uncontested to advance `0→100%` (faster with 2+ allies). Contested zones pause; contesting at 99% or 0:00 triggers **Overtime**.
+  - **Cyber Horde (PvE):** Co-op PvE survival where your Blue squad (1–3 players/bots) fights 5 escalating waves of Corrupted Cyber-Zombies (`Runner`, `Spitter`, `Brute`) with **Zombie Supply Drops** (Nano-Medkits & Overcharge pickups) plus Apex Bosses on Waves 3 (`Apex Corrupted Mech`) and 5 (`Omega Abomination`).
+- **Arena Mechanics & Combat Feel:**
+  - **Jump Pads & Overcharge Nodes:** Symmetrical Jump Pads launch brawlers in a parabolic arc over walls/zones (4s pad cooldown); Overcharge Nodes grant 8s of `+20%` damage, `+15%` speed, and `+25%` reload speed.
+  - **Tactical HUD & Post-Match:** Live ~16 Hz Tactical Minimap, kill-feed with class icons, multikill/streak/event banners, MVP spotlight card + full K/D/A/Damage/Healing/Objective scoreboard, and persistent `localStorage` career stats.
+  - **System Settings:** Master/SFX/Music volume sliders, toggleable procedural dark-synth combat loop, Screen Shake scale, Minimap toggle, and **Low (No GPU) / Balanced / High** graphics presets (auto-detected on first launch).
+- **Maps (Symmetrical 21×33 Arenas, 48px tiles — all equipped with Jump Pads, Overcharge Nodes & Control Zones):**
   - **Neon Sub-Cavern:** Bio-luminous 3-lane cavern with 2-tile spawn cover, deep flank bush corridors, Flash-jumpable L-walls, and a crate-guarded core pit.
   - **The Underbelly Void:** Open-sightline reactor conduit with twin flank bush islands, Flash-jumpable diagonal baffles, and high-risk crate lanes to mid.
   - **Plasma Foundry:** Molten industrial forge featuring staggered furnace walls, Flash-able slag trenches, dense crate chokepoints, and crimson ambush vents.
@@ -208,10 +230,10 @@ Gadgets fire on **Q** (or **G**), or by clicking the **GADGET** button in the HU
 
 ---
 
-## Tech Stack
+## Tech Stack & Rationale
 
-- **Renderer:** [PixiJS v8](https://pixijs.com/) (`pixi.js`)
-- **Simulation:** Fixed 60 Hz deterministic TypeScript engine with object pooling & spatial hash grid
-- **AI:** [Mistreevous](https://github.com/nikkorn/mistreevous) behavior trees, [EasyStarJS](https://github.com/prettymuchbryce/EasyStarJS) A* pathfinding, and [Yuka](https://mugen87.github.io/yuka/) steering behaviors
-- **Audio:** Zero-asset procedural Web Audio API synthesizer (`src/audio/synth.ts`)
-- **Tooling:** Vite + TypeScript (strict mode)
+- **Renderer:** [PixiJS v8](https://pixijs.com/) (`pixi.js`) — chosen for batched WebGL2/WebGPU 2D sprite rendering, pre-baked additive glow pools, and zero-filter 60 FPS performance even on integrated/software GPUs.
+- **Simulation:** Fixed 60 Hz deterministic TypeScript engine with object pooling (`Pool.ts`) and spatial hash grid (`SpatialGrid.ts`) — separates game rules from rendering for rock-solid replayability and headless Node testing.
+- **AI:** [Mistreevous](https://github.com/nikkorn/mistreevous) behavior trees, staggered [EasyStarJS](https://github.com/prettymuchbryce/EasyStarJS) A* pathfinding, and [Yuka](https://mugen87.github.io/yuka/) steering behaviors — clean role-specific tactics at ~0.15 ms/tick.
+- **Audio:** Zero-asset procedural Web Audio API synthesizer (`src/audio/synth.ts`) — zero external MP3/OGG downloads and instant offline playback.
+- **Tooling & Hosting:** Vite + TypeScript (strict mode) with relative `./` base, PWA service worker, and GitHub Pages auto-deploy (zero backend required).

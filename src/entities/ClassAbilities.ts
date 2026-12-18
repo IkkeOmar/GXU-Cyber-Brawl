@@ -100,13 +100,23 @@ export interface AbilityContext {
   ): void;
   emitEvent(event: SimulationEvent): void;
   addScreenShake(amount: number): void;
+  triggerHitStop(durationSec: number): void;
   nextGroupId(): string;
 }
 
 const JESTER_MODES: readonly JesterMode[] = ['shotgun', 'gun', 'slash'];
 
-export function pickRandomJesterMode(): JesterMode {
-  return JESTER_MODES[Math.floor(Math.random() * JESTER_MODES.length)];
+/**
+ * Picks Jester's next weapon mode fairly: avoids repeating the exact same mode
+ * back-to-back so the player always experiences fresh weapon cycling without RNG droughts.
+ */
+export function pickRandomJesterMode(exclude?: JesterMode): JesterMode {
+  if (!exclude) {
+    return JESTER_MODES[Math.floor(Math.random() * JESTER_MODES.length)];
+  }
+  const idx = JESTER_MODES.indexOf(exclude);
+  const offset = 1 + Math.floor(Math.random() * (JESTER_MODES.length - 1));
+  return JESTER_MODES[(idx + offset) % JESTER_MODES.length];
 }
 
 const JESTER_OUTCOMES: readonly JesterBoxOutcome[] = [
@@ -116,6 +126,22 @@ const JESTER_OUTCOMES: readonly JesterBoxOutcome[] = [
   'plasma_blast',
 ];
 
+function pickFairJesterOutcome(prev: JesterBoxOutcome | null, casterHpRatio: number): JesterBoxOutcome {
+  // Avoid repeating the previous outcome back-to-back, and avoid wasting speed_heal when near full HP.
+  let count = 0;
+  const candidates: JesterBoxOutcome[] = [];
+  for (let i = 0; i < JESTER_OUTCOMES.length; i++) {
+    const o = JESTER_OUTCOMES[i];
+    if (o === prev) continue;
+    if (o === 'speed_heal' && casterHpRatio > 0.88) continue;
+    candidates[count++] = o;
+  }
+  if (count === 0) {
+    return JESTER_OUTCOMES[Math.floor(Math.random() * JESTER_OUTCOMES.length)];
+  }
+  return candidates[Math.floor(Math.random() * count)];
+}
+
 const JESTER_TELEGRAPHS: Record<JesterBoxOutcome, string> = {
   smoke_invis: 'SMOKE',
   stun_pulse: 'STUN',
@@ -124,10 +150,16 @@ const JESTER_TELEGRAPHS: Record<JesterBoxOutcome, string> = {
 };
 
 function clampWorld(x: number, y: number, pad = 24): { x: number; y: number } {
+  const safeX = Number.isFinite(x) ? x : WORLD_WIDTH * 0.5;
+  const safeY = Number.isFinite(y) ? y : WORLD_HEIGHT * 0.5;
   return {
-    x: Math.max(pad, Math.min(WORLD_WIDTH - pad, x)),
-    y: Math.max(pad, Math.min(WORLD_HEIGHT - pad, y)),
+    x: Math.max(pad, Math.min(WORLD_WIDTH - pad, safeX)),
+    y: Math.max(pad, Math.min(WORLD_HEIGHT - pad, safeY)),
   };
+}
+
+function safeAngle(angle: number, fallback = 0): number {
+  return Number.isFinite(angle) ? angle : Number.isFinite(fallback) ? fallback : 0;
 }
 
 function normalizeAngleDiff(a: number, b: number): number {
@@ -149,7 +181,9 @@ function resolveAimTarget(
   maxRangePx: number,
   defaultFraction = 0.8
 ): { x: number; y: number; dist: number } {
-  const aimMag = Math.hypot(input.aimX, input.aimY);
+  const safeAimX = Number.isFinite(input.aimX) ? input.aimX : 0;
+  const safeAimY = Number.isFinite(input.aimY) ? input.aimY : 0;
+  const aimMag = Math.hypot(safeAimX, safeAimY);
   let rawDist: number;
   if (input.autoAim && aimMag <= 1.5) {
     rawDist = maxRangePx * defaultFraction;
@@ -162,9 +196,10 @@ function resolveAimTarget(
   }
 
   const dist = Math.max(minRangePx, Math.min(maxRangePx, rawDist));
+  const a = safeAngle(angle, caster.aimAngle);
   const clamped = clampWorld(
-    caster.x + Math.cos(angle) * dist,
-    caster.y + Math.sin(angle) * dist,
+    caster.x + Math.cos(a) * dist,
+    caster.y + Math.sin(a) * dist,
     20
   );
   return {
@@ -181,9 +216,10 @@ export function executeAutoAttack(
   ctx: AbilityContext,
   caster: BrawlerState,
   input: InputState,
-  angle: number,
+  rawAngle: number,
   ammoBefore = Math.floor(caster.ammo)
 ): void {
+  const angle = safeAngle(rawAngle, caster.aimAngle);
   const def = CLASSES[caster.classId];
   const rangePx = def.rangeTiles * TILE_SIZE;
   caster.attackAnimTimer = Math.max(
@@ -217,7 +253,7 @@ export function executeAutoAttack(
       const nearby = ctx.spatialGrid.queryRadius(caster.x, caster.y, rangePx);
       for (let i = 0; i < nearby.length; i++) {
         const target = nearby[i];
-        if (target.team === caster.team || !target.alive) continue;
+        if (target.team === caster.team || !target.alive || target.jumpAirTimer > 0) continue;
         const dx = target.x - caster.x;
         const dy = target.y - caster.y;
         const dist = Math.hypot(dx, dy);
@@ -283,7 +319,7 @@ export function executeAutoAttack(
       const nearby = ctx.spatialGrid.queryRadius(caster.x, caster.y, rangePx);
       for (let i = 0; i < nearby.length; i++) {
         const target = nearby[i];
-        if (target.team === caster.team || !target.alive) continue;
+        if (target.team === caster.team || !target.alive || target.jumpAirTimer > 0) continue;
         const dx = target.x - caster.x;
         const dy = target.y - caster.y;
         const dist = Math.hypot(dx, dy);
@@ -376,8 +412,8 @@ export function executeAutoAttack(
       const sin = Math.sin(angle);
 
       if (isDashShot) {
-        const speed = def.projectileSpeed ?? 460;
-        const dashRange = 3.0 * TILE_SIZE;
+        const speed = def.projectileSpeed ?? 500;
+        const dashRange = 3.1 * TILE_SIZE;
         const dashDuration = dashRange / speed;
 
         caster.dashTimer = dashDuration;
@@ -395,7 +431,7 @@ export function executeAutoAttack(
           vy: sin * speed,
           angle,
           radius: 28,
-          damage: 720,
+          damage: 860,
           speed,
           maxRange: dashRange,
           flightDuration: dashDuration,
@@ -403,8 +439,8 @@ export function executeAutoAttack(
           colorHex: def.colorHex,
         });
       } else {
-        const slashRange = 2.6 * TILE_SIZE;
-        const coneHalfRad = (100 * Math.PI) / 360;
+        const slashRange = 2.8 * TILE_SIZE;
+        const coneHalfRad = (105 * Math.PI) / 360;
         ctx.spawnProjectile({
           ownerId: caster.id,
           team: caster.team,
@@ -413,7 +449,7 @@ export function executeAutoAttack(
           x: caster.x,
           y: caster.y,
           angle,
-          damage: 820,
+          damage: 940,
           maxRange: slashRange,
           aoeRadius: slashRange,
           flightDuration: 0.18,
@@ -424,7 +460,7 @@ export function executeAutoAttack(
         const nearby = ctx.spatialGrid.queryRadius(caster.x, caster.y, slashRange);
         for (let i = 0; i < nearby.length; i++) {
           const target = nearby[i];
-          if (target.team === caster.team || !target.alive) continue;
+          if (target.team === caster.team || !target.alive || target.jumpAirTimer > 0) continue;
           const dx = target.x - caster.x;
           const dy = target.y - caster.y;
           const dist = Math.hypot(dx, dy);
@@ -436,7 +472,7 @@ export function executeAutoAttack(
           if (!ctx.map.hasLineOfSight(caster.x, caster.y, target.x, target.y)) {
             continue;
           }
-          const res = ctx.applyDamage(target, 820, caster, false);
+          const res = ctx.applyDamage(target, 940, caster, false);
           if (target.alive && !res.killed) {
             if (poisonFrenzy) {
               // Venom Frenzy: poison that burns 10-20% of the TARGET's max HP,
@@ -447,7 +483,7 @@ export function executeAutoAttack(
               // 4 ticks over 3s.
               ctx.applyPoison(target, caster, totalBurn / 4, 3.0);
             } else {
-              ctx.applyPoison(target, caster, 95, 3.0);
+              ctx.applyPoison(target, caster, 120, 3.0);
             }
           }
         }
@@ -458,7 +494,7 @@ export function executeAutoAttack(
           angle,
           slashRange,
           coneHalfRad,
-          820
+          940
         );
       }
 
@@ -654,7 +690,7 @@ export function executeAutoAttack(
         const nearby = ctx.spatialGrid.queryRadius(caster.x, caster.y, slashRange);
         for (let i = 0; i < nearby.length; i++) {
           const target = nearby[i];
-          if (target.team === caster.team || !target.alive) continue;
+          if (target.team === caster.team || !target.alive || target.jumpAirTimer > 0) continue;
           const dx = target.x - caster.x;
           const dy = target.y - caster.y;
           const dist = Math.hypot(dx, dy);
@@ -697,7 +733,7 @@ export function executeAutoAttack(
         });
       }
 
-      caster.jesterMode = pickRandomJesterMode();
+      caster.jesterMode = pickRandomJesterMode(caster.jesterMode);
       break;
     }
 
@@ -751,8 +787,9 @@ export function executeSuperAbility(
   ctx: AbilityContext,
   caster: BrawlerState,
   input: InputState,
-  angle: number
+  rawAngle: number
 ): void {
+  const angle = safeAngle(rawAngle, caster.aimAngle);
   const def = CLASSES[caster.classId];
   caster.superAnimTimer = 0.45;
   caster.attackAnimAngle = angle;
@@ -786,13 +823,18 @@ export function executeSuperAbility(
         colorHex: def.colorHex,
       });
 
+      let hitCount = 0;
       const nearby = ctx.spatialGrid.queryRadius(caster.x, caster.y, radiusPx);
       for (let i = 0; i < nearby.length; i++) {
         const target = nearby[i];
-        if (target.team === caster.team || !target.alive) continue;
-        ctx.applyDamage(target, 1250, caster, true);
+        if (target.team === caster.team || !target.alive || target.jumpAirTimer > 0) continue;
+        const r = ctx.applyDamage(target, 1250, caster, true);
+        if (r.dealt > 0) hitCount++;
       }
 
+      if (hitCount > 0) {
+        ctx.triggerHitStop(0.036);
+      }
       ctx.destroyCratesInRadius(caster.x, caster.y, radiusPx);
       ctx.spawnParticles(caster.x, caster.y, 18, def.accentHex, 'ring', 240, 10, 0.4);
       ctx.addScreenShake(0.35);
@@ -800,17 +842,23 @@ export function executeSuperAbility(
     }
 
     case 'mech': {
-      // Shockwave Slam: 1000 dmg + knockback + 3s team shield + destroys crates
+      // Shockwave Slam: 780 dmg + knockback + 3s team shield + destroys crates
       const radiusPx = (def.aoeRadiusTiles ?? 4.0) * TILE_SIZE;
       const nearby = ctx.spatialGrid.queryRadius(caster.x, caster.y, radiusPx);
+      let hitCount = 0;
 
       for (let i = 0; i < nearby.length; i++) {
         const target = nearby[i];
-        if (target.team === caster.team || !target.alive) continue;
-        ctx.applyDamage(target, 780, caster, true);
+        if (target.team === caster.team || !target.alive || target.jumpAirTimer > 0) continue;
+        const r = ctx.applyDamage(target, 780, caster, true);
+        if (r.dealt > 0) hitCount++;
         if (target.alive) {
           ctx.applyKnockback(target, caster.x, caster.y, 115);
         }
+      }
+
+      if (hitCount > 0) {
+        ctx.triggerHitStop(0.04);
       }
 
       // 3s protective team shield
@@ -865,7 +913,7 @@ export function executeSuperAbility(
         duration: 4.0,
         tickInterval: 0.5,
         tickTimer: 0.05, // Trigger first tick promptly
-        healPerTick: 300, // 600 HP/s
+        healPerTick: 280, // 560 HP/s
         colorHex: def.colorHex,
       });
 
@@ -927,7 +975,7 @@ export function executeSuperAbility(
             vy: sSin * shurikenSpeed,
             angle: a,
             radius: 12,
-            damage: 680,
+            damage: 760,
             speed: shurikenSpeed,
             maxRange: shurikenRange,
             pierceTargets: true,
@@ -963,7 +1011,7 @@ export function executeSuperAbility(
           vy: sin * speed,
           angle,
           radius: 18,
-          damage: 2200,
+          damage: 1850,
           speed,
           maxRange: rangePx,
           pierceWalls: true,
@@ -1055,9 +1103,11 @@ export function executeSuperAbility(
     }
 
     case 'jester': {
-      // Random Cyber-Box: telegraphs one of 4 outcomes before triggering
-      const outcome =
-        JESTER_OUTCOMES[Math.floor(Math.random() * JESTER_OUTCOMES.length)];
+      // Random Cyber-Box: telegraphs one of 4 outcomes fairly before triggering
+      const outcome = pickFairJesterOutcome(
+        caster.jesterBoxState.outcome,
+        caster.hp / Math.max(1, caster.maxHp)
+      );
       const telegraph = JESTER_TELEGRAPHS[outcome];
       const target = resolveAimTarget(caster, input, angle, 0, 4.5 * TILE_SIZE, 0.5);
       const telegraphDur = 0.65;
@@ -1162,18 +1212,21 @@ export function triggerJesterCyberBox(
     case 'stun_pulse': {
       const stunRadius = 3.5 * TILE_SIZE;
       const nearby = ctx.spatialGrid.queryRadius(zone.x, zone.y, stunRadius);
+      let hitCount = 0;
       for (let i = 0; i < nearby.length; i++) {
         const target = nearby[i];
-        if (target.team === zone.team || !target.alive) continue;
-        if (target.spawnProtectTimer > 0) continue;
+        if (target.team === zone.team || !target.alive || target.jumpAirTimer > 0) continue;
+        if (target.spawnShieldTimer > 0) continue;
         if (owner) {
-          ctx.applyDamage(target, 900, owner, true);
+          const r = ctx.applyDamage(target, 900, owner, true);
+          if (r.dealt > 0) hitCount++;
         }
         if (target.alive) {
           target.stunTimer = Math.max(target.stunTimer, 1.5);
           ctx.spawnPopup(target.x, target.y - 26, 'STUNNED', 0, 'status', '#fde047');
         }
       }
+      if (hitCount > 0) ctx.triggerHitStop(0.036);
       ctx.spawnParticles(zone.x, zone.y, 18, '#fde047', 'ring', 240, 11, 0.4);
       ctx.emitEvent({ type: 'bomb', x: zone.x, y: zone.y, classId: 'jester', team: zone.team });
       ctx.addScreenShake(0.3);
@@ -1200,13 +1253,16 @@ export function triggerJesterCyberBox(
     case 'plasma_blast': {
       const blastRadius = 3.2 * TILE_SIZE;
       const nearby = ctx.spatialGrid.queryRadius(zone.x, zone.y, blastRadius);
+      let hitCount = 0;
       for (let i = 0; i < nearby.length; i++) {
         const target = nearby[i];
-        if (target.team === zone.team || !target.alive) continue;
+        if (target.team === zone.team || !target.alive || target.jumpAirTimer > 0) continue;
         if (owner) {
-          ctx.applyDamage(target, 1600, owner, true);
+          const r = ctx.applyDamage(target, 1600, owner, true);
+          if (r.dealt > 0) hitCount++;
         }
       }
+      if (hitCount > 0) ctx.triggerHitStop(0.042);
       ctx.destroyCratesInRadius(zone.x, zone.y, blastRadius);
       ctx.spawnParticles(zone.x, zone.y, 24, def.colorHex, 'spark', 290, 10, 0.45);
       ctx.emitEvent({ type: 'bomb', x: zone.x, y: zone.y, classId: 'jester', team: zone.team });

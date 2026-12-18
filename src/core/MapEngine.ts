@@ -7,8 +7,21 @@ import {
   WORLD_HEIGHT,
   WORLD_WIDTH,
   cloneMapGrid,
+  tileToWorldCenter,
 } from '../data/maps';
-import type { BrawlerState, MapId, TileType, Vec2 } from '../types';
+import type {
+  BrawlerState,
+  ControlZoneDef,
+  ControlZoneState,
+  JumpPadDef,
+  JumpPadState,
+  MapDefinition,
+  MapId,
+  OverchargeNodeDef,
+  OverchargeNodeState,
+  TileType,
+  Vec2,
+} from '../types';
 import type { SpatialGrid } from './SpatialGrid';
 
 export const BRAWLER_RADIUS = 0.4 * TILE_SIZE; // 19.2 px (diameter = 0.8 tiles = 38.4 px)
@@ -111,6 +124,10 @@ export class MapEngine {
     return this.getTileAtWorld(x, y) === 3;
   }
 
+  public getMapDefinition(): MapDefinition {
+    return MAPS[this.mapId];
+  }
+
   public getSpawnPoints(team: 'blue' | 'red'): Vec2[] {
     const def = MAPS[this.mapId];
     return team === 'red' ? def.redSpawns : def.blueSpawns;
@@ -121,6 +138,125 @@ export class MapEngine {
       x: CENTRAL_CORE_TILE.x * TILE_SIZE + TILE_SIZE * 0.5,
       y: CENTRAL_CORE_TILE.y * TILE_SIZE + TILE_SIZE * 0.5,
     };
+  }
+
+  public getJumpPadDefs(): readonly JumpPadDef[] {
+    return MAPS[this.mapId].jumpPads ?? [];
+  }
+
+  public getOverchargeNodeDefs(): readonly OverchargeNodeDef[] {
+    return MAPS[this.mapId].overchargeNodes ?? [];
+  }
+
+  public getControlZoneDef(): ControlZoneDef {
+    return (
+      MAPS[this.mapId].controlZone ?? {
+        centerTile: CENTRAL_CORE_TILE,
+        radiusTiles: 3.2,
+      }
+    );
+  }
+
+  public getControlZoneWorld(): { x: number; y: number; radius: number } {
+    const def = this.getControlZoneDef();
+    const center = tileToWorldCenter(def.centerTile.x, def.centerTile.y);
+    return {
+      x: center.x,
+      y: center.y,
+      radius: (def.radiusTiles ?? 3.2) * TILE_SIZE,
+    };
+  }
+
+  /**
+   * Returns true if world position (x, y) lies inside the active control zone
+   * (uses runtime ControlZoneState if provided, otherwise falls back to MapDefinition).
+   */
+  public isInsideControlZone(
+    x: number,
+    y: number,
+    zone?: ControlZoneState | null
+  ): boolean {
+    const cx = zone ? zone.x : this.getControlZoneWorld().x;
+    const cy = zone ? zone.y : this.getControlZoneWorld().y;
+    const radius = zone ? zone.radius : this.getControlZoneWorld().radius;
+    const dx = x - cx;
+    const dy = y - cy;
+    return dx * dx + dy * dy <= radius * radius;
+  }
+
+  /**
+   * Returns the JumpPadState whose trigger circle contains (x, y) and is off cooldown,
+   * or null if none is triggered.
+   */
+  public findJumpPadTriggerAt(
+    x: number,
+    y: number,
+    pads: readonly JumpPadState[]
+  ): JumpPadState | null {
+    for (let i = 0; i < pads.length; i++) {
+      const pad = pads[i];
+      if (pad.cooldown > 0) continue;
+      const dx = x - pad.x;
+      const dy = y - pad.y;
+      if (dx * dx + dy * dy <= pad.radius * pad.radius) {
+        return pad;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Finds the nearest JumpPadState to (x, y), optionally filtering to ready pads
+   * and within `maxDistPx`.
+   */
+  public findNearestJumpPad(
+    x: number,
+    y: number,
+    pads: readonly JumpPadState[],
+    readyOnly = true,
+    maxDistPx = Infinity
+  ): JumpPadState | null {
+    let best: JumpPadState | null = null;
+    let bestDistSq = maxDistPx * maxDistPx;
+    for (let i = 0; i < pads.length; i++) {
+      const pad = pads[i];
+      if (readyOnly && pad.cooldown > 0) continue;
+      const dx = pad.x - x;
+      const dy = pad.y - y;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        best = pad;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Finds the nearest OverchargeNodeState to (x, y), optionally filtering to
+   * active nodes and within `maxDistPx`.
+   */
+  public findNearestOverchargeNode(
+    x: number,
+    y: number,
+    nodes: readonly OverchargeNodeState[],
+    activeOnly = true,
+    maxDistPx = Infinity
+  ): OverchargeNodeState | null {
+    let best: OverchargeNodeState | null = null;
+    let bestDistSq = maxDistPx * maxDistPx;
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (activeOnly && !node.active) continue;
+      const dx = node.x - x;
+      const dy = node.y - y;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        best = node;
+      }
+    }
+    return best;
   }
 
   /**
@@ -603,7 +739,7 @@ export class MapEngine {
         continue;
       }
 
-      b.inBush = this.isBushAtWorld(b.x, b.y);
+      b.inBush = b.jumpAirTimer <= 0 && this.isBushAtWorld(b.x, b.y);
       const concealed = b.inBush || b.invisTimer > 0;
 
       if (!concealed) {

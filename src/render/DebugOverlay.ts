@@ -1,6 +1,6 @@
 import { Container, Graphics, Text } from 'pixi.js';
 import { TILE_SIZE } from '../data/maps';
-import type { SimulationSnapshot } from '../types';
+import type { GraphicsQuality, SimulationSnapshot } from '../types';
 
 export type PoolMetric = number | { active: number; capacity?: number };
 export type PoolCountsInput =
@@ -35,6 +35,7 @@ export class DebugOverlay {
 
   private _visible = false;
   private emaFps = 60;
+  private quality: GraphicsQuality = 'high';
 
   constructor() {
     this.worldContainer.label = 'DebugWorldOverlay';
@@ -70,6 +71,10 @@ export class DebugOverlay {
     this._visible = v;
     this.worldContainer.visible = v;
     this.screenContainer.visible = v;
+  }
+
+  public setQuality(quality: GraphicsQuality): void {
+    this.quality = quality;
   }
 
   public toggle(): boolean {
@@ -177,8 +182,8 @@ export class DebugOverlay {
     const coreCount = snapshot.cores.filter((c) => c.active).length;
 
     this.hudText.text =
-      `DEBUG OVERLAY [F3]\n` +
-      `FPS: ${Math.round(this.emaFps)}  |  PHASE: ${snapshot.phase}\n` +
+      `DEBUG OVERLAY [F3]  |  GFX: ${this.quality.toUpperCase()}\n` +
+      `FPS: ${Math.round(this.emaFps)}  |  ${snapshot.mode.toUpperCase()} / ${snapshot.mapId.toUpperCase()}\n` +
       `BRAWLERS: ${brawlerCount}/${brawlers.length}  CORES: ${coreCount}\n` +
       `POOLS -> PROJ: ${projCount}  ZONES: ${zoneCount}\n` +
       `PARTICLES: ${partCount}  POPUPS: ${popupCount}`;

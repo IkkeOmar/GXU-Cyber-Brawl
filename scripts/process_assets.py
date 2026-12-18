@@ -350,11 +350,135 @@ def _draw_crack(draw: ImageDraw.ImageDraw, pts: list[tuple[int, int]], width: in
     draw.line(pts, fill=color, width=width, joint="curve")
 
 
-def build_foundry_tiles(size: int = 96) -> None:
-    """Generate 5 comic-ink tiles for Plasma Foundry (crimson & molten orange)."""
+def save_optimized_png(img: Image.Image, path: Path, quantize_colors: int = 0) -> None:
+    """Save crisp RGBA/RGB PNG with adaptive quantization for tiny download size."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if quantize_colors > 0:
+        if img.mode == "RGBA":
+            # FASTOCTREE preserves full alpha channel while cutting PNG size 60-75%
+            q = img.quantize(colors=quantize_colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+            q.save(path, "PNG", optimize=True, compress_level=9)
+            return
+        q = img.convert("RGB").quantize(colors=quantize_colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.FLOYDSTEINBERG)
+        q.save(path, "PNG", optimize=True, compress_level=9)
+        return
+    img.save(path, "PNG", optimize=True, compress_level=9)
+
+
+def _premul_resize(img: Image.Image, target_size: tuple[int, int]) -> Image.Image:
+    """Resize RGBA image in premultiplied-alpha space to prevent dark edge halos."""
+    arr = np.asarray(img.convert("RGBA"), dtype=np.float32)
+    a = arr[:, :, 3:4] / 255.0
+    premul = np.concatenate([arr[:, :, :3] * a, arr[:, :, 3:4]], axis=2)
+    premul_u8 = np.clip(np.round(premul), 0, 255).astype(np.uint8)
+    resized = Image.fromarray(premul_u8, mode="RGBA").resize(target_size, Image.Resampling.LANCZOS)
+    r_arr = np.asarray(resized, dtype=np.float32)
+    ra = r_arr[:, :, 3:4] / 255.0
+    safe_a = np.maximum(ra, 1.0 / 255.0)
+    unpremul_rgb = np.where(ra > 0.004, r_arr[:, :, :3] / safe_a, 0.0)
+    out = np.concatenate([np.clip(np.round(unpremul_rgb), 0, 255), np.clip(np.round(r_arr[:, :, 3:4]), 0, 255)], axis=2)
+    return Image.fromarray(out.astype(np.uint8), mode="RGBA")
+
+
+def clean_green_fringe_rgba(img: Image.Image, protect_green: bool = False) -> Image.Image:
+    """Remove residual green-screen halo/spill along sprite outer edges & pockets."""
+    arr = np.asarray(img.convert("RGBA"), dtype=np.float32)
+    r, g, b, a = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2], arr[:, :, 3]
+    alpha_f = a / 255.0
+    transparent = alpha_f < 0.08
+    edge_band = ndimage.binary_dilation(transparent, iterations=3) & (alpha_f > 0.01)
+
+    green_excess = g - np.maximum(r, b)
+    if protect_green:
+        # Only strip bright neon-lime chroma spill on semi-transparent fringe for Medic
+        bad_alpha = edge_band & (alpha_f < 0.72) & (green_excess > 45.0) & (r < 110.0) & (b < 110.0)
+        a[bad_alpha] = 0.0
+        spill = edge_band & (alpha_f < 0.88) & (green_excess > 30.0) & (r < 90.0)
+        g[spill] = np.maximum(r[spill], b[spill]) * 1.15
+    else:
+        # Remove lime-green fringe pixels around non-green sprites (brawler gauntlets, hunter coat, glitcher, jester)
+        pure_lime_fringe = edge_band & (green_excess > 26.0) & (g > 75.0) & (b < 115.0) & (alpha_f < 0.92)
+        a[pure_lime_fringe] *= np.clip(1.0 - (green_excess[pure_lime_fringe] - 22.0) / 55.0, 0.0, 1.0)
+        # Also kill isolated interior bright-green pockets on non-green characters
+        lime_pocket = (green_excess > 42.0) & (g > 95.0) & (r < 135.0) & (b < 95.0)
+        a[lime_pocket & ndimage.binary_dilation(transparent, iterations=5)] = 0.0
+
+        # Despill green channel along outer edge band
+        cap = np.maximum(r, b) * 0.98 + 4.0
+        despill = edge_band & (g > cap)
+        g[despill] = cap[despill]
+
+        # Warm orange/yellow edges (e.g. brawler gauntlets) often pick up chartreuse fringe
+        chartreuse = edge_band & (r > 95.0) & (b < 75.0) & (g > r * 0.72)
+        g[chartreuse] = np.minimum(g[chartreuse], r[chartreuse] * 0.66)
+
+        # Darken semi-transparent comic-ink outer rim slightly for crisp silhouette
+        ink_rim = edge_band & (alpha_f < 0.75) & (np.maximum(r, b) < 75.0)
+        r[ink_rim] *= 0.72
+        g[ink_rim] *= 0.72
+        b[ink_rim] *= 0.72
+
+    # Clean tiny stray alpha specks
+    a[a < 18.0] = 0.0
+    out = np.stack([np.clip(r, 0, 255), np.clip(g, 0, 255), np.clip(b, 0, 255), np.clip(a, 0, 255)], axis=2)
+    return Image.fromarray(np.round(out).astype(np.uint8), mode="RGBA")
+
+
+def comic_ink_hd_upscale(
+    img: Image.Image,
+    target_size: tuple[int, int],
+    sharpen_amount: float = 0.65,
+    sat_boost: float = 1.08,
+    seamless: bool = False,
+) -> Image.Image:
+    """Upscale comic-ink art cleanly with premultiplied Lanczos, contour crisping & subtle neon pop."""
+    rgba = img.convert("RGBA")
+    if seamless:
+        # Tile 3x3 before resizing so Lanczos filter wraps seamlessly across borders!
+        w, h = rgba.size
+        tiled = Image.new("RGBA", (w * 3, h * 3))
+        for dy in range(3):
+            for dx in range(3):
+                tiled.paste(rgba, (dx * w, dy * h))
+        tw, th = target_size
+        resized_tiled = tiled.resize((tw * 3, th * 3), Image.Resampling.LANCZOS)
+        up = resized_tiled.crop((tw, th, tw * 2, th * 2))
+    else:
+        up = _premul_resize(rgba, target_size)
+
+    arr = np.asarray(up, dtype=np.float32)
+    rgb = arr[:, :, :3]
+    alpha = arr[:, :, 3]
+
+    # Multi-scale unsharp mask (preserves crisp comic ink lines without ringing)
+    mode = "wrap" if seamless else "nearest"
+    blur_fine = np.stack([ndimage.gaussian_filter(rgb[:, :, c], sigma=0.85, mode=mode) for c in range(3)], axis=2)
+    blur_mid = np.stack([ndimage.gaussian_filter(rgb[:, :, c], sigma=1.8, mode=mode) for c in range(3)], axis=2)
+    detail = (rgb - blur_fine) * sharpen_amount + (rgb - blur_mid) * (sharpen_amount * 0.25)
+    # Gate sharpening on opaque pixels so transparent fringes stay clean
+    opaque_mask = np.clip((alpha - 24.0) / 180.0, 0.0, 1.0)[:, :, None]
+    rgb = np.clip(rgb + detail * opaque_mask, 0.0, 255.0)
+
+    # Subtle saturation boost for vibrant neon accents
+    luma = 0.299 * rgb[:, :, 0:1] + 0.587 * rgb[:, :, 1:2] + 0.114 * rgb[:, :, 2:3]
+    rgb = np.clip(luma + (rgb - luma) * sat_boost, 0.0, 255.0)
+
+    # Crisp dark comic-ink outlines slightly while preserving anti-aliasing
+    if not seamless:
+        alpha_clean = np.clip((alpha - 12.0) * (255.0 / 236.0), 0.0, 255.0)
+        alpha = np.where(alpha < 10.0, 0.0, alpha_clean)
+    else:
+        alpha = np.full_like(alpha, 255.0)
+
+    out = np.concatenate([np.round(rgb), np.round(alpha[:, :, None])], axis=2).astype(np.uint8)
+    return Image.fromarray(out, mode="RGBA")
+
+
+def build_foundry_tiles(size: int = 128) -> None:
+    """Generate 5 HD comic-ink tiles for Plasma Foundry (crimson & molten orange)."""
     tiles_dir = ASSETS_DIR / "tiles"
     tiles_dir.mkdir(parents=True, exist_ok=True)
-    S = 384  # 4x supersampled canvas
+    S = 384  # 3x supersampled canvas for crisp 128x128 output
 
     # 1. foundry_floor.png — forged dark steel deck plates with subtle ember seam & rivets
     floor = Image.new("RGBA", (S, S), (30, 26, 29, 255))
@@ -391,7 +515,7 @@ def build_foundry_tiles(size: int = 96) -> None:
     d.rectangle((S // 2 + 46, 50, S - 46, 120), outline=(18, 15, 19, 160), width=3)
     _draw_crack(d, [(72, 244), (104, 262), (126, 290)], width=3)
     _draw_crack(d, [(250, 268), (288, 250), (314, 266)], width=3)
-    floor.resize((size, size), Image.Resampling.LANCZOS).save(tiles_dir / "foundry_floor.png", "PNG", optimize=True)
+    save_optimized_png(floor.resize((size, size), Image.Resampling.LANCZOS), tiles_dir / "foundry_floor.png")
 
     # 2. foundry_wall.png — 2.5D heavy blast wall with glowing molten crimson-orange vents
     wall = Image.new("RGBA", (S, S), (0, 0, 0, 0))
@@ -433,7 +557,7 @@ def build_foundry_tiles(size: int = 96) -> None:
     _draw_crack(d, [(130, 74), (168, 108), (154, 140)], width=4)
     _draw_crack(d, [(270, 88), (242, 124)], width=4)
     wall = _apply_surface_grit(wall, seed=103, amount=12.0)
-    wall.resize((size, size), Image.Resampling.LANCZOS).save(tiles_dir / "foundry_wall.png", "PNG", optimize=True)
+    save_optimized_png(wall.resize((size, size), Image.Resampling.LANCZOS), tiles_dir / "foundry_wall.png")
 
     # 3. foundry_crate.png — 2.5D heavy forge crate with molten crimson/orange X braces
     crate = Image.new("RGBA", (S, S), (0, 0, 0, 0))
@@ -466,7 +590,7 @@ def build_foundry_tiles(size: int = 96) -> None:
     d = ImageDraw.Draw(crate)
     _draw_rivets(d, [(48, 44), (S - 48, 44), (48, 182), (S - 48, 182), (48, S - 42), (S - 48, S - 42)], r=5)
     crate = _apply_surface_grit(crate, seed=104, amount=10.0)
-    crate.resize((size, size), Image.Resampling.LANCZOS).save(tiles_dir / "foundry_crate.png", "PNG", optimize=True)
+    save_optimized_png(crate.resize((size, size), Image.Resampling.LANCZOS), tiles_dir / "foundry_crate.png")
 
     # 4. foundry_bush.png — dense tangled dark forge pipes/vines + glowing ember fungi/vents
     bush = Image.new("RGBA", (S, S), (0, 0, 0, 0))
@@ -507,7 +631,7 @@ def build_foundry_tiles(size: int = 96) -> None:
         d.ellipse((ex - er, ey - er, ex + er, ey + er), fill=(225, 58, 28, 255), outline=INK, width=6)
         d.ellipse((ex - er * 0.68, ey - er * 0.68, ex + er * 0.45, ey + er * 0.45), fill=(255, 165, 52, 255))
         d.ellipse((ex - er * 0.32, ey - er * 0.38, ex + er * 0.15, ey + er * 0.08), fill=(254, 240, 138, 255))
-    bush.resize((size, size), Image.Resampling.LANCZOS).save(tiles_dir / "foundry_bush.png", "PNG", optimize=True)
+    save_optimized_png(bush.resize((size, size), Image.Resampling.LANCZOS), tiles_dir / "foundry_bush.png")
 
     # 5. foundry_core.png — circular armored plasma crucible pedestal
     core = Image.new("RGBA", (S, S), (0, 0, 0, 0))
@@ -537,10 +661,10 @@ def build_foundry_tiles(size: int = 96) -> None:
     d.ellipse((114, 114, S - 114, S - 114), outline=INK, width=5)
     _draw_rivets(d, [(int(cx + math.cos(k * math.pi / 4 + 0.39) * 124), int(cy + math.sin(k * math.pi / 4 + 0.39) * 124)) for k in range(8)], r=5)
     core = _apply_surface_grit(core, seed=105, amount=10.0)
-    core.resize((size, size), Image.Resampling.LANCZOS).save(tiles_dir / "foundry_core.png", "PNG", optimize=True)
+    save_optimized_png(core.resize((size, size), Image.Resampling.LANCZOS), tiles_dir / "foundry_core.png")
 
 
-def build_nexus_tiles(size: int = 96) -> None:
+def build_nexus_tiles(size: int = 128) -> None:
     """Generate 5 comic-ink tiles for Cryo-Nexus (icy cryo-blue & violet cyber vault)."""
     tiles_dir = ASSETS_DIR / "tiles"
     tiles_dir.mkdir(parents=True, exist_ok=True)
@@ -569,7 +693,7 @@ def build_nexus_tiles(size: int = 96) -> None:
     d.polygon([(42, S - 42), (66, S - 42), (42, S - 66)], outline=(34, 48, 70, 115), width=2)
     _draw_crack(d, [(228, 62), (254, 92), (288, 104)], width=3, color=(12, 16, 26, 200))
     _draw_crack(d, [(74, 232), (104, 248), (116, 278)], width=3, color=(12, 16, 26, 200))
-    floor.resize((size, size), Image.Resampling.LANCZOS).save(tiles_dir / "nexus_floor.png", "PNG", optimize=True)
+    save_optimized_png(floor.resize((size, size), Image.Resampling.LANCZOS), tiles_dir / "nexus_floor.png")
 
     # 2. nexus_wall.png — 2.5D sleek cryo-vault monolith with glowing cyan & violet strips
     wall = Image.new("RGBA", (S, S), (0, 0, 0, 0))
@@ -604,7 +728,7 @@ def build_nexus_tiles(size: int = 96) -> None:
     _draw_rivets(d, [(58, 66), (S - 58, 66), (58, 164), (S - 58, 164), (54, 232), (S - 54, 232)], r=5, fill=(76, 94, 128, 255))
     _draw_crack(d, [(112, 74), (144, 104), (132, 146)], width=4, color=(15, 20, 32, 200))
     wall = _apply_surface_grit(wall, seed=203, amount=10.0)
-    wall.resize((size, size), Image.Resampling.LANCZOS).save(tiles_dir / "nexus_wall.png", "PNG", optimize=True)
+    save_optimized_png(wall.resize((size, size), Image.Resampling.LANCZOS), tiles_dir / "nexus_wall.png")
 
     # 3. nexus_crate.png — 2.5D cryo-containment cube with icy cyan/violet X braces
     crate = Image.new("RGBA", (S, S), (0, 0, 0, 0))
@@ -633,7 +757,7 @@ def build_nexus_tiles(size: int = 96) -> None:
     d = ImageDraw.Draw(crate)
     _draw_rivets(d, [(48, 44), (S - 48, 44), (48, 182), (S - 48, 182), (48, S - 42), (S - 48, S - 42)], r=5, fill=(76, 94, 128, 255))
     crate = _apply_surface_grit(crate, seed=204, amount=9.0)
-    crate.resize((size, size), Image.Resampling.LANCZOS).save(tiles_dir / "nexus_crate.png", "PNG", optimize=True)
+    save_optimized_png(crate.resize((size, size), Image.Resampling.LANCZOS), tiles_dir / "nexus_crate.png")
 
     # 4. nexus_bush.png — dense icy cyber-fern & glowing cryo-cyan / violet crystals
     bush = Image.new("RGBA", (S, S), (0, 0, 0, 0))
@@ -680,7 +804,7 @@ def build_nexus_tiles(size: int = 96) -> None:
         d.polygon(pts, fill=col + (255,), outline=INK, width=6)
         inner = [(cx0, cy0 - int(cr * 0.65)), (cx0 + int(cr * 0.35), cy0), (cx0, cy0 + int(cr * 0.45)), (cx0 - int(cr * 0.35), cy0)]
         d.polygon(inner, fill=(224, 242, 254, 235))
-    bush.resize((size, size), Image.Resampling.LANCZOS).save(tiles_dir / "nexus_bush.png", "PNG", optimize=True)
+    save_optimized_png(bush.resize((size, size), Image.Resampling.LANCZOS), tiles_dir / "nexus_bush.png")
 
     # 5. nexus_core.png — circular cyber-vault stasis pedestal
     core = Image.new("RGBA", (S, S), (0, 0, 0, 0))
@@ -707,7 +831,7 @@ def build_nexus_tiles(size: int = 96) -> None:
     d.ellipse((114, 114, S - 114, S - 114), outline=INK, width=5)
     _draw_rivets(d, [(int(cx + math.cos(k * math.pi / 4 + 0.39) * 124), int(cy + math.sin(k * math.pi / 4 + 0.39) * 124)) for k in range(8)], r=5, fill=(76, 94, 128, 255))
     core = _apply_surface_grit(core, seed=205, amount=9.0)
-    core.resize((size, size), Image.Resampling.LANCZOS).save(tiles_dir / "nexus_core.png", "PNG", optimize=True)
+    save_optimized_png(core.resize((size, size), Image.Resampling.LANCZOS), tiles_dir / "nexus_core.png")
 
 
 def build_map_preview_diorama(theme: str, out_path: Path) -> None:
@@ -716,11 +840,11 @@ def build_map_preview_diorama(theme: str, out_path: Path) -> None:
     W, H = 960, 540  # 3x supersampled -> 320x180
     T = 96
 
-    floor = Image.open(tiles_dir / f"{theme}_floor.png").convert("RGBA")
-    wall = Image.open(tiles_dir / f"{theme}_wall.png").convert("RGBA")
-    crate = Image.open(tiles_dir / f"{theme}_crate.png").convert("RGBA")
-    bush = Image.open(tiles_dir / f"{theme}_bush.png").convert("RGBA")
-    core = Image.open(tiles_dir / f"{theme}_core.png").convert("RGBA")
+    floor = Image.open(tiles_dir / f"{theme}_floor.png").convert("RGBA").resize((T, T), Image.Resampling.LANCZOS)
+    wall = Image.open(tiles_dir / f"{theme}_wall.png").convert("RGBA").resize((T, T), Image.Resampling.LANCZOS)
+    crate = Image.open(tiles_dir / f"{theme}_crate.png").convert("RGBA").resize((T, T), Image.Resampling.LANCZOS)
+    bush = Image.open(tiles_dir / f"{theme}_bush.png").convert("RGBA").resize((T, T), Image.Resampling.LANCZOS)
+    core = Image.open(tiles_dir / f"{theme}_core.png").convert("RGBA").resize((T, T), Image.Resampling.LANCZOS)
 
     canvas = Image.new("RGBA", (W, H), (14, 16, 22, 255))
     for gy in range(0, H, T):
@@ -728,9 +852,18 @@ def build_map_preview_diorama(theme: str, out_path: Path) -> None:
             canvas.paste(floor, (gx, gy))
 
     # Dramatic ambient glow pool around core & corners
-    glow_col = (255, 88, 32, 110) if theme == "foundry" else (56, 189, 248, 110)
-    rim_col = (249, 115, 22, 175) if theme == "foundry" else (56, 189, 248, 175)
-    sec_col = (225, 29, 72, 85) if theme == "foundry" else (167, 139, 250, 90)
+    if theme == "foundry":
+        glow_col = (255, 88, 32, 115)
+        rim_col = (249, 115, 22, 185)
+        sec_col = (225, 29, 72, 90)
+    elif theme == "cavern":
+        glow_col = (34, 230, 255, 115)
+        rim_col = (34, 211, 238, 185)
+        sec_col = (34, 245, 154, 95)
+    else:
+        glow_col = (56, 189, 248, 115)
+        rim_col = (56, 189, 248, 185)
+        sec_col = (167, 139, 250, 95)
 
     def draw_ambient(gd: ImageDraw.ImageDraw) -> None:
         gd.ellipse((W // 2 - 140, H // 2 - 140, W // 2 + 140, H // 2 + 140), fill=glow_col)
@@ -785,7 +918,7 @@ def build_map_preview_diorama(theme: str, out_path: Path) -> None:
     draw.rectangle((1, 1, 318, 178), outline=rim_col, width=2)
     draw.rectangle((0, 0, 319, 179), outline=(9, 11, 16, 255), width=2)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    thumb.save(out_path, "PNG", optimize=True)
+    save_optimized_png(thumb, out_path)
 
 
 def process_sprites_1_4(sheet_path: Path) -> None:
@@ -898,12 +1031,197 @@ def process_void_tiles(sheet_path: Path) -> None:
     void_thumb.save(maps_dir / "void_preview.png", "PNG", optimize=True)
 
 
-def generate_foundry_and_nexus() -> None:
-    """Generate foundry & nexus 96x96 tiles and 320x180 map previews."""
-    build_foundry_tiles(size=96)
-    build_nexus_tiles(size=96)
+def generate_foundry_and_nexus(size: int = 128) -> None:
+    """Generate foundry & nexus HD tiles and 320x180 map previews."""
+    build_foundry_tiles(size=size)
+    build_nexus_tiles(size=size)
     build_map_preview_diorama("foundry", ASSETS_DIR / "maps" / "foundry_preview.png")
     build_map_preview_diorama("nexus", ASSETS_DIR / "maps" / "nexus_preview.png")
+
+
+def generate_pwa_icons() -> None:
+    """Render studio-grade 1024x1024 supersampled GXU Cyber-Brawl PWA icons (512 & 192)."""
+    icons_dir = ASSETS_DIR / "icons"
+    icons_dir.mkdir(parents=True, exist_ok=True)
+    S = 1024
+    cx, cy = S // 2, S // 2
+
+    # Base dark obsidian-navy gradient backdrop (full-bleed for maskable PWA icons)
+    yy, xx = np.mgrid[0:S, 0:S].astype(np.float32)
+    dist = np.sqrt(((xx - cx) / (S * 0.52)) ** 2 + ((yy - cy) / (S * 0.52)) ** 2)
+    bg = np.zeros((S, S, 4), dtype=np.float32)
+    bg[:, :, 0] = np.clip(14.0 + (1.0 - np.clip(dist, 0.0, 1.2)) * 18.0, 6.0, 42.0)
+    bg[:, :, 1] = np.clip(20.0 + (1.0 - np.clip(dist, 0.0, 1.2)) * 32.0, 10.0, 66.0)
+    bg[:, :, 2] = np.clip(36.0 + (1.0 - np.clip(dist, 0.0, 1.2)) * 56.0, 18.0, 108.0)
+    bg[:, :, 3] = 255.0
+    canvas = Image.fromarray(bg.astype(np.uint8), mode="RGBA")
+    # Draw translucent background circuit lines on an overlay and alpha-composite
+    grid_overlay = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    gd_bg = ImageDraw.Draw(grid_overlay)
+    for offset in (-260, -130, 130, 260):
+        gd_bg.line([(0, cy + offset), (S, cy + offset)], fill=(34, 211, 238, 28), width=3)
+        gd_bg.line([(cx + offset, 0), (cx + offset, S)], fill=(192, 132, 252, 24), width=3)
+    for k in range(-3, 4):
+        x0 = cx + k * 145 - 300
+        gd_bg.line([(x0, S), (x0 + 600, 0)], fill=(34, 211, 238, 16), width=14)
+    canvas = Image.alpha_composite(canvas, grid_overlay)
+
+    # Ambient radial neon aura behind emblem
+    def draw_bg_aura(gd: ImageDraw.ImageDraw) -> None:
+        gd.ellipse((cx - 340, cy - 340, cx + 340, cy + 340), fill=(34, 230, 255, 95))
+        gd.ellipse((cx - 250, cy - 270, cx + 290, cy + 270), fill=(192, 132, 252, 85))
+        gd.ellipse((cx - 290, cy - 120, cx + 290, cy + 310), fill=(255, 46, 189, 65))
+
+    canvas = _add_glow_layer(canvas, draw_bg_aura, blur=72.0, strength=0.95)
+    d = ImageDraw.Draw(canvas, "RGBA")
+
+    # Outer octagonal armored cyber-chassis badge (fits inside maskable 80% safe circle)
+    r_outer = 382
+    oct_pts = []
+    for k in range(8):
+        ang = math.pi / 8 + k * (math.pi / 4)
+        oct_pts.append((cx + math.cos(ang) * r_outer, cy + math.sin(ang) * r_outer))
+    d.polygon(oct_pts, fill=(10, 15, 28, 245), outline=(6, 9, 16, 255), width=18)
+
+    r_inner = 340
+    oct_inner = []
+    for k in range(8):
+        ang = math.pi / 8 + k * (math.pi / 4)
+        oct_inner.append((cx + math.cos(ang) * r_inner, cy + math.sin(ang) * r_inner))
+    d.polygon(oct_inner, fill=(15, 24, 44, 255), outline=(34, 230, 255, 190), width=7)
+
+    # Twin crossed cyberpunk energy blades / arena vectors behind core crystal
+    def draw_blades_glow(gd: ImageDraw.ImageDraw) -> None:
+        gd.line([(cx - 222, cy + 176), (cx + 222, cy - 176)], fill=(255, 46, 189, 230), width=36)
+        gd.line([(cx - 222, cy - 176), (cx + 222, cy + 176)], fill=(34, 230, 255, 230), width=36)
+
+    canvas = _add_glow_layer(canvas, draw_blades_glow, blur=26.0, strength=0.95)
+    d = ImageDraw.Draw(canvas, "RGBA")
+    # Sharp comic-ink energy blade bars
+    d.line([(cx - 224, cy + 178), (cx + 224, cy - 178)], fill=INK, width=44)
+    d.line([(cx - 218, cy + 173), (cx + 218, cy - 173)], fill=(255, 46, 189, 255), width=26)
+    d.line([(cx - 210, cy + 167), (cx + 210, cy - 167)], fill=(254, 205, 211, 255), width=9)
+
+    d.line([(cx - 224, cy - 178), (cx + 224, cy + 178)], fill=INK, width=44)
+    d.line([(cx - 218, cy - 173), (cx + 218, cy + 173)], fill=(34, 230, 255, 255), width=26)
+    d.line([(cx - 210, cy - 167), (cx + 210, cy + 167)], fill=(224, 242, 254, 255), width=9)
+
+    # Central glowing Energy Core Crystal (iconic Cyber-Brawl centerpiece)
+    top = (cx, cy - 262)
+    bot = (cx, cy + 262)
+    left = (cx - 186, cy)
+    right = (cx + 186, cy)
+    core_t = (cx, cy - 142)
+    core_b = (cx, cy + 142)
+    core_l = (cx - 98, cy)
+    core_r = (cx + 98, cy)
+
+    def draw_crystal_glow(gd: ImageDraw.ImageDraw) -> None:
+        gd.polygon([top, right, bot, left], fill=(34, 230, 255, 235))
+        gd.polygon([core_t, core_r, core_b, core_l], fill=(224, 242, 254, 255))
+
+    canvas = _add_glow_layer(canvas, draw_crystal_glow, blur=36.0, strength=0.95)
+    d = ImageDraw.Draw(canvas, "RGBA")
+
+    # Outer dark comic-ink silhouette of crystal
+    d.polygon([top, right, bot, left], fill=(20, 32, 62, 255), outline=INK, width=26)
+    # 4 crisp outer beveled facets (zero gaps, vibrant cyberpunk palette)
+    d.polygon([top, core_t, core_l, left], fill=(103, 232, 249, 255), outline=INK, width=12)
+    d.polygon([top, right, core_r, core_t], fill=(56, 189, 248, 255), outline=INK, width=12)
+    d.polygon([left, core_l, core_b, bot], fill=(14, 165, 233, 255), outline=INK, width=12)
+    d.polygon([right, bot, core_b, core_r], fill=(168, 85, 247, 255), outline=INK, width=12)
+    # Radiant inner prism facets
+    d.polygon([core_t, core_r, core_b, core_l], fill=(125, 211, 252, 255), outline=INK, width=12)
+    d.polygon([core_t, (cx, cy), core_l], fill=(224, 242, 254, 255))
+    d.polygon([core_t, core_r, (cx, cy)], fill=(165, 243, 252, 255))
+    d.polygon([core_l, (cx, cy), core_b], fill=(56, 189, 248, 255))
+    d.polygon([(cx, cy), core_r, core_b], fill=(192, 132, 252, 255))
+    d.polygon([(cx, cy - 72), (cx + 48, cy), (cx, cy + 72), (cx - 48, cy)], fill=(240, 253, 255, 255))
+
+    # Crisp neon rim highlights on octagon corners
+    def draw_rim_glow(gd: ImageDraw.ImageDraw) -> None:
+        gd.polygon(oct_pts, outline=(34, 230, 255, 220), width=14)
+
+    canvas = _add_glow_layer(canvas, draw_rim_glow, blur=16.0, strength=0.85)
+    d = ImageDraw.Draw(canvas, "RGBA")
+    d.polygon(oct_pts, outline=(103, 232, 249, 245), width=6)
+
+    # Save crisp 32-bit RGBA PNGs (still tiny ~35KB + ~12KB!)
+    icon_512 = canvas.resize((512, 512), Image.Resampling.LANCZOS)
+    icon_192 = canvas.resize((192, 192), Image.Resampling.LANCZOS)
+    save_optimized_png(icon_512, icons_dir / "pwa-512.png", quantize_colors=0)
+    save_optimized_png(icon_192, icons_dir / "pwa-192.png", quantize_colors=0)
+
+
+def upgrade_hd_assets(source_dir: Path | None = None) -> None:
+    """Upscale & despill sprites -> 256x256, tiles -> 128x128, optimize portraits/maps, build PWA icons."""
+    src_root = source_dir if source_dir is not None else ASSETS_DIR
+
+    # 1. Sprites: clean green fringe + comic-ink HD upscale -> 256x256 full-color RGBA
+    sprites_dir = ASSETS_DIR / "sprites"
+    for cls_id in CLASS_COLORS:
+        src_path = src_root / "sprites" / f"{cls_id}.png"
+        if not src_path.exists():
+            continue
+        im = Image.open(src_path).convert("RGBA")
+        cleaned = clean_green_fringe_rgba(im, protect_green=(cls_id == "medic"))
+        upscaled = comic_ink_hd_upscale(cleaned, (256, 256), sharpen_amount=0.52, sat_boost=1.07, seamless=False)
+        framed = trim_and_pad(upscaled, (256, 256), padding_ratio=0.045, bottom_align=True)
+        save_optimized_png(framed, sprites_dir / f"{cls_id}.png", quantize_colors=0)
+
+    # 2. Cavern, Void, and Energy Core tiles -> 128x128 full-color RGBA HD
+    tiles_dir = ASSETS_DIR / "tiles"
+    for biome in ("cavern", "void"):
+        for kind in ("floor", "wall", "crate", "bush", "core"):
+            src_path = src_root / "tiles" / f"{biome}_{kind}.png"
+            if not src_path.exists():
+                continue
+            im = Image.open(src_path).convert("RGBA")
+            is_floor = kind == "floor"
+            if is_floor and biome == "cavern":
+                arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+                th, tw, _ = arr.shape
+                shifted = np.roll(np.roll(arr, th // 2, axis=0), tw // 2, axis=1)
+                yy, xx = np.mgrid[0:th, 0:tw]
+                dx = np.minimum(xx, tw - 1 - xx)
+                dy = np.minimum(yy, th - 1 - yy)
+                w_orig = np.clip(np.minimum(dx, dy).astype(np.float32) / 14.0, 0.0, 1.0)
+                blended = w_orig[:, :, None] * arr + (1.0 - w_orig[:, :, None]) * shifted
+                im = Image.fromarray(np.clip(np.round(blended), 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
+            elif not is_floor:
+                im = clean_green_fringe_rgba(im, protect_green=(biome == "cavern" and kind == "bush"))
+            up = comic_ink_hd_upscale(
+                im,
+                (128, 128),
+                sharpen_amount=0.42 if is_floor else 0.58,
+                sat_boost=1.04 if is_floor else 1.09,
+                seamless=is_floor,
+            )
+            save_optimized_png(up, tiles_dir / f"{biome}_{kind}.png", quantize_colors=0)
+
+    ec_src = src_root / "tiles" / "energy_core.png"
+    if ec_src.exists():
+        ec = Image.open(ec_src).convert("RGBA")
+        ec_up = comic_ink_hd_upscale(ec, (128, 128), sharpen_amount=0.62, sat_boost=1.12, seamless=False)
+        save_optimized_png(ec_up, tiles_dir / "energy_core.png", quantize_colors=0)
+
+    # 3. Foundry & Nexus procedural 3x supersampled -> 128x128 HD + crisp dioramas (including Cavern!)
+    generate_foundry_and_nexus(size=128)
+    build_map_preview_diorama("cavern", ASSETS_DIR / "maps" / "cavern_preview.png")
+
+    # 4. Optimize opaque portraits & void map preview with smooth Floyd-Steinberg 256-color RGB
+    for cls_id in CLASS_COLORS:
+        p_src = src_root / "portraits" / f"{cls_id}.png"
+        if p_src.exists():
+            save_optimized_png(Image.open(p_src).convert("RGB"), ASSETS_DIR / "portraits" / f"{cls_id}.png", quantize_colors=256)
+
+    for map_name in ("void_preview.png",):
+        m_src = src_root / "maps" / map_name
+        if m_src.exists():
+            save_optimized_png(Image.open(m_src).convert("RGB"), ASSETS_DIR / "maps" / map_name, quantize_colors=256)
+
+    # 5. Generate crisp PWA icons
+    generate_pwa_icons()
 
 
 def main() -> None:
@@ -915,7 +1233,13 @@ def main() -> None:
     parser.add_argument("--tiles-void", type=Path, help="Path to 3x2 void tiles sheet")
     parser.add_argument("--portraits-only", action="store_true")
     parser.add_argument("--skip-procedural-maps", action="store_true")
+    parser.add_argument("--upgrade-hd", action="store_true", help="Upscale & optimize all assets to HD + PWA icons")
+    parser.add_argument("--source-dir", type=Path, default=None, help="Optional backup source dir for --upgrade-hd")
     args = parser.parse_args()
+
+    if args.upgrade_hd:
+        upgrade_hd_assets(source_dir=args.source_dir)
+        return
 
     extract_portraits_and_cavern_preview()
     if not args.portraits_only:
@@ -928,7 +1252,8 @@ def main() -> None:
         if args.tiles_void:
             process_void_tiles(args.tiles_void)
         if not args.skip_procedural_maps:
-            generate_foundry_and_nexus()
+            generate_foundry_and_nexus(size=128)
+        generate_pwa_icons()
 
 
 if __name__ == "__main__":

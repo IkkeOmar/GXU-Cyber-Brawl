@@ -1,11 +1,13 @@
 import { CLASS_ORDER, CLASSES } from '../data/classes';
-import { GADGETS_BY_CLASS } from '../data/gadgets';
+import { GADGETS, GADGETS_BY_CLASS } from '../data/gadgets';
 import {
   BLUE_SPAWNS,
   GRID_HEIGHT,
   GRID_WIDTH,
+  MAPS,
   RED_SPAWNS,
   TILE_SIZE,
+  tileToWorldCenter,
   WORLD_HEIGHT,
   WORLD_WIDTH,
 } from '../data/maps';
@@ -16,18 +18,23 @@ import {
   pickRandomJesterMode,
   triggerJesterCyberBox,
 } from '../entities/ClassAbilities';
-import { executeGadget } from '../entities/GadgetAbilities';
+import { executeGadget, hasActiveShield } from '../entities/GadgetAbilities';
 import type {
+  BrawlerMatchStats,
   BrawlerState,
   ClassId,
+  ControlZoneState,
   CrateRespawnEntry,
   DamagePopup,
   GadgetId,
+  HordeState,
   InputState,
   ISimulationEngine,
+  JumpPadState,
   KillFeedEntry,
   MatchConfig,
   MatchState,
+  OverchargeNodeState,
   ParticleShape,
   ParticleState,
   PopupKind,
@@ -35,8 +42,11 @@ import type {
   ProjectileState,
   SimulationEvent,
   SimulationSnapshot,
+  SupplyDropKind,
+  SupplyDropState,
   TeamId,
   TeamSize,
+  ZombieArchetype,
   ZoneState,
   ZoneType,
 } from '../types';
@@ -58,12 +68,64 @@ function normalizeAngleDiff(a: number, b: number): number {
   while (diff < -Math.PI) diff += Math.PI * 2;
   return diff;
 }
-const CORE_SPAWN_INTERVAL_SEC = 7.0;
+const CORE_SPAWN_INTERVAL_EARLY = 6.5;
+const CORE_SPAWN_INTERVAL_MID = 5.2;
+const CORE_SPAWN_INTERVAL_LATE = 4.2;
 const CORE_WIN_COUNT = 10;
 const CORE_COUNTDOWN_SEC = 15.0;
 const RESPAWN_DELAY_SEC = 4.0;
+const RESPAWN_DELAY_BOUNTY = 3.0;
+const RESPAWN_DELAY_HORDE = 7.0;
 const MATCH_DURATION_CORE_GRAB = 150;
 const MATCH_DURATION_BOUNTY = 120;
+const MATCH_DURATION_CONTROL = 150;
+const MATCH_DURATION_HORDE = 300;
+const INPUT_BUFFER_SEC = 0.14;
+const SPAWN_SHIELD_SEC = 2.0;
+const OVERCHARGE_DURATION_SEC = 8.0;
+const OVERCHARGE_DMG_MULT = 1.2;
+const OVERCHARGE_SPEED_MULT = 1.15;
+const OVERCHARGE_RELOAD_MULT = 1.25;
+const ASSIST_WINDOW_SEC = 6.0;
+const MULTIKILL_WINDOW_SEC = 4.5;
+const CONTROL_OVERTIME_MAX_SEC = 25.0;
+const HORDE_MAX_WAVES = 5;
+const HORDE_INTERMISSION_SEC = 3.5;
+
+interface InputBufferEntry {
+  attackTimer: number;
+  superTimer: number;
+  flashTimer: number;
+  gadgetTimer: number;
+  aimAngle: number;
+  aimX: number;
+  aimY: number;
+  autoAim: boolean;
+}
+
+function createInputBuffer(): InputBufferEntry {
+  return {
+    attackTimer: 0,
+    superTimer: 0,
+    flashTimer: 0,
+    gadgetTimer: 0,
+    aimAngle: 0,
+    aimX: 0,
+    aimY: 0,
+    autoAim: false,
+  };
+}
+
+function resetInputBuffer(buf: InputBufferEntry): void {
+  buf.attackTimer = 0;
+  buf.superTimer = 0;
+  buf.flashTimer = 0;
+  buf.gadgetTimer = 0;
+  buf.aimAngle = 0;
+  buf.aimX = 0;
+  buf.aimY = 0;
+  buf.autoAim = false;
+}
 
 const BOT_NAMES_BLUE = ['VALKYRIE', 'APEX-7', 'VORTEX'];
 const BOT_NAMES_RED = ['KRAKEN', 'PHANTOM', 'CIPHER'];
@@ -357,10 +419,22 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   private readonly superProjectileIds = new Set<string>();
   private readonly projectileGroupById = new Map<string, string>();
   private readonly barrageTargetDmg = new Map<string, number>();
+  private readonly inputBuffers = new Map<string, InputBufferEntry>();
+  private readonly recentDamagers = new Map<string, Map<string, number>>();
   private botInputs: Map<string, InputState> = new Map();
   /** The player's input for the current step (gadget firing needs it). */
   private pendingPlayerInput: InputState = NEUTRAL_INPUT;
   private idSeq = 1;
+  private tickParity = false;
+  private hitStopCooldown = 0;
+  private controlOvertimeTimer = 0;
+  private controlLastOwner: TeamId | null = null;
+  private controlBlueMilestone = 0;
+  private controlRedMilestone = 0;
+  private hordeSpawnQueue: ZombieArchetype[] = [];
+  private hordeSpawnTimer = 0;
+  private coreHyperSurgeEmitted = false;
+  private bossSlamTimer = 4.2;
   private snapshot: SimulationSnapshot;
 
   constructor() {
@@ -379,22 +453,29 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       blueCountdownTimer: 0,
       redCountdownTimer: 0,
       winCores: CORE_WIN_COUNT,
-      winBountyScore: 15,
+      winBountyScore: 25,
       mapId: 'cavern',
       grid: this.map.grid,
       crateHp: this.map.crateHp,
       crateRespawns: [],
-      coreSpawnTimer: CORE_SPAWN_INTERVAL_SEC,
+      coreSpawnTimer: CORE_SPAWN_INTERVAL_EARLY,
       brawlers: [],
       projectiles: this.projectilePool.active,
       zones: this.zonePool.active,
       cores: [],
+      jumpPads: [],
+      overchargeNodes: [],
+      controlZone: null,
+      horde: null,
       popups: this.popupPool.active,
       particles: this.particlePool.active,
       killFeed: [],
       winner: null,
       endReason: '',
       screenShake: 0,
+      hitStopTimer: 0,
+      mvpId: null,
+      matchStats: [],
     };
 
     this.map.onCrateDestroyed((col, row) => {
@@ -426,6 +507,10 @@ export class Simulation implements ISimulationEngine, AbilityContext {
 
   public get brawlers(): BrawlerState[] {
     return this.state.brawlers;
+  }
+
+  public get zones(): readonly ZoneState[] {
+    return this.zonePool.active;
   }
 
   public setBotInputs(inputs: Map<string, InputState>): void {
@@ -466,8 +551,20 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.superProjectileIds.clear();
     this.projectileGroupById.clear();
     this.barrageTargetDmg.clear();
+    this.inputBuffers.clear();
+    this.recentDamagers.clear();
     this.botInputs = new Map();
     this.events.length = 0;
+    this.tickParity = false;
+    this.hitStopCooldown = 0;
+    this.controlOvertimeTimer = 0;
+    this.controlLastOwner = null;
+    this.controlBlueMilestone = 0;
+    this.controlRedMilestone = 0;
+    this.hordeSpawnQueue.length = 0;
+    this.hordeSpawnTimer = 0;
+    this.coreHyperSurgeEmitted = false;
+    this.bossSlamTimer = 4.2;
 
     this.state.phase = 'countdown';
     this.state.elapsed = 0;
@@ -475,24 +572,40 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.state.matchTimeRemaining =
       config.mode === 'core_grab'
         ? MATCH_DURATION_CORE_GRAB
-        : MATCH_DURATION_BOUNTY;
+        : config.mode === 'bounty'
+          ? MATCH_DURATION_BOUNTY
+          : config.mode === 'control'
+            ? MATCH_DURATION_CONTROL
+            : MATCH_DURATION_HORDE;
     this.state.blueScore = 0;
     this.state.redScore = 0;
     this.state.blueCountdownTimer = 0;
     this.state.redCountdownTimer = 0;
     this.state.winCores = CORE_WIN_COUNT;
     this.state.winBountyScore =
-      config.teamSize === 1 ? 7 : config.teamSize === 2 ? 12 : 15;
-    this.state.coreSpawnTimer = 2.0;
+      config.teamSize === 1 ? 12 : config.teamSize === 2 ? 20 : 25;
+    this.state.coreSpawnTimer = 1.5;
     this.state.brawlers = [];
     this.state.cores = [];
+    this.state.jumpPads = [];
+    this.state.overchargeNodes = [];
+    this.state.controlZone = null;
+    this.state.horde = null;
     this.state.killFeed = [];
     this.state.crateRespawns = [];
     this.state.winner = null;
     this.state.endReason = '';
     this.state.screenShake = 0;
+    this.state.hitStopTimer = 0;
+    this.state.mvpId = null;
+    this.state.matchStats = [];
 
+    this.initMapMechanics(config);
     this.spawnTeams(config);
+    this.initMatchStats();
+    if (config.mode === 'horde') {
+      this.initHordeMode(config);
+    }
     this.spatialGrid.rebuild(this.state.brawlers);
     this.map.updateStealth(this.state.brawlers, this.spatialGrid);
     this.syncSnapshot();
@@ -508,15 +621,347 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.superProjectileIds.clear();
     this.projectileGroupById.clear();
     this.barrageTargetDmg.clear();
+    this.inputBuffers.clear();
+    this.recentDamagers.clear();
+    this.hordeSpawnQueue.length = 0;
     this.state.brawlers = [];
     this.state.cores = [];
+    this.state.jumpPads = [];
+    this.state.overchargeNodes = [];
+    this.state.controlZone = null;
+    this.state.horde = null;
     this.state.killFeed = [];
     this.state.crateRespawns = [];
     this.state.phase = 'lobby';
     this.state.winner = null;
     this.state.endReason = '';
     this.state.screenShake = 0;
+    this.state.hitStopTimer = 0;
+    this.state.mvpId = null;
+    this.state.matchStats = [];
     this.syncSnapshot();
+  }
+
+  private initMapMechanics(config: MatchConfig): void {
+    const mapDef = MAPS[config.mapId];
+
+    // Jump Pads
+    const padDefs = mapDef.jumpPads ?? [];
+    for (let i = 0; i < padDefs.length; i++) {
+      const def = padDefs[i];
+      const from = tileToWorldCenter(def.tile.x, def.tile.y);
+      const to = tileToWorldCenter(def.targetTile.x, def.targetTile.y);
+      const pad: JumpPadState = {
+        id: def.id,
+        x: from.x,
+        y: from.y,
+        targetX: to.x,
+        targetY: to.y,
+        radius: 0.72 * TILE_SIZE,
+        airDuration: def.airDuration ?? 0.56,
+        cooldown: 0,
+        maxCooldown: def.cooldownSec ?? 4.0,
+        angle: Math.atan2(to.y - from.y, to.x - from.x),
+        triggerPulse: 0,
+      };
+      this.state.jumpPads.push(pad);
+    }
+
+    // Overcharge Nodes
+    const nodeDefs = mapDef.overchargeNodes ?? [];
+    for (let i = 0; i < nodeDefs.length; i++) {
+      const def = nodeDefs[i];
+      const pos = tileToWorldCenter(def.tile.x, def.tile.y);
+      const respawnDuration = def.respawnSec ?? 25.0;
+      const node: OverchargeNodeState = {
+        id: def.id,
+        x: pos.x,
+        y: pos.y,
+        radius: 0.76 * TILE_SIZE,
+        active: false,
+        respawnTimer: def.initialDelaySec ?? 15.0,
+        respawnDuration,
+        pulsePhase: i * 1.3,
+      };
+      this.state.overchargeNodes.push(node);
+    }
+
+    // Control Zone (KOTH mode, with safe fallback to central core position)
+    if (config.mode === 'control') {
+      const czDef = mapDef.controlZone;
+      const center = czDef
+        ? tileToWorldCenter(czDef.centerTile.x, czDef.centerTile.y)
+        : this.map.getCentralCoreWorldPos();
+      const radius = (czDef?.radiusTiles ?? 3.2) * TILE_SIZE;
+      const cz: ControlZoneState = {
+        x: center.x,
+        y: center.y,
+        radius,
+        blueProgress: 0,
+        redProgress: 0,
+        controllingTeam: null,
+        contested: false,
+        overtime: false,
+        blueCount: 0,
+        redCount: 0,
+      };
+      this.state.controlZone = cz;
+    }
+  }
+
+  private initMatchStats(): void {
+    this.state.matchStats.length = 0;
+    for (let i = 0; i < this.state.brawlers.length; i++) {
+      const b = this.state.brawlers[i];
+      if (b.isZombie) continue;
+      const stat: BrawlerMatchStats = {
+        id: b.id,
+        name: b.name,
+        team: b.team,
+        classId: b.classId,
+        gadgetId: b.gadgetId,
+        isPlayer: b.isPlayer,
+        kills: 0,
+        deaths: 0,
+        assists: 0,
+        damageDealt: 0,
+        healingDone: 0,
+        objectiveScore: 0,
+        mvpScore: 0,
+        isMvp: false,
+      };
+      this.state.matchStats.push(stat);
+    }
+  }
+
+  private refreshMatchStats(): void {
+    const stats = this.state.matchStats;
+    const winner = this.state.winner;
+    let bestScore = -Infinity;
+    let bestIdx = -1;
+
+    for (let i = 0; i < stats.length; i++) {
+      const st = stats[i];
+      const b = this.brawlerById.get(st.id);
+      if (!b) continue;
+      st.kills = b.kills;
+      st.deaths = b.deaths;
+      st.assists = b.assists;
+      st.damageDealt = Math.round(b.damageDealt);
+      st.healingDone = Math.round(b.healingDone);
+      st.objectiveScore = Math.round(b.objectiveScore);
+      const teamBonus = winner && winner !== 'draw' && b.team === winner ? 100 : 0;
+      st.mvpScore = Math.round(
+        st.kills * 120 +
+          st.assists * 50 -
+          st.deaths * 30 +
+          st.damageDealt * 0.025 +
+          st.healingDone * 0.03 +
+          st.objectiveScore * 2.0 +
+          teamBonus
+      );
+      st.isMvp = false;
+      if (st.mvpScore > bestScore) {
+        bestScore = st.mvpScore;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx >= 0) {
+      stats[bestIdx].isMvp = true;
+      this.state.mvpId = stats[bestIdx].id;
+    } else {
+      this.state.mvpId = null;
+    }
+  }
+
+  private initHordeMode(config: MatchConfig): void {
+    const horde: HordeState = {
+      wave: 1,
+      maxWaves: HORDE_MAX_WAVES,
+      zombiesRemaining: 0,
+      totalWaveZombies: 0,
+      intermissionTimer: 0,
+      bossActive: false,
+      bossName: '',
+      bossHp: 0,
+      bossMaxHp: 0,
+      bossEnraged: false,
+      score: 0,
+      supplyDrops: [],
+    };
+    this.state.horde = horde;
+    this.state.redScore = 1;
+    this.prepareHordeWave(1, config);
+  }
+
+  private prepareHordeWave(wave: number, config: MatchConfig): void {
+    const horde = this.state.horde;
+    if (!horde) return;
+
+    this.hordeSpawnQueue.length = 0;
+    const teamScale =
+      config.teamSize === 1 ? 0.65 : config.teamSize === 2 ? 0.85 : 1.0;
+
+    let runners = 0;
+    let spitters = 0;
+    let brutes = 0;
+    let hasBoss = false;
+
+    switch (wave) {
+      case 1:
+        runners = Math.max(3, Math.round(4 * teamScale));
+        spitters = Math.max(1, Math.round(2 * teamScale));
+        break;
+      case 2:
+        runners = Math.max(3, Math.round(5 * teamScale));
+        spitters = Math.max(2, Math.round(3 * teamScale));
+        brutes = 1;
+        break;
+      case 3:
+        runners = Math.max(3, Math.round(5 * teamScale));
+        spitters = Math.max(2, Math.round(3 * teamScale));
+        brutes = 1;
+        hasBoss = true;
+        break;
+      case 4:
+        runners = Math.max(4, Math.round(6 * teamScale));
+        spitters = Math.max(2, Math.round(4 * teamScale));
+        brutes = Math.max(1, Math.round(2 * teamScale));
+        break;
+      default:
+        runners = Math.max(4, Math.round(6 * teamScale));
+        spitters = Math.max(3, Math.round(4 * teamScale));
+        brutes = Math.max(2, Math.round(2 * teamScale));
+        hasBoss = true;
+        break;
+    }
+
+    // Interleave archetypes so waves feel dynamic
+    const maxLen = Math.max(runners, spitters, brutes);
+    for (let i = 0; i < maxLen; i++) {
+      if (i < runners) this.hordeSpawnQueue.push('runner');
+      if (i < spitters) this.hordeSpawnQueue.push('spitter');
+      if (i < brutes) this.hordeSpawnQueue.push('brute');
+    }
+    if (hasBoss) {
+      this.hordeSpawnQueue.push('boss');
+    }
+
+    horde.wave = wave;
+    horde.totalWaveZombies = this.hordeSpawnQueue.length;
+    horde.zombiesRemaining = this.hordeSpawnQueue.length;
+    horde.intermissionTimer = 0;
+    horde.bossActive = false;
+    horde.bossName = '';
+    horde.bossHp = 0;
+    horde.bossMaxHp = 0;
+    horde.bossEnraged = false;
+    this.state.redScore = wave;
+    this.hordeSpawnTimer = 0.35;
+    this.bossSlamTimer = 3.8;
+
+    // Spawn the opening wave pack immediately so the arena has live zombies at wave start
+    const initialPack = Math.min(this.hordeSpawnQueue.length, 4 + config.teamSize * 2);
+    for (let i = 0; i < initialPack; i++) {
+      const nextArch = this.hordeSpawnQueue.shift()!;
+      this.spawnZombie(nextArch, wave);
+    }
+  }
+
+  private spawnZombie(archetype: ZombieArchetype, wave: number): void {
+    const config = this.state.config;
+    const diffScale =
+      config.difficulty === 'easy'
+        ? 0.78
+        : config.difficulty === 'hard'
+          ? 1.25
+          : 1.0;
+    const teamScale =
+      config.teamSize === 1 ? 0.68 : config.teamSize === 2 ? 0.86 : 1.0;
+    const waveScale = 1 + (wave - 1) * 0.12;
+
+    const spawnIdx = Math.floor(Math.random() * RED_SPAWNS.length);
+    const tile = RED_SPAWNS[spawnIdx];
+    const jitterX = (Math.random() - 0.5) * 28;
+    const jitterY = Math.random() * 20;
+    const sx = Math.max(TILE_SIZE, Math.min(WORLD_WIDTH - TILE_SIZE, tile.x * TILE_SIZE + TILE_SIZE * 0.5 + jitterX));
+    const sy = Math.max(TILE_SIZE, Math.min(WORLD_HEIGHT - TILE_SIZE, tile.y * TILE_SIZE + TILE_SIZE * 0.5 + jitterY));
+
+    let classId: ClassId = 'assassin';
+    let gadgetId: GadgetId = 'assassin_dashfrenzy';
+    let name = 'CYBER-RUNNER';
+    let hp = Math.round(1100 * diffScale * waveScale);
+    let radius = BRAWLER_RADIUS * 0.9;
+
+    if (archetype === 'spitter') {
+      classId = 'medic';
+      gadgetId = 'medic_redgun';
+      name = 'TOXIC SPITTER';
+      hp = Math.round(1300 * diffScale * waveScale);
+      radius = BRAWLER_RADIUS;
+    } else if (archetype === 'brute') {
+      classId = 'mech';
+      gadgetId = 'mech_taunt';
+      name = 'CORRUPTED BRUTE';
+      hp = Math.round(2750 * diffScale * waveScale);
+      radius = BRAWLER_RADIUS * 1.08;
+    } else if (archetype === 'boss') {
+      classId = 'mech';
+      gadgetId = 'mech_taunt';
+      name = wave >= HORDE_MAX_WAVES ? 'OMEGA ABOMINATION' : 'APEX CORRUPTED MECH';
+      const baseBossHp = wave >= HORDE_MAX_WAVES ? 7600 : 5400;
+      hp = Math.round(baseBossHp * teamScale * diffScale);
+      // Keep physics collision diameter (<48px tile) passable through corridors while rendered at 1.55x scale
+      radius = BRAWLER_RADIUS * 1.14;
+    }
+
+    const id = this.nextEntityId(`zombie_${archetype}`);
+    const z = this.createBrawler(
+      id,
+      name,
+      'red',
+      classId,
+      false,
+      sx,
+      sy,
+      Math.PI / 2,
+      gadgetId
+    );
+    z.hp = hp;
+    z.maxHp = hp;
+    z.radius = radius;
+    z.isZombie = true;
+    z.zombieArchetype = archetype;
+    z.spawnShieldTimer = 0.8;
+    z.spawnProtectTimer = 0.8;
+    // Prevent zombie gadgets from confusing AI or bursting unfairly except boss/brute
+    z.gadget.cooldown = archetype === 'boss' ? 4 : archetype === 'brute' ? 6 : 999;
+
+    this.state.brawlers.push(z);
+    this.brawlerById.set(id, z);
+    this.spawnIndexById.set(id, spawnIdx);
+    this.inputBuffers.set(id, createInputBuffer());
+    this.recentDamagers.set(id, new Map());
+
+    this.spawnParticles(sx, sy, archetype === 'boss' ? 28 : 10, '#22f59a', 'ring', 180, archetype === 'boss' ? 14 : 7, 0.4);
+
+    if (archetype === 'boss' && this.state.horde) {
+      this.state.horde.bossActive = true;
+      this.state.horde.bossName = name;
+      this.state.horde.bossHp = hp;
+      this.state.horde.bossMaxHp = hp;
+      this.addScreenShake(0.45);
+      this.emitEvent({
+        type: 'bossSpawn',
+        x: sx,
+        y: sy,
+        classId: 'mech',
+        team: 'red',
+        label: name,
+        brawlerId: id,
+      });
+    }
   }
 
   private spawnTeams(config: MatchConfig): void {
@@ -559,6 +1004,11 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       this.state.brawlers.push(blueBrawler);
       this.brawlerById.set(blueId, blueBrawler);
       this.spawnIndexById.set(blueId, spawnIdx);
+      this.inputBuffers.set(blueId, createInputBuffer());
+      this.recentDamagers.set(blueId, new Map());
+
+      // In PvE Horde mode, Red enemies are spawned by wave logic instead of normal brawlers.
+      if (config.mode === 'horde') continue;
 
       const redTile = RED_SPAWNS[spawnIdx];
       const redId = `red_${i}`;
@@ -577,6 +1027,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       this.state.brawlers.push(redBrawler);
       this.brawlerById.set(redId, redBrawler);
       this.spawnIndexById.set(redId, spawnIdx);
+      this.inputBuffers.set(redId, createInputBuffer());
+      this.recentDamagers.set(redId, new Map());
     }
   }
 
@@ -666,6 +1118,16 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       coresHeld: 0,
       kills: 0,
       deaths: 0,
+      assists: 0,
+      damageDealt: 0,
+      healingDone: 0,
+      objectiveScore: 0,
+      killStreak: 0,
+      multiKillCount: 0,
+      multiKillTimer: 0,
+      bountyValue: 2,
+      isZombie: false,
+      zombieArchetype: null,
       jesterCycle: 0,
       jesterMode: pickRandomJesterMode(),
       jesterBoxState: {
@@ -677,10 +1139,20 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         y,
       },
       jesterBoxTelegraph: '',
-      spawnProtectTimer: 5.0,
+      spawnProtectTimer: SPAWN_SHIELD_SEC,
+      spawnShieldTimer: SPAWN_SHIELD_SEC,
+      overchargeTimer: 0,
+      jumpAirTimer: 0,
+      jumpDuration: 0,
+      jumpStartX: x,
+      jumpStartY: y,
+      jumpTargetX: x,
+      jumpTargetY: y,
       visibleToEnemy: true,
       inBush: false,
       attackAnimAngle: aimAngle,
+      attackAnimTimer: 0,
+      hitFlashTimer: 0,
       superAnimTimer: 0,
       outOfCombatTimer: 0,
       isRegenerating: false,
@@ -707,11 +1179,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       dashTimer: 0,
       dashVx: 0,
       dashVy: 0,
-      attackAnimTimer: 0,
-      hitFlashTimer: 0,
       revealedTimer: 0,
       lastDamagedBy: null,
-      damageDealt: 0,
     };
   }
 
@@ -725,12 +1194,13 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       this.botInputs = botInputs;
     }
 
-    const stepDt = Math.max(0, Math.min(dt, 1 / 30));
+    const stepDt = Number.isFinite(dt) ? Math.max(0, Math.min(dt, 1 / 30)) : FIXED_DT;
     this.pendingPlayerInput = playerInput;
     if (this.state.phase === 'lobby' || this.state.phase === 'gameover') {
       this.updatePopups(stepDt);
       this.updateParticles(stepDt);
       this.state.screenShake = Math.max(0, this.state.screenShake - stepDt * 2.5);
+      this.state.hitStopTimer = 0;
       this.syncSnapshot();
       return this.events;
     }
@@ -755,9 +1225,35 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       if (this.state.countdownTimer <= 0) {
         this.state.phase = 'playing';
         this.emitEvent({ type: 'countdown', value: 0 });
+        if (this.state.config.mode === 'horde' && this.state.horde) {
+          this.emitEvent({
+            type: 'waveStart',
+            value: this.state.horde.wave,
+            label: `WAVE ${this.state.horde.wave}`,
+          });
+        }
       }
       this.syncSnapshot();
       return this.events;
+    }
+
+    // ALWAYS capture input edges into per-brawler buffers (even during hit-stop!)
+    // so rapid clicks/taps are never dropped.
+    this.captureInputBuffers(playerInput, stepDt, this.state.hitStopTimer > 0);
+
+    // Micro hit-stop: freeze combat physics briefly for heavy impact feel without dropping inputs.
+    if (this.state.hitStopTimer > 0) {
+      this.state.hitStopTimer = Math.max(0, this.state.hitStopTimer - stepDt);
+      this.updatePopups(stepDt * 0.25);
+      this.updateParticles(stepDt * 0.25);
+      // Still evaluate immediate win/wipe conditions so game-ending kills finish without delay
+      this.updateMatchRules(0);
+      this.syncSnapshot();
+      return this.events;
+    }
+
+    if (this.hitStopCooldown > 0) {
+      this.hitStopCooldown = Math.max(0, this.hitStopCooldown - stepDt);
     }
 
     // Active 'playing' phase
@@ -769,25 +1265,43 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     // Rebuild spatial grid before processing actions
     this.spatialGrid.rebuild(this.state.brawlers);
 
-    // Update brawlers (movement, timers, inputs, abilities, respawns)
-    for (let i = 0; i < this.state.brawlers.length; i++) {
-      const b = this.state.brawlers[i];
-      const input = b.isPlayer
-        ? playerInput
-        : this.botInputs.get(b.id) ?? NEUTRAL_INPUT;
-      this.updateBrawler(b, input, stepDt);
+    // Alternate iteration order each tick to eliminate Blue vs Red first-mover asymmetry
+    this.tickParity = !this.tickParity;
+    const count = this.state.brawlers.length;
+    if (this.tickParity) {
+      for (let i = 0; i < count; i++) {
+        const b = this.state.brawlers[i];
+        const input = b.isPlayer
+          ? playerInput
+          : this.botInputs.get(b.id) ?? NEUTRAL_INPUT;
+        this.updateBrawler(b, input, stepDt);
+      }
+    } else {
+      for (let i = count - 1; i >= 0; i--) {
+        const b = this.state.brawlers[i];
+        const input = b.isPlayer
+          ? playerInput
+          : this.botInputs.get(b.id) ?? NEUTRAL_INPUT;
+        this.updateBrawler(b, input, stepDt);
+      }
     }
 
     // Gadget cooldowns / active effects
     this.updateGadgets(stepDt);
 
-    // Re-sync spatial grid after brawler movement before projectiles & stealth
+    // Re-sync spatial grid after brawler movement before projectiles, pads & stealth
     this.spatialGrid.rebuild(this.state.brawlers);
 
-    // Update projectiles, zones, cores, crate respawns, status DoTs & regen, popups, particles
+    // Arena mechanics: Jump Pads & Overcharge Nodes
+    this.updateJumpPads(stepDt);
+    this.updateOverchargeNodes(stepDt);
+
+    // Update projectiles, zones, cores, control zone, horde waves, crate respawns, status DoTs & regen
     this.updateProjectiles(stepDt);
     this.updateZones(stepDt);
     this.updateCores(stepDt);
+    this.updateControlZone(stepDt);
+    this.updateHorde(stepDt);
     this.updateCrateRespawns(stepDt);
     this.updateStatusAndRegen(stepDt);
     this.updatePopups(stepDt);
@@ -798,14 +1312,63 @@ export class Simulation implements ISimulationEngine, AbilityContext {
 
     // Update game mode scoring & win conditions
     this.updateMatchRules(stepDt);
+    this.refreshMatchStats();
 
     this.syncSnapshot();
     return this.events;
   }
 
+  private captureInputBuffers(
+    playerInput: InputState,
+    dt: number,
+    inHitStop: boolean
+  ): void {
+    const brawlers = this.state.brawlers;
+    for (let i = 0; i < brawlers.length; i++) {
+      const b = brawlers[i];
+      let buf = this.inputBuffers.get(b.id);
+      if (!buf) {
+        buf = createInputBuffer();
+        this.inputBuffers.set(b.id, buf);
+      }
+      if (!b.alive) {
+        resetInputBuffer(buf);
+        continue;
+      }
+
+      if (!inHitStop) {
+        if (buf.attackTimer > 0) buf.attackTimer = Math.max(0, buf.attackTimer - dt);
+        if (buf.superTimer > 0) buf.superTimer = Math.max(0, buf.superTimer - dt);
+        if (buf.flashTimer > 0) buf.flashTimer = Math.max(0, buf.flashTimer - dt);
+        if (buf.gadgetTimer > 0) buf.gadgetTimer = Math.max(0, buf.gadgetTimer - dt);
+      }
+
+      const input = b.isPlayer
+        ? playerInput
+        : this.botInputs.get(b.id) ?? NEUTRAL_INPUT;
+
+      const anyEdge =
+        input.attackJustPressed ||
+        input.superJustPressed ||
+        input.flashJustPressed ||
+        input.gadgetJustPressed;
+
+      if (anyEdge) {
+        buf.aimAngle = Number.isFinite(input.aimAngle) ? input.aimAngle : b.aimAngle;
+        buf.aimX = Number.isFinite(input.aimX) ? input.aimX : 0;
+        buf.aimY = Number.isFinite(input.aimY) ? input.aimY : 0;
+        buf.autoAim = input.autoAim;
+        if (input.attackJustPressed) buf.attackTimer = INPUT_BUFFER_SEC;
+        if (input.superJustPressed) buf.superTimer = INPUT_BUFFER_SEC;
+        if (input.flashJustPressed) buf.flashTimer = INPUT_BUFFER_SEC;
+        if (input.gadgetJustPressed) buf.gadgetTimer = INPUT_BUFFER_SEC;
+      }
+    }
+  }
+
   /**
    * Ticks gadget cooldowns and active effects for every brawler, and fires
-   * the gadget when the player (or a bot) requests it.
+   * the gadget when the player (or a bot) requests it (with input buffering).
    */
   private updateGadgets(dt: number): void {
     const brawlers = this.state.brawlers;
@@ -821,8 +1384,31 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         if (g.activeTimer === 0) {
           g.active = false;
           if (b.gadgetId === 'mech_damagebank') {
-            // Bank expired with un-released damage: drop it.
+            // Auto-discharge any remaining banked damage on expiry so players/bots never lose it.
+            if (b.alive && g.charge > 0) {
+              const stored = Math.round(Math.min(3500, g.charge));
+              const angle = Number.isFinite(b.aimAngle) ? b.aimAngle : 0;
+              this.spawnProjectile({
+                ownerId: b.id,
+                team: b.team,
+                classId: b.classId,
+                kind: 'damage_bank_bolt',
+                x: b.x + Math.cos(angle) * 20,
+                y: b.y + Math.sin(angle) * 20,
+                vx: Math.cos(angle) * 900,
+                vy: Math.sin(angle) * 900,
+                angle,
+                radius: 20,
+                damage: Math.max(300, stored),
+                speed: 900,
+                maxRange: 9 * TILE_SIZE,
+                flightDuration: (9 * TILE_SIZE) / 900,
+                colorHex: GADGETS.mech_damagebank.colorHex,
+              });
+              this.spawnPopup(b.x, b.y, `RELEASE ${stored}`, stored, 'status', GADGETS.mech_damagebank.colorHex);
+            }
             g.charge = 0;
+            g.cooldown = GADGETS.mech_damagebank.cooldownSec;
           }
           if (b.gadgetId === 'jester_twinchaos') {
             g.charges = 0;
@@ -830,20 +1416,26 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         }
       }
 
-      // Sniper mines recharge one at a time; 15s per mine, 3s between plants.
+      // Sniper mines recharge one at a time (15s per mine); planting delay uses g.cooldown (3s).
       if (b.gadgetId === 'hunter_mines') {
-        if (g.chargeRegen > 0) {
-          g.chargeRegen = Math.max(0, g.chargeRegen - dt);
-        }
-        if (g.charges < 3 && g.chargeRegen === 0) {
-          g.charges += 1;
-          g.chargeRegen = 15;
+        if (g.charges < 3) {
+          if (g.chargeRegen <= 0) {
+            g.chargeRegen = 15;
+          } else {
+            g.chargeRegen = Math.max(0, g.chargeRegen - dt);
+            if (g.chargeRegen === 0) {
+              g.charges += 1;
+              g.chargeRegen = g.charges < 3 ? 15 : 0;
+            }
+          }
+        } else {
+          g.chargeRegen = 0;
         }
       }
 
-      // Aegis Bulwark regenerates 500 HP/s while the shield is up.
+      // Aegis Bulwark regenerates 680 HP/s while the shield is up.
       if (b.gadgetId === 'mech_bulwark' && g.active && b.alive) {
-        g.charge2 += 500 * dt;
+        g.charge2 += 680 * dt;
         if (g.charge2 >= 1) {
           const whole = Math.floor(g.charge2);
           g.charge2 -= whole;
@@ -851,15 +1443,65 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         }
       }
 
-      // Fire the gadget when requested.
+      // Fire the gadget when requested (live or buffered).
+      const buf = this.inputBuffers.get(b.id);
       const input = b.isPlayer
         ? this.pendingPlayerInput
         : this.botInputs.get(b.id);
-      if (!input || !input.gadgetJustPressed) continue;
-      if (!b.alive || b.stunTimer > 0) continue;
+      const wantsGadget =
+        (input !== undefined && input.gadgetJustPressed) ||
+        (buf !== undefined && buf.gadgetTimer > 0);
+      if (!wantsGadget || !input) continue;
+      if (!b.alive || b.stunTimer > 0 || b.jumpAirTimer > 0) continue;
 
       const angle = this.resolveCastAngle(b, input);
-      executeGadget(this, b, input, angle);
+      if (executeGadget(this, b, input, angle)) {
+        if (buf) buf.gadgetTimer = 0;
+        // Firing an offensive/active gadget breaks Spawn Shield early
+        if (b.spawnShieldTimer > 0) {
+          b.spawnShieldTimer = 0;
+          b.spawnProtectTimer = 0;
+        }
+      }
+    }
+  }
+
+  private moveWithWallSlide(
+    b: BrawlerState,
+    dx: number,
+    dy: number,
+    radius: number
+  ): void {
+    const targetX = b.x + dx;
+    const targetY = b.y + dy;
+    const direct = this.map.resolveCircleMovement(targetX, targetY, radius);
+    const desiredDist = Math.hypot(dx, dy);
+    const movedDist = Math.hypot(direct.x - b.x, direct.y - b.y);
+
+    if (desiredDist < 0.05 || movedDist >= desiredDist * 0.6) {
+      b.x = direct.x;
+      b.y = direct.y;
+      return;
+    }
+
+    // Smooth wall-sliding: resolve axes sequentially and assist gently around tile corners
+    const xFirst = this.map.resolveCircleMovement(b.x + dx, b.y, radius);
+    const xy = this.map.resolveCircleMovement(xFirst.x, xFirst.y + dy, radius);
+    const xyMoved = Math.hypot(xy.x - b.x, xy.y - b.y);
+
+    const yFirst = this.map.resolveCircleMovement(b.x, b.y + dy, radius);
+    const yx = this.map.resolveCircleMovement(yFirst.x + dx, yFirst.y, radius);
+    const yxMoved = Math.hypot(yx.x - b.x, yx.y - b.y);
+
+    if (xyMoved >= yxMoved && xyMoved > movedDist) {
+      b.x = xy.x;
+      b.y = xy.y;
+    } else if (yxMoved > movedDist) {
+      b.x = yx.x;
+      b.y = yx.y;
+    } else {
+      b.x = direct.x;
+      b.y = direct.y;
     }
   }
 
@@ -869,6 +1511,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     dt: number
   ): void {
     if (!b.alive) {
+      if (b.isZombie) return;
       b.respawnTimer -= dt;
       if (b.respawnTimer <= 0) {
         this.respawnBrawler(b);
@@ -877,20 +1520,31 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     }
 
     const def = CLASSES[b.classId];
+    const radius = b.radius ?? BRAWLER_RADIUS;
+    const buf = this.inputBuffers.get(b.id);
 
     // Tick status & helper timers
     b.flashCooldown = Math.max(0, b.flashCooldown - dt);
     b.fireCooldown = Math.max(0, b.fireCooldown - dt);
-    b.spawnProtectTimer = Math.max(0, b.spawnProtectTimer - dt);
+    const nextShield = Math.max(0, Math.min(b.spawnShieldTimer, b.spawnProtectTimer) - dt);
+    b.spawnShieldTimer = nextShield;
+    b.spawnProtectTimer = nextShield;
+    b.overchargeTimer = Math.max(0, b.overchargeTimer - dt);
     b.shieldTimer = Math.max(0, b.shieldTimer - dt);
     if (b.shieldTimer <= 0) b.shieldHp = 0;
     b.speedBuffTimer = Math.max(0, b.speedBuffTimer - dt);
     b.invisTimer = Math.max(0, b.invisTimer - dt);
     b.stunTimer = Math.max(0, b.stunTimer - dt);
-    b.attackAnimTimer = Math.max(0, (b.attackAnimTimer ?? 0) - dt);
+    b.attackAnimTimer = Math.max(0, b.attackAnimTimer - dt);
     b.superAnimTimer = Math.max(0, b.superAnimTimer - dt);
-    b.hitFlashTimer = Math.max(0, (b.hitFlashTimer ?? 0) - dt);
+    b.hitFlashTimer = Math.max(0, b.hitFlashTimer - dt);
     b.revealedTimer = Math.max(0, (b.revealedTimer ?? 0) - dt);
+    if (b.multiKillTimer > 0) {
+      b.multiKillTimer = Math.max(0, b.multiKillTimer - dt);
+      if (b.multiKillTimer === 0) {
+        b.multiKillCount = 0;
+      }
+    }
     if (b.jesterBoxState.active) {
       b.jesterBoxState.telegraphTimer = Math.max(
         0,
@@ -898,13 +1552,41 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       );
     }
 
-    // Ammo reload (individual slot bar tracked continuously on 0..3 float)
+    // Ammo reload (Overcharge +25% reload speed, Adrenaline +25% reload speed)
+    let reloadMult = 1.0;
+    if (b.overchargeTimer > 0) reloadMult *= OVERCHARGE_RELOAD_MULT;
+    if (b.gadgetId === 'brawler_adrenaline' && b.gadget.active) reloadMult *= 1.25;
     if (b.ammo < b.maxAmmo) {
-      b.ammo = Math.min(b.maxAmmo, b.ammo + dt / def.reloadSec);
+      b.ammo = Math.min(b.maxAmmo, b.ammo + (dt * reloadMult) / def.reloadSec);
       const frac = b.ammo - Math.floor(b.ammo);
-      b.reloadTimer = b.ammo < b.maxAmmo ? (1 - frac) * def.reloadSec : 0;
+      b.reloadTimer = b.ammo < b.maxAmmo ? ((1 - frac) * def.reloadSec) / reloadMult : 0;
     } else {
       b.reloadTimer = 0;
+    }
+
+    // Jump Pad parabolic airborne arc (flies over walls, invulnerable to ground zones)
+    if (b.jumpAirTimer > 0) {
+      b.jumpAirTimer = Math.max(0, b.jumpAirTimer - dt);
+      const dur = Math.max(0.05, b.jumpDuration);
+      const t = Math.min(1, 1 - b.jumpAirTimer / dur);
+      b.x = b.jumpStartX + (b.jumpTargetX - b.jumpStartX) * t;
+      b.y = b.jumpStartY + (b.jumpTargetY - b.jumpStartY) * t;
+      b.vx = (b.jumpTargetX - b.jumpStartX) / dur;
+      b.vy = (b.jumpTargetY - b.jumpStartY) / dur;
+      b.dashTimer = 0;
+
+      if (b.jumpAirTimer <= 0) {
+        const landed = this.map.resolveCircleMovement(b.jumpTargetX, b.jumpTargetY, radius);
+        b.x = landed.x;
+        b.y = landed.y;
+        b.vx = 0;
+        b.vy = 0;
+        // Landing dust & shockwave ring
+        this.spawnParticles(b.x, b.y, 14, '#22e6ff', 'ring', 190, 9, 0.34);
+        this.spawnParticles(b.x, b.y, 10, '#e2e8f0', 'circle', 130, 6, 0.3);
+        this.addScreenShake(0.14);
+      }
+      return;
     }
 
     // Stunned brawlers cannot act or move voluntarily
@@ -912,7 +1594,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       b.vx = 0;
       b.vy = 0;
       b.dashTimer = 0;
-      const resolved = this.map.resolveCircleMovement(b.x, b.y, b.radius ?? BRAWLER_RADIUS);
+      const resolved = this.map.resolveCircleMovement(b.x, b.y, radius);
       b.x = resolved.x;
       b.y = resolved.y;
       return;
@@ -921,29 +1603,41 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     // Dash override (Neon Assassin Dual-Dagger Dash / Shadow Strike)
     if ((b.dashTimer ?? 0) > 0) {
       b.dashTimer = Math.max(0, (b.dashTimer ?? 0) - dt);
-      b.vx = b.dashVx ?? 0;
-      b.vy = b.dashVy ?? 0;
-      const resolved = this.map.resolveCircleMovement(
-        b.x + b.vx * dt,
-        b.y + b.vy * dt,
-        b.radius ?? BRAWLER_RADIUS
-      );
-      b.x = resolved.x;
-      b.y = resolved.y;
+      b.vx = Number.isFinite(b.dashVx) ? b.dashVx! : 0;
+      b.vy = Number.isFinite(b.dashVy) ? b.dashVy! : 0;
+      this.moveWithWallSlide(b, b.vx * dt, b.vy * dt, radius);
       return;
     }
 
-    // Normal movement
-    let moveX = input.moveX;
-    let moveY = input.moveY;
+    // Normal movement (guarded against NaN inputs)
+    let moveX = Number.isFinite(input.moveX) ? input.moveX : 0;
+    let moveY = Number.isFinite(input.moveY) ? input.moveY : 0;
     const moveMag = Math.hypot(moveX, moveY);
     if (moveMag > 1) {
       moveX /= moveMag;
       moveY /= moveMag;
     }
 
-    // Compute speed modifiers (Whirlwind/Jester +30% speed, Glitcher zone slow)
-    let speedMult = b.speedBuffTimer > 0 ? 1.3 : 1.0;
+    // Compute speed modifiers (Adrenaline +40%, SpeedBuff +30%, Overcharge +15%, Zombie archetypes, Zone slow)
+    let speedMult = 1.0;
+    if (b.gadgetId === 'brawler_adrenaline' && b.gadget.active) {
+      speedMult = 1.4;
+    } else if (b.speedBuffTimer > 0) {
+      speedMult = 1.3;
+    }
+    if (b.overchargeTimer > 0) {
+      speedMult *= OVERCHARGE_SPEED_MULT;
+    }
+    if (b.isZombie) {
+      if (b.zombieArchetype === 'runner') speedMult *= 1.08;
+      else if (b.zombieArchetype === 'spitter') speedMult *= 0.92;
+      else if (b.zombieArchetype === 'brute') speedMult *= 0.86;
+      else if (b.zombieArchetype === 'boss') {
+        // Boss <50% HP frenzy phase (+22% speed)
+        const enraged = b.hp < b.maxHp * 0.5;
+        speedMult *= enraged ? 1.12 : 0.92;
+      }
+    }
     const slowPenalty = this.getZoneSlowAt(b);
     speedMult *= 1 - slowPenalty;
 
@@ -952,32 +1646,24 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     b.vy = moveY * speed;
 
     if (moveMag > 0.01) {
-      const resolved = this.map.resolveCircleMovement(
-        b.x + b.vx * dt,
-        b.y + b.vy * dt,
-        b.radius ?? BRAWLER_RADIUS
-      );
-      b.x = resolved.x;
-      b.y = resolved.y;
+      this.moveWithWallSlide(b, b.vx * dt, b.vy * dt, radius);
     } else {
-      const resolved = this.map.resolveCircleMovement(
-        b.x,
-        b.y,
-        b.radius ?? BRAWLER_RADIUS
-      );
+      const resolved = this.map.resolveCircleMovement(b.x, b.y, radius);
       b.x = resolved.x;
       b.y = resolved.y;
     }
 
     // Update aim angle when actively aiming
-    if (input.isAiming) {
+    if (input.isAiming && Number.isFinite(input.aimAngle)) {
       b.aimAngle = input.aimAngle;
     } else if (moveMag > 0.25 && !b.isPlayer) {
       b.aimAngle = Math.atan2(moveY, moveX);
     }
 
-    // Universal Flash (Space / Shift, 16s cooldown, 3.5-tile blink)
-    if (input.flashJustPressed && b.flashCooldown <= 0) {
+    // Universal Flash (buffered 140ms, Space / Shift, 3.5-tile blink)
+    const wantsFlash = input.flashJustPressed || (buf !== undefined && buf.flashTimer > 0);
+    if (wantsFlash && b.flashCooldown <= 0 && !b.isZombie) {
+      if (buf) buf.flashTimer = 0;
       const flashAngle =
         moveMag > 0.15 ? Math.atan2(moveY, moveX) : b.aimAngle;
       const dest = this.map.flashBlink(
@@ -985,7 +1671,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         b.y,
         flashAngle,
         FLASH_RANGE_TILES,
-        b.radius ?? BRAWLER_RADIUS
+        radius
       );
       this.spawnParticles(b.x, b.y, 10, '#22e6ff', 'ring', 160, 7, 0.28);
       b.x = dest.x;
@@ -998,33 +1684,42 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         y: b.y,
         classId: b.classId,
         team: b.team,
+        brawlerId: b.id,
       });
     }
 
-    // Super trigger
-    if (input.superJustPressed && b.superCharge >= 1.0) {
+    // Super trigger (buffered 140ms)
+    const wantsSuper = input.superJustPressed || (buf !== undefined && buf.superTimer > 0);
+    if (wantsSuper && b.superCharge >= 1.0) {
+      if (buf) buf.superTimer = 0;
       const castAngle = this.resolveCastAngle(b, input);
       b.superCharge = 0;
       b.outOfCombatTimer = 0;
       b.isRegenerating = false;
+      if (b.spawnShieldTimer > 0) {
+        b.spawnShieldTimer = 0;
+        b.spawnProtectTimer = 0;
+      }
       executeSuperAbility(this, b, input, castAngle);
       return;
     }
 
-    // Auto-Attack trigger
+    // Auto-Attack trigger (buffered 140ms)
     // Damage Bank locks out auto-attacks while it is banking.
     const banking = b.gadgetId === 'mech_damagebank' && b.gadget.active;
+    const wantsAttack = input.attackJustPressed || (buf !== undefined && buf.attackTimer > 0);
     if (
-      input.attackJustPressed &&
+      wantsAttack &&
       b.ammo >= 1.0 &&
       b.fireCooldown <= 0 &&
       !banking
     ) {
+      if (buf) buf.attackTimer = 0;
       const castAngle = this.resolveCastAngle(b, input);
       const ammoSlotBefore = Math.floor(b.ammo);
       b.ammo = Math.max(0, b.ammo - 1.0);
       const frac = b.ammo - Math.floor(b.ammo);
-      b.reloadTimer = (1 - frac) * def.reloadSec;
+      b.reloadTimer = ((1 - frac) * def.reloadSec) / reloadMult;
       // Adrenal Surge: +30% attack speed while active.
       const adrenaline =
         b.gadgetId === 'brawler_adrenaline' && b.gadget.active ? 0.7 : 1;
@@ -1036,6 +1731,10 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       );
       b.outOfCombatTimer = 0;
       b.isRegenerating = false;
+      if (b.spawnShieldTimer > 0) {
+        b.spawnShieldTimer = 0;
+        b.spawnProtectTimer = 0;
+      }
       executeAutoAttack(this, b, input, castAngle, ammoSlotBefore);
 
       // Twin Chaos: the next 3 attacks fire a bonus shot at 60% damage.
@@ -1057,9 +1756,9 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     angle: number
   ): void {
     const def = CLASSES[caster.classId];
-    const speed = 700;
-    const range = 5.0 * TILE_SIZE;
-    const spread = [-0.2, 0, 0.2];
+    const speed = 740;
+    const range = 5.4 * TILE_SIZE;
+    const spread = [-0.22, 0, 0.22];
     for (let i = 0; i < spread.length; i++) {
       const a = angle + spread[i];
       ctx.spawnProjectile({
@@ -1072,12 +1771,12 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         vx: Math.cos(a) * speed,
         vy: Math.sin(a) * speed,
         angle: a,
-        radius: 7,
-        damage: Math.round(def.baseDmg * 0.6),
+        radius: 8,
+        damage: Math.round(def.baseDmg * 0.72),
         speed,
         maxRange: range,
-        falloffExp: 2.2,
-        minDamageRatio: 0.15,
+        falloffExp: 1.6,
+        minDamageRatio: 0.3,
         colorHex: def.accentHex,
       });
     }
@@ -1152,8 +1851,20 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     b.ammo = b.maxAmmo;
     b.reloadTimer = 0;
     b.fireCooldown = 0;
-    b.spawnProtectTimer = 5.0;
+    b.spawnShieldTimer = SPAWN_SHIELD_SEC;
+    b.spawnProtectTimer = SPAWN_SHIELD_SEC;
+    b.overchargeTimer = 0;
+    b.jumpAirTimer = 0;
+    b.jumpDuration = 0;
+    b.jumpStartX = sx;
+    b.jumpStartY = sy;
+    b.jumpTargetX = sx;
+    b.jumpTargetY = sy;
+    b.bountyValue = 2;
     b.jesterMode = pickRandomJesterMode();
+    b.jesterBoxState.active = false;
+    b.jesterBoxState.telegraphTimer = 0;
+    b.jesterBoxTelegraph = '';
     b.shieldTimer = 0;
     b.shieldHp = 0;
     b.speedBuffTimer = 0;
@@ -1175,10 +1886,417 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     b.poisonSourceId = null;
     b.hitFlashTimer = 0;
     b.revealedTimer = 0;
+    b.gadget.active = false;
+    b.gadget.activeTimer = 0;
+    b.gadget.charge = 0;
+    b.gadget.charge2 = 0;
     b.alive = true;
     b.respawnTimer = 0;
     b.coresHeld = 0;
+    const damagers = this.recentDamagers.get(b.id);
+    if (damagers) damagers.clear();
     this.spawnParticles(b.x, b.y, 12, CLASSES[b.classId].colorHex, 'ring', 140, 8, 0.35);
+  }
+
+  private updateJumpPads(dt: number): void {
+    const pads = this.state.jumpPads;
+    if (pads.length === 0) return;
+
+    for (let i = 0; i < pads.length; i++) {
+      const pad = pads[i];
+      if (pad.cooldown > 0) {
+        pad.cooldown = Math.max(0, pad.cooldown - dt);
+      }
+      if (pad.triggerPulse > 0) {
+        pad.triggerPulse = Math.max(0, pad.triggerPulse - dt * 2.5);
+      }
+      if (pad.cooldown > 0) continue;
+
+      const nearby = this.spatialGrid.queryRadius(pad.x, pad.y, pad.radius, false);
+      let launcher: BrawlerState | null = null;
+      let bestDistSq = pad.radius * pad.radius;
+      for (let j = 0; j < nearby.length; j++) {
+        const b = nearby[j];
+        if (!b.alive || b.jumpAirTimer > 0 || b.stunTimer > 0) continue;
+        // Boss zombies are too heavy for Jump Pads
+        if (b.zombieArchetype === 'boss') continue;
+        const dx = b.x - pad.x;
+        const dy = b.y - pad.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq <= bestDistSq) {
+          bestDistSq = dSq;
+          launcher = b;
+        }
+      }
+
+      if (launcher) {
+        launcher.jumpAirTimer = pad.airDuration;
+        launcher.jumpDuration = pad.airDuration;
+        launcher.jumpStartX = launcher.x;
+        launcher.jumpStartY = launcher.y;
+        launcher.jumpTargetX = pad.targetX;
+        launcher.jumpTargetY = pad.targetY;
+        launcher.dashTimer = 0;
+        launcher.aimAngle = pad.angle;
+        pad.cooldown = pad.maxCooldown;
+        pad.triggerPulse = 1.0;
+
+        this.spawnParticles(pad.x, pad.y, 16, '#22e6ff', 'ring', 210, 9, 0.35);
+        this.spawnPopup(pad.x, pad.y - 20, 'LAUNCH!', 0, 'status', '#22e6ff');
+        this.emitEvent({
+          type: 'jumpPad',
+          x: pad.x,
+          y: pad.y,
+          classId: launcher.classId,
+          team: launcher.team,
+          brawlerId: launcher.id,
+        });
+      }
+    }
+  }
+
+  private updateOverchargeNodes(dt: number): void {
+    const nodes = this.state.overchargeNodes;
+    if (nodes.length === 0) return;
+
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      node.pulsePhase += dt * 4.0;
+
+      if (!node.active) {
+        node.respawnTimer = Math.max(0, node.respawnTimer - dt);
+        if (node.respawnTimer <= 0) {
+          node.active = true;
+          this.spawnParticles(node.x, node.y, 14, '#fde047', 'ring', 170, 9, 0.38);
+        }
+        continue;
+      }
+
+      const pickupR = node.radius + BRAWLER_RADIUS * 0.6;
+      const nearby = this.spatialGrid.queryRadius(node.x, node.y, pickupR, false);
+      let picker: BrawlerState | null = null;
+      let bestDistSq = pickupR * pickupR;
+      for (let j = 0; j < nearby.length; j++) {
+        const b = nearby[j];
+        if (!b.alive || b.jumpAirTimer > 0 || b.isZombie) continue;
+        const dx = b.x - node.x;
+        const dy = b.y - node.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq <= bestDistSq) {
+          bestDistSq = dSq;
+          picker = b;
+        }
+      }
+
+      if (picker) {
+        picker.overchargeTimer = OVERCHARGE_DURATION_SEC;
+        picker.objectiveScore += 15;
+        node.active = false;
+        node.respawnTimer = node.respawnDuration;
+
+        this.spawnPopup(picker.x, picker.y - 28, 'OVERCHARGE!', 0, 'status', '#fde047');
+        this.spawnParticles(node.x, node.y, 20, '#fde047', 'spark', 220, 8, 0.42);
+        this.addScreenShake(0.18);
+        this.emitEvent({
+          type: 'overcharge',
+          x: node.x,
+          y: node.y,
+          classId: picker.classId,
+          team: picker.team,
+          label: 'OVERCHARGE',
+          brawlerId: picker.id,
+        });
+      }
+    }
+  }
+
+  private updateControlZone(dt: number): void {
+    const cz = this.state.controlZone;
+    if (!cz || this.state.config.mode !== 'control') return;
+
+    let blueCount = 0;
+    let redCount = 0;
+    const rSq = cz.radius * cz.radius;
+    const brawlers = this.state.brawlers;
+
+    for (let i = 0; i < brawlers.length; i++) {
+      const b = brawlers[i];
+      if (!b.alive || b.jumpAirTimer > 0) continue;
+      const dx = b.x - cz.x;
+      const dy = b.y - cz.y;
+      if (dx * dx + dy * dy <= rSq) {
+        if (b.team === 'blue') blueCount++;
+        else redCount++;
+      }
+    }
+
+    cz.blueCount = blueCount;
+    cz.redCount = redCount;
+    cz.contested = blueCount > 0 && redCount > 0;
+
+    const prevOwner = this.controlLastOwner;
+
+    if (blueCount > 0 && redCount === 0) {
+      cz.controllingTeam = 'blue';
+      const allyMult = blueCount >= 3 ? 1.6 : blueCount === 2 ? 1.35 : 1.0;
+      const rate = (100 / 30) * allyMult; // 30s solo, faster with 2+ allies
+      cz.blueProgress = Math.min(100, cz.blueProgress + rate * dt);
+
+      for (let i = 0; i < brawlers.length; i++) {
+        const b = brawlers[i];
+        if (!b.alive || b.team !== 'blue' || b.jumpAirTimer > 0) continue;
+        const dx = b.x - cz.x;
+        const dy = b.y - cz.y;
+        if (dx * dx + dy * dy <= rSq) {
+          b.objectiveScore += dt * 10;
+        }
+      }
+
+      if (prevOwner !== 'blue') {
+        this.controlLastOwner = 'blue';
+        this.emitEvent({ type: 'controlCapture', x: cz.x, y: cz.y, team: 'blue', value: Math.floor(cz.blueProgress) });
+      }
+      const milestone = Math.floor(cz.blueProgress / 25) * 25;
+      if (milestone > this.controlBlueMilestone && milestone > 0) {
+        this.controlBlueMilestone = milestone;
+        this.emitEvent({ type: 'controlCapture', x: cz.x, y: cz.y, team: 'blue', value: milestone });
+      }
+    } else if (redCount > 0 && blueCount === 0) {
+      cz.controllingTeam = 'red';
+      const allyMult = redCount >= 3 ? 1.6 : redCount === 2 ? 1.35 : 1.0;
+      const rate = (100 / 30) * allyMult;
+      cz.redProgress = Math.min(100, cz.redProgress + rate * dt);
+
+      for (let i = 0; i < brawlers.length; i++) {
+        const b = brawlers[i];
+        if (!b.alive || b.team !== 'red' || b.jumpAirTimer > 0) continue;
+        const dx = b.x - cz.x;
+        const dy = b.y - cz.y;
+        if (dx * dx + dy * dy <= rSq) {
+          b.objectiveScore += dt * 10;
+        }
+      }
+
+      if (prevOwner !== 'red') {
+        this.controlLastOwner = 'red';
+        this.emitEvent({ type: 'controlCapture', x: cz.x, y: cz.y, team: 'red', value: Math.floor(cz.redProgress) });
+      }
+      const milestone = Math.floor(cz.redProgress / 25) * 25;
+      if (milestone > this.controlRedMilestone && milestone > 0) {
+        this.controlRedMilestone = milestone;
+        this.emitEvent({ type: 'controlCapture', x: cz.x, y: cz.y, team: 'red', value: milestone });
+      }
+    } else {
+      cz.controllingTeam = null;
+    }
+
+    // Overtime at 99% when losing team contests, or at 0:00 while contested / trailing team capturing
+    const nearWinContested =
+      cz.contested && (cz.blueProgress >= 99 || cz.redProgress >= 99);
+    const timeUpOvertime =
+      this.state.matchTimeRemaining <= 0 &&
+      (cz.contested ||
+        (cz.controllingTeam === 'blue' && cz.blueProgress < cz.redProgress) ||
+        (cz.controllingTeam === 'red' && cz.redProgress < cz.blueProgress));
+
+    if (nearWinContested || timeUpOvertime) {
+      cz.overtime = true;
+      this.controlOvertimeTimer += dt;
+      if (cz.contested) {
+        if (cz.blueProgress >= 99.5) cz.blueProgress = 99.5;
+        if (cz.redProgress >= 99.5) cz.redProgress = 99.5;
+      }
+    } else {
+      cz.overtime = false;
+      this.controlOvertimeTimer = 0;
+    }
+
+    this.state.blueScore = Math.floor(cz.blueProgress);
+    this.state.redScore = Math.floor(cz.redProgress);
+  }
+
+  private updateHorde(dt: number): void {
+    const horde = this.state.horde;
+    if (!horde || this.state.config.mode !== 'horde') return;
+
+    // Safely prune dead zombies outside the brawler update loop
+    const brawlers = this.state.brawlers;
+    for (let i = brawlers.length - 1; i >= 0; i--) {
+      const b = brawlers[i];
+      if (b.isZombie && !b.alive) {
+        brawlers.splice(i, 1);
+        this.brawlerById.delete(b.id);
+        this.spawnIndexById.delete(b.id);
+        this.inputBuffers.delete(b.id);
+        this.recentDamagers.delete(b.id);
+      }
+    }
+
+    // Intermission between waves
+    if (horde.intermissionTimer > 0) {
+      horde.intermissionTimer = Math.max(0, horde.intermissionTimer - dt);
+      if (horde.intermissionTimer <= 0) {
+        const nextWave = horde.wave + 1;
+        this.prepareHordeWave(nextWave, this.state.config);
+        this.emitEvent({
+          type: 'waveStart',
+          value: nextWave,
+          label: `WAVE ${nextWave}`,
+        });
+      }
+      return;
+    }
+
+    // Count live zombies & update boss HP telemetry
+    let liveZombies = 0;
+    let boss: BrawlerState | null = null;
+    for (let i = 0; i < brawlers.length; i++) {
+      const b = brawlers[i];
+      if (!b.isZombie || !b.alive) continue;
+      liveZombies++;
+      if (b.zombieArchetype === 'boss') {
+        boss = b;
+      }
+    }
+
+    if (boss) {
+      const enraged = boss.hp < boss.maxHp * 0.5;
+      horde.bossActive = true;
+      horde.bossHp = Math.max(0, Math.round(boss.hp));
+      horde.bossMaxHp = boss.maxHp;
+      horde.bossEnraged = enraged;
+
+      // Telegraphed Boss Shockwave Slam (faster during <50% HP frenzy)
+      if (boss.stunTimer <= 0 && boss.jumpAirTimer <= 0) {
+        this.bossSlamTimer -= dt;
+        if (this.bossSlamTimer <= 0) {
+          this.bossSlamTimer = enraged ? 3.8 : 5.2;
+          const slamRadius = (horde.wave >= HORDE_MAX_WAVES ? 3.4 : 2.9) * TILE_SIZE;
+          this.spawnZone({
+            ownerId: boss.id,
+            team: 'red',
+            type: 'boss_slam_telegraph',
+            x: boss.x,
+            y: boss.y,
+            radius: slamRadius,
+            duration: enraged ? 0.72 : 0.85,
+            tickInterval: 2.0,
+            damagePerTick: enraged ? 720 : 560,
+            colorHex: enraged ? '#ff2ebd' : '#f43f5e',
+            telegraphLabel: enraged ? 'FRENZY SLAM' : 'BOSS SLAM',
+          });
+          this.spawnParticles(boss.x, boss.y, 12, '#ff2ebd', 'ring', 160, 9, 0.35);
+        }
+      }
+    } else {
+      horde.bossActive = false;
+      horde.bossHp = 0;
+      horde.bossEnraged = false;
+    }
+
+    // Update & collect Zombie Supply Drops (Nano-Medkit / Overcharge)
+    const drops = horde.supplyDrops;
+    const pickupR = BRAWLER_RADIUS + 18;
+    const pickupRSq = pickupR * pickupR;
+    for (let i = drops.length - 1; i >= 0; i--) {
+      const d = drops[i];
+      if (!d.active) {
+        drops.splice(i, 1);
+        continue;
+      }
+      d.bobPhase += dt * 4.5;
+      d.ttl -= dt;
+      if (d.ttl <= 0) {
+        drops.splice(i, 1);
+        continue;
+      }
+      const near = this.spatialGrid.queryRadius(d.x, d.y, pickupR, false);
+      let picker: BrawlerState | null = null;
+      let bestDistSq = pickupRSq;
+      for (let j = 0; j < near.length; j++) {
+        const b = near[j];
+        if (!b.alive || b.team !== 'blue' || b.jumpAirTimer > 0) continue;
+        const dx = b.x - d.x;
+        const dy = b.y - d.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq <= bestDistSq) {
+          bestDistSq = dSq;
+          picker = b;
+        }
+      }
+      if (picker) {
+        d.active = false;
+        drops.splice(i, 1);
+        if (d.kind === 'medkit') {
+          const healAmt = Math.round(picker.maxHp * 0.38);
+          this.applyHeal(picker, healAmt, picker, false);
+          this.spawnPopup(picker.x, picker.y - 26, `NANO MEDKIT +${healAmt}`, healAmt, 'heal', '#22f59a');
+          this.spawnParticles(d.x, d.y, 14, '#22f59a', 'circle', 160, 7, 0.35);
+        } else {
+          picker.overchargeTimer = OVERCHARGE_DURATION_SEC;
+          this.spawnPopup(picker.x, picker.y - 26, 'OVERCHARGE!', 0, 'status', '#fde047');
+          this.spawnParticles(d.x, d.y, 16, '#fde047', 'spark', 190, 7, 0.38);
+        }
+        picker.objectiveScore += 15;
+        this.emitEvent({
+          type: 'supplyPickup',
+          x: d.x,
+          y: d.y,
+          team: picker.team,
+          classId: picker.classId,
+          label: d.kind === 'medkit' ? 'MEDKIT' : 'OVERCHARGE',
+          brawlerId: picker.id,
+        });
+      }
+    }
+
+    // Trickle spawn remaining queued zombies smoothly with higher on-screen cap so waves don't stall
+    const maxConcurrent = 6 + this.state.config.teamSize * 3;
+    if (this.hordeSpawnQueue.length > 0 && liveZombies < maxConcurrent) {
+      this.hordeSpawnTimer -= dt;
+      if (this.hordeSpawnTimer <= 0) {
+        const nextArch = this.hordeSpawnQueue.shift()!;
+        this.spawnZombie(nextArch, horde.wave);
+        liveZombies++;
+        this.hordeSpawnTimer = nextArch === 'boss' ? 0.5 : 0.25;
+      }
+    }
+
+    horde.zombiesRemaining = liveZombies + this.hordeSpawnQueue.length;
+    this.state.blueScore = horde.score;
+    this.state.redScore = horde.wave;
+
+    // Check wave completion
+    if (horde.zombiesRemaining <= 0) {
+      if (horde.wave >= horde.maxWaves) {
+        this.finishMatch('blue', `Cleared all ${horde.maxWaves} Cyber-Zombie Waves!`);
+        return;
+      }
+
+      // Wave cleared! Intermission: revive downed Blue allies, heal +45% HP, refresh Overcharge Nodes
+      horde.intermissionTimer = HORDE_INTERMISSION_SEC;
+      this.emitEvent({
+        type: 'waveClear',
+        value: horde.wave,
+        label: `WAVE ${horde.wave} CLEARED`,
+      });
+
+      for (let i = 0; i < brawlers.length; i++) {
+        const b = brawlers[i];
+        if (b.team !== 'blue') continue;
+        if (!b.alive) {
+          this.respawnBrawler(b);
+        } else {
+          const healAmt = Math.round(b.maxHp * 0.45);
+          this.applyHeal(b, healAmt, b, false);
+        }
+      }
+      for (let i = 0; i < this.state.overchargeNodes.length; i++) {
+        const node = this.state.overchargeNodes[i];
+        node.active = true;
+        node.respawnTimer = 0;
+      }
+    }
   }
 
   private updateProjectiles(dt: number): void {
@@ -1244,13 +2362,29 @@ export class Simulation implements ISimulationEngine, AbilityContext {
 
       const owner = this.brawlerById.get(p.ownerId);
 
-      // Mirror Shot: the card flies out, then returns to its owner and
-      // strikes again on the way back.
+      // Mirror Shot: the card flies out (dealing full damage), then returns to its owner
+      // and strikes again at 65% damage on the way back.
       if (p.kind === 'mirror_card') {
         const half = p.flightDuration * 0.5;
+        const prevElapsed = p.elapsed - dt;
         if (p.elapsed < half) {
-          // Outbound: normal flight.
+          // Outbound leg: hit enemies and bounce early on solid wall
+          this.checkProjectileHits(p, owner);
+          const wallHit = this.map.raycastSegment(p.prevX, p.prevY, p.x, p.y, false, 6);
+          if (wallHit.hit) {
+            if (wallHit.tile === 2) {
+              this.damageCrateAt(wallHit.col, wallHit.row, p.damage);
+            }
+            p.x = wallHit.x;
+            p.y = wallHit.y;
+            p.elapsed = half;
+            p.hitIds.length = 0;
+          }
         } else {
+          if (prevElapsed < half) {
+            // Clear hit list once at turnaround so the card can strike again returning
+            p.hitIds.length = 0;
+          }
           // Inbound: steer back toward the owner.
           if (owner && owner.alive) {
             const dx = owner.x - p.x;
@@ -1265,12 +2399,13 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           if (owner) {
             const hitR = p.radius + BRAWLER_RADIUS;
             const near = this.spatialGrid.queryRadius(p.x, p.y, hitR + 6);
-            for (const t of near) {
-              if (!t.alive || t.team === p.team) continue;
+            for (let j = 0; j < near.length; j++) {
+              const t = near[j];
+              if (!t.alive || t.team === p.team || t.jumpAirTimer > 0) continue;
               if (p.hitIds.includes(t.id)) continue;
               if (Math.hypot(t.x - p.x, t.y - p.y) > hitR) continue;
               p.hitIds.push(t.id);
-              this.applyDamage(t, Math.round(p.damage * 0.6), owner, false);
+              this.applyDamage(t, Math.round(p.damage * 0.65), owner, false);
               this.spawnParticles(t.x, t.y, 6, p.colorHex, 'spark', 150, 5, 0.22);
             }
           }
@@ -1301,7 +2436,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         continue;
       }
 
-      // Destructible crate destruction for Laser Pierce
+      // Destructible crate destruction for Laser Pierce & Wave Breaker
       if (p.destroysCrates) {
         this.destroyCratesInRadius(p.x, p.y, p.radius + 8);
       }
@@ -1318,22 +2453,32 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         );
         if (wallHit.hit) {
           if (wallHit.tile === 2) {
-            let crateDmg = p.damage;
-            if (p.falloffExp && p.falloffExp > 0) {
-              const ratio = Math.min(1, p.traveled / Math.max(1, p.maxRange));
-              const mult = Math.max(
-                p.minDamageRatio ?? 0.15,
-                Math.exp(-p.falloffExp * ratio)
-              );
-              crateDmg = Math.round(p.damage * mult);
+            if (p.destroysCrates) {
+              this.destroyCratesInRadius(wallHit.x, wallHit.y, p.radius + 14);
+            } else {
+              let crateDmg = p.damage;
+              if (p.falloffExp && p.falloffExp > 0) {
+                const ratio = Math.min(1, p.traveled / Math.max(1, p.maxRange));
+                const mult = Math.max(
+                  p.minDamageRatio ?? 0.15,
+                  Math.exp(-p.falloffExp * ratio)
+                );
+                crateDmg = Math.round(p.damage * mult);
+              }
+              this.damageCrateAt(wallHit.col, wallHit.row, crateDmg);
+              this.spawnParticles(wallHit.x, wallHit.y, 6, p.colorHex, 'spark', 140, 5, 0.2);
+              p.alive = false;
+              this.cleanupProjectileMeta(p.id);
+              this.projectilePool.releaseAt(i);
+              continue;
             }
-            this.damageCrateAt(wallHit.col, wallHit.row, crateDmg);
+          } else {
+            this.spawnParticles(wallHit.x, wallHit.y, 6, p.colorHex, 'spark', 140, 5, 0.2);
+            p.alive = false;
+            this.cleanupProjectileMeta(p.id);
+            this.projectilePool.releaseAt(i);
+            continue;
           }
-          this.spawnParticles(wallHit.x, wallHit.y, 6, p.colorHex, 'spark', 140, 5, 0.2);
-          p.alive = false;
-          this.cleanupProjectileMeta(p.id);
-          this.projectilePool.releaseAt(i);
-          continue;
         }
       }
 
@@ -1378,10 +2523,14 @@ export class Simulation implements ISimulationEngine, AbilityContext {
 
     for (let j = 0; j < candidates.length; j++) {
       const target = candidates[j];
-      if (!target.alive) continue;
+      if (!target.alive || target.jumpAirTimer > 0) continue;
       if (p.hitIds.includes(target.id)) continue;
 
-      const hitR = p.radius + (target.radius ?? BRAWLER_RADIUS);
+      // Forgiving asymmetric hurtbox: incoming enemy shots use a ~7% tighter body radius
+      // for crisp clutch dodges, while ally heals keep full radius.
+      const baseRadius = target.radius ?? BRAWLER_RADIUS;
+      const hurtboxScale = target.team !== p.team ? 0.93 : 1.0;
+      const hitR = p.radius + baseRadius * hurtboxScale;
       const distSq = distanceToSegmentSq(
         target.x,
         target.y,
@@ -1421,19 +2570,24 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       p.hitIds.push(target.id);
       if (owner) {
         // Grapple Hook: pull the target in and lock them down. A target
-        // with an active shield cannot be hooked.
+        // with an active shield (or Bulwark) cannot be hooked.
         if (p.kind === 'grapple_hook') {
-          if (target.shieldTimer > 0 && target.shieldHp > 0) {
-            this.spawnPopup(target.x, target.y, 'HOOKED?', 0, 'shield', '#93c5fd');
+          if (hasActiveShield(target)) {
+            this.spawnPopup(target.x, target.y, 'BLOCKED', 0, 'shield', '#93c5fd');
             this.spawnParticles(target.x, target.y, 8, '#93c5fd', 'spark', 170, 6, 0.28);
             p.alive = false;
             return;
           }
-          const pullDist = Math.hypot(target.x - owner.x, target.y - owner.y);
-          this.pullToward(target, owner.x, owner.y, pullDist);
-          target.stunTimer = Math.max(target.stunTimer, 0.5);
-          target.attackAnimTimer = 0;
-          this.spawnPopup(target.x, target.y, 'HOOKED', 0, 'status', '#22e6ff');
+          if (p.damage > 0) {
+            this.applyDamage(target, p.damage, owner, false);
+          }
+          if (target.alive && target.spawnShieldTimer <= 0) {
+            const pullDist = Math.max(0, Math.hypot(target.x - owner.x, target.y - owner.y) - 36);
+            this.pullToward(target, owner.x, owner.y, pullDist);
+            target.stunTimer = Math.max(target.stunTimer, 0.5);
+            target.attackAnimTimer = 0;
+            this.spawnPopup(target.x, target.y, 'HOOKED', 0, 'status', '#22e6ff');
+          }
           this.spawnParticles(target.x, target.y, 12, '#22e6ff', 'spark', 190, 7, 0.32);
           this.addScreenShake(0.3);
           p.alive = false;
@@ -1451,15 +2605,18 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         }
 
         const res = this.applyDamage(target, hitDmg, owner, isSuper);
+        if (isSuper && p.kind === 'laser_pierce' && res.dealt > 0) {
+          this.triggerHitStop(0.036);
+        }
         if (target.alive && !res.killed) {
           if (p.kind === 'dagger_dash') {
-            this.applyPoison(target, owner, 95, 3.0);
+            this.applyPoison(target, owner, 115, 3.0);
           } else if (p.kind === 'venom_shuriken') {
-            this.applyPoison(target, owner, 110, 3.0);
+            this.applyPoison(target, owner, 115, 3.0);
           } else if (p.kind === 'medic_bolt') {
             this.applyPoison(target, owner, 75, 3.0);
-          } else if (p.kind === 'spotter_slug') {
-            // Spotter Rounds: split into 3 sub-rounds around the impact.
+          } else if (p.kind === 'spotter_slug' && p.radius > 14) {
+            // Spotter Rounds: only the primary slug (radius 18) splits into 3 sub-rounds (radius 12).
             this.splitSpotterRounds(p, owner, target);
           } else if (p.kind === 'thermite_charge') {
             this.applyBurn(target, owner, 90, 3.0);
@@ -1496,7 +2653,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
 
     for (let i = 0; i < targets.length; i++) {
       const target = targets[i];
-      if (!target.alive || target.team === p.team) continue;
+      if (!target.alive || target.team === p.team || target.jumpAirTimer > 0) continue;
 
       let dmg = p.damage;
       if (groupId && p.kind === 'cluster_bomblet') {
@@ -1512,7 +2669,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         if (
           !res.killed &&
           target.alive &&
-          (p.kind === 'lob_bomb' || p.kind === 'cluster_bomblet')
+          (p.kind === 'lob_bomb' || p.kind === 'cluster_bomblet' || p.kind === 'thermite_charge')
         ) {
           this.applyBurn(target, owner, 90, 3.0);
         }
@@ -1530,7 +2687,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         duration: 2.5,
         tickInterval: 0.5,
         tickTimer: 0.5,
-        damagePerTick: 80,
+        damagePerTick: 115,
         slowFactor: 0.35,
         colorHex: p.colorHex,
       });
@@ -1600,8 +2757,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         const affected = this.spatialGrid.queryRadius(z.x, z.y, z.radius);
         for (let j = 0; j < affected.length; j++) {
           const target = affected[j];
-          if (!target.alive || target.team === z.team) continue;
-          if (target.spawnProtectTimer > 0) continue;
+          if (!target.alive || target.team === z.team || target.jumpAirTimer > 0) continue;
+          if (target.spawnShieldTimer > 0) continue;
           const dx = z.x - target.x;
           const dy = z.y - target.y;
           const dist = Math.hypot(dx, dy);
@@ -1630,7 +2787,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           const affected = this.spatialGrid.queryRadius(z.x, z.y, z.radius);
           for (let j = 0; j < affected.length; j++) {
             const target = affected[j];
-            if (!target.alive) continue;
+            if (!target.alive || target.jumpAirTimer > 0) continue;
             if (target.team === z.team && z.healPerTick > 0 && owner) {
               if (target.hp < target.maxHp) {
                 this.applyHeal(target, z.healPerTick, owner, false);
@@ -1645,18 +2802,27 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       // ---- Gadget zones ---------------------------------------------------
       switch (z.type) {
         case 'gadget_mine': {
-          // Proximity Mine: detonates once when an enemy walks into it.
+          // Proximity Mine: detonates once when an enemy walks into it, damaging all nearby enemies, then cleans up.
           if (!z.triggered && owner) {
             const affected = this.spatialGrid.queryRadius(z.x, z.y, z.radius);
+            let hasEnemy = false;
             for (let j = 0; j < affected.length; j++) {
               const target = affected[j];
-              if (!target.alive || target.team === z.team) continue;
+              if (!target.alive || target.team === z.team || target.jumpAirTimer > 0) continue;
+              hasEnemy = true;
+              break;
+            }
+            if (hasEnemy) {
               z.triggered = true;
-              this.applyDamage(target, z.damagePerTick, owner, false);
+              z.elapsed = z.duration; // Remove immediately on detonation
+              for (let j = 0; j < affected.length; j++) {
+                const target = affected[j];
+                if (!target.alive || target.team === z.team || target.jumpAirTimer > 0) continue;
+                this.applyDamage(target, z.damagePerTick, owner, false);
+              }
               this.spawnParticles(z.x, z.y, 22, z.colorHex, 'ring', 300, 12, 0.5);
               this.addScreenShake(0.35);
-              this.emitEvent({ type: 'gadget', x: z.x, y: z.y, team: z.team });
-              break;
+              this.emitEvent({ type: 'bomb', x: z.x, y: z.y, team: z.team });
             }
           }
           break;
@@ -1668,7 +2834,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           const affected = this.spatialGrid.queryRadius(z.x, z.y, z.radius);
           for (let j = 0; j < affected.length; j++) {
             const target = affected[j];
-            if (!target.alive || target.team === z.team) continue;
+            if (!target.alive || target.team === z.team || target.jumpAirTimer > 0) continue;
             if (owner) {
               this.applyBurn(target, owner, 60, 2.0);
             }
@@ -1683,7 +2849,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
             const affected = this.spatialGrid.queryRadius(z.x, z.y, z.radius);
             for (let j = 0; j < affected.length; j++) {
               const target = affected[j];
-              if (!target.alive || target.team === z.team) continue;
+              if (!target.alive || target.team === z.team || target.jumpAirTimer > 0) continue;
               if (owner) {
                 this.applyPoison(target, owner, 80, 1.5);
               }
@@ -1696,7 +2862,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           const affected = this.spatialGrid.queryRadius(z.x, z.y, z.radius);
           for (let j = 0; j < affected.length; j++) {
             const target = affected[j];
-            if (!target.alive || target.team !== z.team) continue;
+            if (!target.alive || target.team !== z.team || target.jumpAirTimer > 0) continue;
             if (target.shieldHp < 1200) {
               target.shieldHp = 1200;
               target.shieldTimer = Math.max(target.shieldTimer, 0.5);
@@ -1705,13 +2871,22 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           break;
         }
         case 'gadget_firewall': {
-          // Firewall: eats enemy projectiles that cross it.
+          // Firewall: eats incoming ranged enemy projectiles (does not delete melee sweeps or dashes).
           const projectiles = this.projectilePool.active;
           for (let j = projectiles.length - 1; j >= 0; j--) {
             const proj = projectiles[j];
             if (!proj.alive) continue;
             if (proj.team === z.team) continue;
-            if (proj.kind === 'grapple_hook') continue;
+            if (
+              proj.kind === 'grapple_hook' ||
+              proj.kind === 'melee_cone' ||
+              proj.kind === 'cleave_arc' ||
+              proj.kind === 'dagger_slash' ||
+              proj.kind === 'jester_slash' ||
+              proj.kind === 'dagger_dash'
+            ) {
+              continue;
+            }
             const d = Math.hypot(proj.x - z.x, proj.y - z.y);
             if (d <= z.radius) {
               proj.alive = false;
@@ -1728,6 +2903,30 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         if (z.type === 'cyber_box' && !z.triggered) {
           z.triggered = true;
           triggerJesterCyberBox(this, z, owner);
+        } else if (z.type === 'boss_slam_telegraph' && !z.triggered) {
+          z.triggered = true;
+          const affected = this.spatialGrid.queryRadius(z.x, z.y, z.radius);
+          for (let j = 0; j < affected.length; j++) {
+            const target = affected[j];
+            if (!target.alive || target.team === z.team || target.jumpAirTimer > 0) continue;
+            if (owner) {
+              // Boss slam is direct hazard damage (avoid double-scaling in applyDamage)
+              this.applyDamage(target, Math.round(z.damagePerTick / 0.82), owner, true);
+            }
+            if (target.alive) {
+              this.applyKnockback(target, z.x, z.y, 110);
+            }
+          }
+          this.destroyCratesInRadius(z.x, z.y, z.radius * 0.75);
+          this.spawnParticles(z.x, z.y, 28, z.colorHex, 'ring', 320, 14, 0.48);
+          this.addScreenShake(0.45);
+          this.emitEvent({
+            type: 'bossSlam',
+            x: z.x,
+            y: z.y,
+            team: 'red',
+            classId: 'mech',
+          });
         }
         this.zonePool.releaseAt(i);
       }
@@ -1737,16 +2936,31 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   private updateCores(dt: number): void {
     if (this.state.config.mode !== 'core_grab') return;
 
-    // Periodic central Energy Core spawn (every 7s)
+    // Escalating central Energy Core spawn (6.5s -> 5.2s -> 4.2s late game to reduce stalemates)
+    if (!this.coreHyperSurgeEmitted && this.state.elapsed >= 105) {
+      this.coreHyperSurgeEmitted = true;
+      const center = this.map.getCentralCoreWorldPos();
+      this.emitEvent({
+        type: 'hyperSurge',
+        x: center.x,
+        y: center.y,
+        label: 'HYPER SURGE — RAPID CORES!',
+      });
+    }
     this.state.coreSpawnTimer -= dt;
     if (this.state.coreSpawnTimer <= 0) {
-      this.state.coreSpawnTimer = CORE_SPAWN_INTERVAL_SEC;
+      this.state.coreSpawnTimer =
+        this.state.elapsed >= 105
+          ? CORE_SPAWN_INTERVAL_LATE
+          : this.state.elapsed >= 60
+            ? CORE_SPAWN_INTERVAL_MID
+            : CORE_SPAWN_INTERVAL_EARLY;
       let centralCount = 0;
       for (let i = 0; i < this.state.cores.length; i++) {
         const c = this.state.cores[i];
         if (c.active && c.origin === 'central') centralCount++;
       }
-      if (centralCount < 8) {
+      if (centralCount < 10) {
         const center = this.map.getCentralCoreWorldPos();
         const angle = Math.random() * Math.PI * 2;
         const speed = 55 + Math.random() * 45;
@@ -1796,7 +3010,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       let bestDistSq = pickupRadius * pickupRadius;
       for (let j = 0; j < nearby.length; j++) {
         const b = nearby[j];
-        if (!b.alive) continue;
+        if (!b.alive || b.jumpAirTimer > 0) continue;
         const dx = b.x - core.x;
         const dy = b.y - core.y;
         const dSq = dx * dx + dy * dy;
@@ -1808,6 +3022,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
 
       if (collector) {
         collector.coresHeld += 1;
+        collector.objectiveScore += 20;
         core.active = false;
         this.state.cores.splice(i, 1);
         this.spawnPopup(
@@ -1824,6 +3039,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           x: collector.x,
           y: collector.y,
           team: collector.team,
+          brawlerId: collector.id,
         });
       }
     }
@@ -1899,22 +3115,68 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       return;
     }
 
-    // Bounty mode
+    // Cyber Control (KOTH) mode
+    if (this.state.config.mode === 'control') {
+      const cz = this.state.controlZone;
+      if (!cz) return;
+      if (cz.blueProgress >= 100 && !cz.contested) {
+        this.finishMatch('blue', 'Blue Team captured Cyber Control (100%)');
+        return;
+      }
+      if (cz.redProgress >= 100 && !cz.contested) {
+        this.finishMatch('red', 'Red Team captured Cyber Control (100%)');
+        return;
+      }
+      if (
+        this.state.matchTimeRemaining <= 0 &&
+        (!cz.overtime || this.controlOvertimeTimer >= CONTROL_OVERTIME_MAX_SEC)
+      ) {
+        if (cz.blueProgress > cz.redProgress) {
+          this.finishMatch('blue', 'Highest Control Progress at Time Limit');
+        } else if (cz.redProgress > cz.blueProgress) {
+          this.finishMatch('red', 'Highest Control Progress at Time Limit');
+        } else {
+          this.finishMatch('draw', 'Tied Control Progress at Time Limit');
+        }
+      }
+      return;
+    }
+
+    // Horde PvE Cyber-Zombies mode
+    if (this.state.config.mode === 'horde') {
+      let blueAlive = 0;
+      for (let i = 0; i < this.state.brawlers.length; i++) {
+        const b = this.state.brawlers[i];
+        if (b.team === 'blue' && b.alive) blueAlive++;
+      }
+      if (blueAlive === 0) {
+        const wave = this.state.horde?.wave ?? 1;
+        this.finishMatch('red', `Squad wiped out on Wave ${wave}`);
+        return;
+      }
+      if (this.state.matchTimeRemaining <= 0) {
+        const wave = this.state.horde?.wave ?? 1;
+        this.finishMatch('red', `Time expired on Wave ${wave}`);
+      }
+      return;
+    }
+
+    // Star-Bounty mode
     if (this.state.blueScore >= this.state.winBountyScore) {
-      this.finishMatch('blue', `Blue Team reached ${this.state.winBountyScore} Bounty`);
+      this.finishMatch('blue', `Blue Team reached ${this.state.winBountyScore} Bounty Stars`);
       return;
     }
     if (this.state.redScore >= this.state.winBountyScore) {
-      this.finishMatch('red', `Red Team reached ${this.state.winBountyScore} Bounty`);
+      this.finishMatch('red', `Red Team reached ${this.state.winBountyScore} Bounty Stars`);
       return;
     }
     if (this.state.matchTimeRemaining <= 0) {
       if (this.state.blueScore > this.state.redScore) {
-        this.finishMatch('blue', 'Highest Bounty Score at Time Limit');
+        this.finishMatch('blue', 'Highest Bounty Stars at Time Limit');
       } else if (this.state.redScore > this.state.blueScore) {
-        this.finishMatch('red', 'Highest Bounty Score at Time Limit');
+        this.finishMatch('red', 'Highest Bounty Stars at Time Limit');
       } else {
-        this.finishMatch('draw', 'Tied Bounty Score at Time Limit');
+        this.finishMatch('draw', 'Tied Bounty Stars at Time Limit');
       }
     }
   }
@@ -1923,6 +3185,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.state.phase = 'gameover';
     this.state.winner = winner;
     this.state.endReason = reason;
+    this.state.hitStopTimer = 0;
+    this.refreshMatchStats();
     this.emitEvent({
       type: winner === 'blue' ? 'victory' : 'defeat',
       team: winner === 'draw' ? undefined : winner,
@@ -2109,22 +3373,55 @@ export class Simulation implements ISimulationEngine, AbilityContext {
 
   public applyDamage(
     target: BrawlerState,
-    amount: number,
+    rawAmount: number,
     attacker: BrawlerState,
     isSuper = false,
     popupColorOverride?: string
   ): { dealt: number; killed: boolean } {
-    if (!target.alive || amount <= 0) {
+    if (
+      !target.alive ||
+      !Number.isFinite(rawAmount) ||
+      rawAmount <= 0 ||
+      target.jumpAirTimer > 0
+    ) {
       return { dealt: 0, killed: false };
     }
-    if (target.spawnProtectTimer > 0) {
+    if (target.spawnShieldTimer > 0 && target.spawnProtectTimer > 0) {
       this.spawnParticles(target.x, target.y, 4, '#67e8f9', 'spark', 95, 4, 0.18);
       return { dealt: 0, killed: false };
     }
 
+    let amount = rawAmount;
+    // Overcharge buff: +20% damage dealt
+    if (attacker.overchargeTimer > 0) {
+      amount *= OVERCHARGE_DMG_MULT;
+    }
+    // Horde zombie damage scaling so swarm fights feel intense but fair
+    if (attacker.isZombie) {
+      const diffScale =
+        this.state.config.difficulty === 'easy'
+          ? 0.8
+          : this.state.config.difficulty === 'hard'
+            ? 1.2
+            : 1.0;
+      const archMult =
+        attacker.zombieArchetype === 'boss'
+          ? 0.82
+          : attacker.zombieArchetype === 'brute'
+            ? 0.62
+            : attacker.zombieArchetype === 'spitter'
+              ? 0.56
+              : 0.48;
+      amount *= archMult * diffScale;
+    }
+    amount = Math.round(amount);
+    if (amount <= 0) {
+      return { dealt: 0, killed: false };
+    }
+
     // ---- Red Circuit (Cyber-Medic) ---------------------------------------
-    // While the gadget is active, damage the medic deals to an enemy is
-    // redirected as healing to her most wounded ally (or the nearest one).
+    // While the gadget is active, hits on enemies heal your most wounded ally
+    // for 100% of bolt damage while still dealing 50% chip damage to the foe.
     if (
       attacker.gadgetId === 'medic_redgun' &&
       attacker.gadget.active &&
@@ -2133,16 +3430,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       const beneficiary = this.findRedCircuitTarget(attacker);
       if (beneficiary) {
         this.applyHeal(beneficiary, amount, attacker, false);
-        this.spawnPopup(
-          beneficiary.x,
-          beneficiary.y,
-          `+${Math.round(amount)}`,
-          amount,
-          'heal',
-          '#ef4444'
-        );
         this.spawnParticles(target.x, target.y, 7, '#ef4444', 'spark', 150, 6, 0.25);
-        return { dealt: 0, killed: false };
+        amount = Math.round(amount * 0.5);
       }
     }
 
@@ -2161,12 +3450,12 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       }
     }
 
-    // Damage Bank: 30% damage reduction while banking, and 40% of the
+    // Damage Bank: 40% damage reduction while banking, and 55% of the
     // premitigated damage is stored for later discharge.
     if (target.gadgetId === 'mech_damagebank' && target.gadget.active) {
-      const stored = amount * 0.4;
-      target.gadget.charge += stored;
-      remaining = amount * 0.7;
+      const stored = amount * 0.55;
+      target.gadget.charge = Math.min(3500, target.gadget.charge + stored);
+      remaining = amount * 0.6;
     }
 
     if (target.shieldTimer > 0 && target.shieldHp > 0) {
@@ -2188,18 +3477,36 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     target.revealedTimer = Math.max(target.revealedTimer ?? 0, 1.0);
     target.lastDamagedBy = attacker.id;
 
-    attacker.damageDealt = (attacker.damageDealt ?? 0) + totalDealt;
+    if (attacker.team !== target.team && totalDealt > 0) {
+      let dmgMap = this.recentDamagers.get(target.id);
+      if (!dmgMap) {
+        dmgMap = new Map();
+        this.recentDamagers.set(target.id, dmgMap);
+      }
+      dmgMap.set(attacker.id, this.state.elapsed);
+    }
+
+    attacker.damageDealt += totalDealt;
 
     if (!isSuper && totalDealt > 0) {
       const superCost = CLASSES[attacker.classId].superCostDmg;
-      attacker.superCharge = Math.min(1, attacker.superCharge + totalDealt / superCost);
+      const modeMult = this.state.config.mode === 'bounty' ? 1.15 : 1.0;
+      const zombieMult = attacker.zombieArchetype === 'boss' ? 1.45 : 1.0;
+      attacker.superCharge = Math.min(
+        1,
+        attacker.superCharge + (totalDealt * modeMult * zombieMult) / superCost
+      );
     }
 
     if (hpDamage > 0) {
-      const kind: PopupKind = hpDamage >= 1500 ? 'crit' : 'damage';
+      const isSniperCrit = attacker.classId === 'hunter' && hpDamage >= 1350;
+      const kind: PopupKind = hpDamage >= 1350 ? 'crit' : 'damage';
       const color =
         popupColorOverride ?? (kind === 'crit' ? '#fde047' : '#ff4d6d');
       this.spawnPopup(target.x, target.y, `-${Math.round(hpDamage)}`, hpDamage, kind, color);
+      if (isSniperCrit) {
+        this.triggerHitStop(0.028);
+      }
     } else if (absorbed > 0) {
       this.spawnPopup(target.x, target.y, `SHIELD -${Math.round(absorbed)}`, absorbed, 'shield', '#93c5fd');
     }
@@ -2211,6 +3518,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       classId: attacker.classId,
       team: target.team,
       value: totalDealt,
+      brawlerId: target.id,
     });
 
     if (target.hp <= 0) {
@@ -2227,8 +3535,19 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   ): void {
     victim.alive = false;
     victim.deaths += 1;
-    victim.respawnTimer = RESPAWN_DELAY_SEC;
+    victim.killStreak = 0;
+    victim.multiKillCount = 0;
+    victim.multiKillTimer = 0;
+    victim.respawnTimer =
+      this.state.config.mode === 'bounty'
+        ? RESPAWN_DELAY_BOUNTY
+        : this.state.config.mode === 'horde'
+          ? RESPAWN_DELAY_HORDE
+          : RESPAWN_DELAY_SEC;
     victim.dashTimer = 0;
+    victim.jumpAirTimer = 0;
+    victim.jumpDuration = 0;
+    victim.overchargeTimer = 0;
     victim.vx = 0;
     victim.vy = 0;
     victim.stunTimer = 0;
@@ -2236,6 +3555,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     victim.shieldTimer = 0;
     victim.shieldHp = 0;
     victim.speedBuffTimer = 0;
+    victim.spawnShieldTimer = 0;
     victim.spawnProtectTimer = 0;
     victim.outOfCombatTimer = 0;
     victim.isRegenerating = false;
@@ -2247,18 +3567,95 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     victim.poisonTickTimer = 0;
     victim.poisonDamagePerTick = 0;
     victim.poisonSourceId = null;
+    victim.jesterBoxState.active = false;
+    victim.jesterBoxState.telegraphTimer = 0;
+    victim.jesterBoxTelegraph = '';
+    victim.gadget.active = false;
+    victim.gadget.activeTimer = 0;
+    victim.gadget.charge = 0;
+    victim.gadget.charge2 = 0;
     victim.visibleToEnemy = false;
 
-    killer.kills += 1;
+    const buf = this.inputBuffers.get(victim.id);
+    if (buf) resetInputBuffer(buf);
 
+    // Award assists to teammates who damaged victim recently
+    const damagers = this.recentDamagers.get(victim.id);
+    if (damagers) {
+      const now = this.state.elapsed;
+      damagers.forEach((hitTime, attackerId) => {
+        if (attackerId === killer.id) return;
+        if (now - hitTime > ASSIST_WINDOW_SEC) return;
+        const ally = this.brawlerById.get(attackerId);
+        if (ally && ally.team === killer.team && !ally.isZombie) {
+          ally.assists += 1;
+        }
+      });
+      damagers.clear();
+    }
+
+    if (killer.id !== victim.id && killer.team !== victim.team) {
+      killer.kills += 1;
+      killer.killStreak += 1;
+
+      if (killer.multiKillTimer > 0) {
+        killer.multiKillCount += 1;
+      } else {
+        killer.multiKillCount = 1;
+      }
+      killer.multiKillTimer = MULTIKILL_WINDOW_SEC;
+
+      // Multikill & streak callout events
+      let callout: string | null = null;
+      if (killer.multiKillCount === 2) callout = 'DOUBLE KILL';
+      else if (killer.multiKillCount === 3) callout = 'TRIPLE KILL';
+      else if (killer.multiKillCount === 4) callout = 'QUADRA KILL';
+      else if (killer.multiKillCount >= 5) callout = 'RAMPAGE';
+      else if (killer.killStreak === 3) callout = 'KILLING SPREE';
+      else if (killer.killStreak === 5) callout = 'UNSTOPPABLE';
+      else if (killer.killStreak === 7) callout = 'GODLIKE';
+
+      if (callout && !killer.isZombie) {
+        this.emitEvent({
+          type: 'multikill',
+          x: victim.x,
+          y: victim.y,
+          classId: killer.classId,
+          team: killer.team,
+          value: killer.multiKillCount >= 2 ? killer.multiKillCount : killer.killStreak,
+          label: `${killer.name}: ${callout}`,
+          brawlerId: killer.id,
+        });
+      }
+    }
+
+    // Star-Bounty scoring: award victim's bountyValue (2..7), escalate killer (+1 up to 7), reset victim to 2
     if (this.state.config.mode === 'bounty') {
-      if (killer.team === 'blue') this.state.blueScore += 1;
-      else this.state.redScore += 1;
+      const stars = Math.max(2, Math.min(7, victim.bountyValue));
+      if (killer.team === 'blue') this.state.blueScore += stars;
+      else this.state.redScore += stars;
+      killer.bountyValue = Math.min(7, killer.bountyValue + 1);
+      killer.objectiveScore += stars * 10;
+      victim.bountyValue = 2;
+      this.spawnPopup(victim.x, victim.y - 30, `+${stars} ★`, stars, 'core', '#fde047');
+      if (stars >= 4) {
+        this.emitEvent({
+          type: 'bountyClaimed',
+          x: victim.x,
+          y: victim.y,
+          classId: killer.classId,
+          team: killer.team,
+          value: stars,
+          label: `BOUNTY CLAIMED +${stars}★`,
+          brawlerId: killer.id,
+        });
+      }
     }
 
     // Drop held Energy Cores on death in Core Grab mode
     if (this.state.config.mode === 'core_grab' && victim.coresHeld > 0) {
       const count = victim.coresHeld;
+      killer.objectiveScore += 10 + count * 5;
       victim.coresHeld = 0;
       for (let i = 0; i < count; i++) {
         const angle = (Math.PI * 2 * i) / count + Math.random() * 0.4;
@@ -2275,6 +3672,50 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           bobPhase: Math.random() * Math.PI * 2,
         });
       }
+    }
+
+    // Horde PvE scoring & supply drops (dead zombies are safely pruned in updateHorde outside iteration)
+    if (this.state.config.mode === 'horde' && victim.isZombie) {
+      const pts =
+        victim.zombieArchetype === 'boss'
+          ? 1000
+          : victim.zombieArchetype === 'brute'
+            ? 250
+            : victim.zombieArchetype === 'spitter'
+              ? 150
+              : 100;
+      if (this.state.horde) {
+        this.state.horde.score += pts;
+        this.state.blueScore = this.state.horde.score;
+        if (victim.zombieArchetype === 'boss') {
+          this.state.horde.bossActive = false;
+          this.state.horde.bossHp = 0;
+          this.state.horde.bossEnraged = false;
+        }
+        // Brutes & Bosses drop glowing Supply Drops (or 15% chance from Spitters)
+        const shouldDrop =
+          victim.zombieArchetype === 'boss' ||
+          victim.zombieArchetype === 'brute' ||
+          (victim.zombieArchetype === 'spitter' && Math.random() < 0.2);
+        if (shouldDrop && this.state.horde.supplyDrops.length < 6) {
+          const kind: SupplyDropKind =
+            victim.zombieArchetype === 'boss' || Math.random() < 0.4
+              ? 'overcharge'
+              : 'medkit';
+          const drop: SupplyDropState = {
+            id: this.nextEntityId('drop'),
+            kind,
+            x: victim.x,
+            y: victim.y,
+            radius: 22,
+            active: true,
+            bobPhase: Math.random() * Math.PI * 2,
+            ttl: 20,
+          };
+          this.state.horde.supplyDrops.push(drop);
+        }
+      }
+      killer.objectiveScore += Math.round(pts * 0.15);
     }
 
     const entry: KillFeedEntry = {
@@ -2295,20 +3736,22 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.spawnParticles(
       victim.x,
       victim.y,
-      20,
+      victim.zombieArchetype === 'boss' ? 36 : 20,
       CLASSES[victim.classId].colorHex,
       'spark',
       240,
       9,
       0.45
     );
-    this.addScreenShake(0.25);
+    this.addScreenShake(victim.zombieArchetype === 'boss' ? 0.5 : 0.25);
+    this.triggerHitStop(killer.multiKillCount >= 2 || victim.zombieArchetype === 'boss' ? 0.044 : 0.036);
     this.emitEvent({
       type: 'kill',
       x: victim.x,
       y: victim.y,
       classId: killer.classId,
       team: killer.team,
+      brawlerId: killer.id,
     });
   }
 
@@ -2318,15 +3761,17 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     healer: BrawlerState,
     chargeSuper = false
   ): number {
-    if (!target.alive || amount <= 0) return 0;
+    if (!target.alive || !Number.isFinite(amount) || amount <= 0) return 0;
     const missing = target.maxHp - target.hp;
     const actual = Math.min(missing, amount);
     if (actual <= 0) return 0;
 
     target.hp += actual;
+    healer.healingDone += Math.round(actual);
     if (chargeSuper) {
       const superCost = CLASSES[healer.classId].superCostDmg;
-      healer.superCharge = Math.min(1, healer.superCharge + actual / superCost);
+      const modeMult = this.state.config.mode === 'bounty' ? 1.15 : 1.0;
+      healer.superCharge = Math.min(1, healer.superCharge + (actual * modeMult) / superCost);
     }
 
     this.spawnPopup(
@@ -2474,7 +3919,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     const spread = Math.PI / 7;
     for (let i = -1; i <= 1; i++) {
       const angle = p.angle + i * spread;
-      this.spawnProjectile({
+      const sub = this.spawnProjectile({
         ownerId: owner.id,
         team: owner.team,
         classId: owner.classId,
@@ -2484,13 +3929,15 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         vx: Math.cos(angle) * 620,
         vy: Math.sin(angle) * 620,
         angle,
-        radius: 12,
-        damage: Math.round(p.damage * 0.4),
+        radius: 11,
+        damage: Math.round(p.damage * 0.36),
         speed: 620,
         maxRange: 4.5 * TILE_SIZE,
         flightDuration: (4.5 * TILE_SIZE) / 620,
         colorHex: p.colorHex,
       });
+      // Prevent sub-rounds from immediately re-hitting the primary impact target
+      sub.hitIds.push(impact.id);
     }
     // Short slow field at the impact point.
     this.spawnZone({
@@ -2542,8 +3989,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   }
 
   /**
-   * Drags a target toward a point, ignoring walls (gadgets that shove or
-   * hook are meant to move bodies through geometry).
+   * Drags/shoves a target toward a point cleanly (can cross 1-tile walls,
+   * while clamping to arena bounds and resolving out of solid tiles so units never clip into walls).
    */
   public pullToward(
     target: BrawlerState,
@@ -2551,14 +3998,49 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     targetY: number,
     distancePx: number
   ): void {
-    if (!target.alive || target.spawnProtectTimer > 0) return;
+    if (!target.alive || target.spawnShieldTimer > 0 || target.jumpAirTimer > 0) return;
+    if (!Number.isFinite(targetX) || !Number.isFinite(targetY) || !Number.isFinite(distancePx)) {
+      return;
+    }
     const dx = targetX - target.x;
     const dy = targetY - target.y;
     const dist = Math.hypot(dx, dy);
     if (dist < 1e-3) return;
-    const step = Math.min(dist, distancePx);
-    target.x += (dx / dist) * step;
-    target.y += (dy / dist) * step;
+    const step = Math.min(dist, Math.max(0, distancePx));
+    const pad = (target.radius ?? BRAWLER_RADIUS) + 2;
+    const destX = Math.max(pad, Math.min(WORLD_WIDTH - pad, target.x + (dx / dist) * step));
+    const destY = Math.max(pad, Math.min(WORLD_HEIGHT - pad, target.y + (dy / dist) * step));
+    const radius = target.radius ?? BRAWLER_RADIUS;
+
+    // Resolve cleanly against walls/crates; if landing inside a solid tile, step back toward start until walkable
+    const col = Math.max(0, Math.min(GRID_WIDTH - 1, Math.floor(destX / TILE_SIZE)));
+    const row = Math.max(0, Math.min(GRID_HEIGHT - 1, Math.floor(destY / TILE_SIZE)));
+    const tile = this.map.grid[row]?.[col];
+    if (tile === 1 || tile === 2) {
+      let safeX = target.x;
+      let safeY = target.y;
+      const samples = 6;
+      for (let s = 1; s <= samples; s++) {
+        const t = s / samples;
+        const sx = target.x + (destX - target.x) * t;
+        const sy = target.y + (destY - target.y) * t;
+        const sc = Math.max(0, Math.min(GRID_WIDTH - 1, Math.floor(sx / TILE_SIZE)));
+        const sr = Math.max(0, Math.min(GRID_HEIGHT - 1, Math.floor(sy / TILE_SIZE)));
+        const st = this.map.grid[sr]?.[sc];
+        if (st !== 1 && st !== 2) {
+          safeX = sx;
+          safeY = sy;
+        }
+      }
+      const resolved = this.map.resolveCircleMovement(safeX, safeY, radius);
+      target.x = resolved.x;
+      target.y = resolved.y;
+      return;
+    }
+
+    const resolved = this.map.resolveCircleMovement(destX, destY, radius);
+    target.x = resolved.x;
+    target.y = resolved.y;
   }
 
   public applyKnockback(
@@ -2706,7 +4188,19 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   }
 
   public addScreenShake(amount: number): void {
+    if (!Number.isFinite(amount)) return;
     this.state.screenShake = Math.min(1.0, this.state.screenShake + amount);
+  }
+
+  public triggerHitStop(durationSec: number): void {
+    if (!Number.isFinite(durationSec) || durationSec <= 0) return;
+    if (this.hitStopCooldown > 0) return;
+    const clamped = Math.min(0.048, durationSec);
+    if (clamped > this.state.hitStopTimer) {
+      this.state.hitStopTimer = clamped;
+      this.hitStopCooldown = 0.16;
+      this.emitEvent({ type: 'hitstop', value: clamped });
+    }
   }
 
   public getSnapshot(): SimulationSnapshot {
@@ -2717,6 +4211,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   private buildSnapshotRef(): SimulationSnapshot {
     const player = this.brawlerById.get('player') ?? null;
     return {
+      mode: this.state.config.mode,
+      mapId: this.state.mapId,
       phase: this.state.phase,
       elapsed: this.state.elapsed,
       countdownTimer: this.state.countdownTimer,
@@ -2732,17 +4228,26 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       projectiles: this.state.projectiles,
       zones: this.state.zones,
       cores: this.state.cores,
+      jumpPads: this.state.jumpPads,
+      overchargeNodes: this.state.overchargeNodes,
+      controlZone: this.state.controlZone,
+      horde: this.state.horde,
       popups: this.state.popups,
       particles: this.state.particles,
       killFeed: this.state.killFeed,
       grid: this.state.grid,
       crateRespawns: this.state.crateRespawns,
       screenShake: this.state.screenShake,
+      hitStopTimer: this.state.hitStopTimer,
+      mvpId: this.state.mvpId,
+      matchStats: this.state.matchStats,
     };
   }
 
   private syncSnapshot(): void {
     const s = this.snapshot;
+    s.mode = this.state.config.mode;
+    s.mapId = this.state.mapId;
     s.phase = this.state.phase;
     s.elapsed = this.state.elapsed;
     s.countdownTimer = this.state.countdownTimer;
@@ -2758,11 +4263,18 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     s.projectiles = this.state.projectiles;
     s.zones = this.state.zones;
     s.cores = this.state.cores;
+    s.jumpPads = this.state.jumpPads;
+    s.overchargeNodes = this.state.overchargeNodes;
+    s.controlZone = this.state.controlZone;
+    s.horde = this.state.horde;
     s.popups = this.state.popups;
     s.particles = this.state.particles;
     s.killFeed = this.state.killFeed;
     s.grid = this.state.grid;
     s.crateRespawns = this.state.crateRespawns;
     s.screenShake = this.state.screenShake;
+    s.hitStopTimer = this.state.hitStopTimer;
+    s.mvpId = this.state.mvpId;
+    s.matchStats = this.state.matchStats;
   }
 }

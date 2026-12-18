@@ -12,21 +12,24 @@ A 2.5D top-down cyberpunk arena brawler. TypeScript, PixiJS v8, Vite. Browser ga
 - **Renderer:** PixiJS v8 (`pixi.js`)
 - **Simulation:** fixed 60 Hz deterministic engine, own object pooling + spatial hash
 - **AI:** Mistreevous behaviour trees, EasyStarJS A*, Yuka steering
-- **Audio:** procedural Web Audio synth — **zero audio asset files**
-- **Assets:** generated PNGs in `public/assets/` + inline SVG icons
+- **Audio:** procedural Web Audio synth (`src/audio/synth.ts`) — **zero audio asset files**, Master/SFX/Music buses + toggleable combat loop
+- **PWA & Deploy:** `public/manifest.webmanifest`, `public/sw.js` (relative `./` paths), `.github/workflows/deploy-pages.yml`
+- **Assets:** HD PNGs in `public/assets/` (`256x256` sprites/portraits, `128x128` tiles, `192`/`512` PWA icons) + SVG icons
 
 ---
 
 ## Commands
 
 ```bash
-npm install          # first time only (or use the launcher)
-npm run dev          # Vite dev server, hot reload
-npm run typecheck    # tsc --noEmit  — RUN THIS BEFORE YOU CLAIM DONE
-npm run build        # tsc && vite build -> dist/
-npm run setup        # launcher dependency check + install, no server
-npm run launcher     # full launcher: checks + install + dev server
-npm run serve:dist   # serve prebuilt dist/ without installing anything
+npm install                   # first time only (or use the launcher)
+npm run dev                   # Vite dev server, hot reload
+npm run typecheck             # tsc --noEmit  — RUN THIS BEFORE YOU CLAIM DONE
+npm test                      # node --test tests/*.test.mjs (simulation & mechanics suite)
+npm run build                 # tsc && vite build -> dist/
+npm run setup                 # launcher dependency check + install, no server
+npm run launcher              # full launcher: checks + install + dev server
+npm run serve:dist            # serve prebuilt dist/ without installing anything
+node scripts/balance-sim.mjs  # multi-worker headless AI-vs-AI balance & CPU/heap benchmark
 ```
 
 **The one-click launchers** (`PLAY GAME.bat`, `PLAY GAME.command`, `play-game.sh`) run
@@ -87,7 +90,15 @@ Key exports and their line numbers:
 | `ClassId` | 1 | union of the 8 class ids |
 | `TeamId` | 11 | `'blue' \| 'red'` |
 | `MapId` | 12 | `'cavern' \| 'void' \| 'foundry' \| 'nexus'` |
-| `GameMode` | 13 | `'core_grab' \| 'bounty'` |
+| `GameMode` | union | `'core_grab' \| 'bounty' \| 'control' \| 'horde'` |
+| `ZombieArchetype` | union | `'runner' \| 'spitter' \| 'brute' \| 'boss'` |
+| `GraphicsQuality` | union | `'low' \| 'balanced' \| 'high'` |
+| `JumpPadDef` / `JumpPadState` | interface | Arena jump pad definitions & runtime state |
+| `OverchargeNodeDef` / `OverchargeNodeState` | interface | Overcharge powerup nodes |
+| `ControlZoneDef` / `ControlZoneState` | interface | Cyber Control KOTH capture state |
+| `HordeState` | interface | Cyber Horde PvE wave/boss state |
+| `BrawlerMatchStats` | interface | End-of-match K/D/A/DMG/HEAL/OBJ & MVP score |
+| `SettingsState` | interface | Persisted under `SETTINGS_STORAGE_KEY` (`gxu_cyber_brawl_settings_v1`) |
 | `BotDifficulty` | 14 | `'easy' \| 'normal' \| 'hard'` |
 | `BotComp` | 15 | `'balanced' \| 'random'` |
 | `TeamSize` | 16 | `1 \| 2 \| 3` |
@@ -108,10 +119,9 @@ Key exports and their line numbers:
   mode: GameMode; difficulty: BotDifficulty; botComp: BotComp; playerName?: string }
 ```
 
-`SimulationEvent` (`types.ts:403-424`) — `type` is one of:
-`'melee' | 'laser' | 'bomb' | 'hit' | 'heal' | 'flash' | 'super' | 'corePickup' |
-'countdown' | 'kill' | 'crateBreak' | 'crate_respawn' | 'victory' | 'defeat'`
-plus optional `x`, `y`, `classId`, `team`, `value`.
+`SimulationEvent` (`src/types.ts`) — `type` includes:
+`'melee' | 'laser' | 'bomb' | 'hit' | 'heal' | 'flash' | 'super' | 'corePickup' | 'countdown' | 'kill' | 'crateBreak' | 'crate_respawn' | 'gadget' | 'jumpPad' | 'overcharge' | 'controlCapture' | 'multikill' | 'hitstop' | 'waveStart' | 'waveClear' | 'bossSpawn' | 'bossSlam' | 'supplyPickup' | 'hyperSurge' | 'bountyClaimed' | 'victory' | 'defeat'`
+plus optional `x`, `y`, `classId`, `team`, `value`, `label`, `brawlerId`.
 
 ### Maps — `src/data/maps.ts`
 
@@ -180,14 +190,12 @@ on the class definition.
 - `setMap(mapId, grid?)` (`Renderer.ts:290`) — swaps tiles and theme.
 - `addTrauma(amount)` (`Renderer.ts:341`) — screen-shake trauma accumulator.
 
-### UI — `src/ui/Lobby.ts`, `src/ui/Hud.ts`
+### UI — `src/ui/` (`Lobby.ts`, `Hud.ts`, `SettingsModal.ts`, `Minimap.ts`, `uiState.ts`, `tooltip.ts`)
 
-- `Lobby` takes `initialConfig?: Partial<MatchConfig>` and `onPlay: (config: MatchConfig) => void`
-  (`Lobby.ts:18-19`). It emits a **complete** `MatchConfig` (`Lobby.ts:556`).
-- `Hud` receives `onPauseToggle`, `onResume`, `onPlayAgain`, `onBackToLobby` callbacks
-  (see `main.ts:267-282`).
-- `main.ts` owns the match lifecycle: `startMatch(config)` awaits asset load, then
-  `sim.startMatch(config)` + `botManager.reset(sim)`.
+- `Lobby` takes `initialConfig?: Partial<MatchConfig>` and `onPlay: (config: MatchConfig) => void`. Supports 4 modes, map feature badges, 1-click PWA install (`beforeinstallprompt` + iOS hint), career pill, and `SettingsModal`.
+- `Hud` receives `onPauseToggle`, `onResume`, `onPlayAgain`, `onBackToLobby` callbacks. Renders mode-aware scoreboard (Core Grab, Star-Bounty, Cyber Control %, Cyber Horde wave/Boss HP bar), ~16 Hz `TacticalMinimap`, kill-feed icons, multikill/event callouts, Pause + Settings, and MVP/Career post-match screen. Avoid `backdrop-filter` on active in-match HUD overlays and dirty-check DOM writes for 60 FPS on software/integrated GPUs.
+- Both `Lobby` and `Hud` expose `applySettings(settings: SettingsState)` and emit `gxu:settings-changed` via `uiState.ts` so `main.ts` keeps synth, renderer, and UI synchronized.
+- `main.ts` owns the match lifecycle: `startMatch(config)` awaits asset load, then `sim.startMatch(config)` + `botManager.reset(sim)`.
 
 ### Input — `src/input/InputManager.ts`
 
@@ -203,11 +211,10 @@ on the class definition.
 
 ### Audio — `src/audio/synth.ts`
 
-- `export const synth = new CyberSynthAudio()` (`synth.ts:236`) — a module-level singleton.
-- `play(sound: SynthSoundId)` (`synth.ts:158`) — `SynthSoundId` is the union at `synth.ts:1`.
-- `unlock()` (`synth.ts:54`) — must be called from a user gesture (browser autoplay policy).
-  `main.ts` calls `synth.unlock()` inside `startMatch`.
-- `main.ts:47` maps sim events to sounds in `dispatchSimulationEvents`.
+- `export const synth = new CyberSynthAudio()` — module-level singleton with Master/SFX/Music gain buses + `DynamicsCompressorNode`, `StereoPannerNode` positional panning (`playAt`), combo pitch escalation, and `onended` disconnect cleanup on all audio nodes.
+- `play(sound: SynthSoundId, pan?, gainScale?)` / `playAt(sound, worldX?, worldY?)` — plays layered procedural SFX (`melee`, `laser`, `bomb`, `hit`, `heal`, `flash`, `super`, `corePickup`, `jumpPad`, `overcharge`, `controlCapture`, `multikill`, `waveStart`, `waveClear`, `bossSpawn`, `bossSlam`, `supplyPickup`, `hyperSurge`, `bountyClaimed`, `kill`, `crateBreak`, `gadget`, `uiClick`, `uiHover`, `countdown`, `victory`, `defeat`).
+- `applySettings(settings)`, `setListenerPos(x, y)`, `setMusicTension(highTension)`, and `setMusicPlaying(playing)` control volume/mute and the adaptive procedural dark-synth combat music loop.
+- `unlock()` must be called from a user gesture (browser autoplay policy).
 
 ### AI — `src/ai/`
 
@@ -268,7 +275,7 @@ on the class definition.
   state. Keep that boundary — it is what makes the 60 Hz fixed step deterministic.
 - **Events, not return values,** for one-shot happenings (`SimulationEvent`), so the renderer
   and audio can react without polling.
-- **Asset paths** are absolute from `public/` (`/assets/sprites/brawler.png`).
+- **Asset paths** use relative `./assets/...` paths from `public/` (`./assets/sprites/brawler.png`) so `vite.config.ts` (`base: './'`) works cleanly on GitHub Pages subpaths and PWA standalone installs.
 
 ---
 

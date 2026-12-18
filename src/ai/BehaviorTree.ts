@@ -14,8 +14,11 @@ import type {
   BotDifficulty,
   BrawlerState,
   CorePickup,
+  JumpPadState,
   MatchState,
+  OverchargeNodeState,
   ProjectileState,
+  SupplyDropState,
   TileType,
   Vec2,
   ZoneState,
@@ -32,6 +35,8 @@ export interface DifficultyProfile {
   dodgeChance: number;
   superChance: number;
   flashChance: number;
+  gadgetChance: number;
+  tacticalObjectChance: number;
   fireDelayMultiplier: number;
   firePauseSec: number;
 }
@@ -39,39 +44,45 @@ export interface DifficultyProfile {
 export const DIFFICULTY_PROFILES: Record<BotDifficulty, DifficultyProfile> = {
   easy: {
     difficulty: 'easy',
-    btIntervalSec: 0.16,
-    reactionDelaySec: 0.36,
-    aimSpreadRad: 0.16,
-    aimLeadFactor: 0.25,
-    dodgeChance: 0.32,
-    superChance: 0.55,
-    flashChance: 0.15,
-    fireDelayMultiplier: 1.25,
-    firePauseSec: 0.42,
+    btIntervalSec: 0.18,
+    reactionDelaySec: 0.42,
+    aimSpreadRad: 0.18,
+    aimLeadFactor: 0.2,
+    dodgeChance: 0.25,
+    superChance: 0.5,
+    flashChance: 0.12,
+    gadgetChance: 0.3,
+    tacticalObjectChance: 0.35,
+    fireDelayMultiplier: 1.3,
+    firePauseSec: 0.44,
   },
   normal: {
     difficulty: 'normal',
     btIntervalSec: 0.1,
     reactionDelaySec: 0.16,
     aimSpreadRad: 0.08,
-    aimLeadFactor: 0.65,
+    aimLeadFactor: 0.68,
     dodgeChance: 0.74,
     superChance: 0.88,
-    flashChance: 0.6,
-    fireDelayMultiplier: 1.05,
-    firePauseSec: 0.26,
+    flashChance: 0.58,
+    gadgetChance: 0.68,
+    tacticalObjectChance: 0.75,
+    fireDelayMultiplier: 1.04,
+    firePauseSec: 0.24,
   },
   hard: {
     difficulty: 'hard',
-    btIntervalSec: 0.1, // 10 Hz decision tick
-    reactionDelaySec: 0.06,
-    aimSpreadRad: 0.035,
-    aimLeadFactor: 0.9,
-    dodgeChance: 0.95,
+    btIntervalSec: 0.08,
+    reactionDelaySec: 0.05,
+    aimSpreadRad: 0.025,
+    aimLeadFactor: 0.96,
+    dodgeChance: 0.96,
     superChance: 1.0,
-    flashChance: 0.9,
+    flashChance: 0.92,
+    gadgetChance: 0.95,
+    tacticalObjectChance: 0.98,
     fireDelayMultiplier: 1.0,
-    firePauseSec: 0.15,
+    firePauseSec: 0.12,
   },
 };
 
@@ -106,6 +117,11 @@ const BOT_BEHAVIOR_TREE_DEF: BTDefinition = {
     children: [
       {
         type: 'sequence',
+        while: { call: 'canZombieBehavior' },
+        children: [{ type: 'action', call: 'zombieAct' }],
+      },
+      {
+        type: 'sequence',
         while: { call: 'canDodgeHazard' },
         children: [{ type: 'action', call: 'dodgeHazard' }],
       },
@@ -118,6 +134,21 @@ const BOT_BEHAVIOR_TREE_DEF: BTDefinition = {
         type: 'sequence',
         while: { call: 'canHealAlly' },
         children: [{ type: 'action', call: 'healInjuredAlly' }],
+      },
+      {
+        type: 'sequence',
+        while: { call: 'canGrabOvercharge' },
+        children: [{ type: 'action', call: 'grabOvercharge' }],
+      },
+      {
+        type: 'sequence',
+        while: { call: 'canGrabSupplyDrop' },
+        children: [{ type: 'action', call: 'grabSupplyDrop' }],
+      },
+      {
+        type: 'sequence',
+        while: { call: 'canContestControl' },
+        children: [{ type: 'action', call: 'contestControl' }],
       },
       {
         type: 'sequence',
@@ -137,13 +168,42 @@ const BOT_BEHAVIOR_TREE_DEF: BTDefinition = {
   },
 };
 
+const GADGET_PROJECTILE_SPEEDS: Readonly<Record<string, number>> = {
+  brawler_grapple: 900,
+  brawler_wavebreak: 1000,
+  mech_damagebank: 900,
+  assassin_toxicflask: 620,
+  hunter_spotter: 1100,
+  hazard_thermite: 560,
+  jester_mirrorshot: 820,
+};
+
+function isMeleeThreat(b: BrawlerState): boolean {
+  if (b.isZombie) {
+    return b.zombieArchetype !== 'spitter';
+  }
+  if (b.classId === 'brawler' || b.classId === 'mech' || b.classId === 'assassin') {
+    return true;
+  }
+  return b.classId === 'jester' && (b.jesterMode === 'slash' || b.jesterMode === 'shotgun');
+}
+
+function hashBotSlot(botId: string): number {
+  let h = 0;
+  for (let i = 0; i < botId.length; i++) {
+    h = (h * 31 + botId.charCodeAt(i)) | 0;
+  }
+  return Math.abs(h);
+}
+
 /**
- * Per-bot Mistreevous BehaviourTree controller running at 10 Hz (scaled by difficulty).
- * Evaluates tactical priorities (dodge > retreat > heal_ally > contest_core > bush_ambush > combat_engage)
- * and outputs steering, aim, Attack, Super, and Universal Flash decisions.
+ * Per-bot Mistreevous BehaviourTree controller running at ~8-12 Hz (scaled by difficulty).
+ * Supports all 4 modes (Core Grab, Star-Bounty, Cyber Control KOTH, PvE Cyber-Zombies Horde),
+ * Jump Pads, Overcharge Nodes, role-authentic micro, and all 24 gadgets (including 2-press Damage Bank).
  */
 export class BotBehaviorAgent {
   public readonly botId: string;
+  private readonly botSlotHash: number;
   private readonly tree: BehaviourTree;
   private readonly pathfinder: Pathfinder;
   private profile: DifficultyProfile;
@@ -154,6 +214,8 @@ export class BotBehaviorAgent {
   private fireGateTimer = 0;
   private strafeTimer = 0;
   private strafeSign = 1;
+  private padCommitTimer = 0;
+  private committedPadId: string | null = null;
 
   // Hysteresis & tactical memory
   private isRetreating = false;
@@ -165,6 +227,10 @@ export class BotBehaviorAgent {
   private lastKnownEnemyPos: Vec2 | null = null;
   private lastKnownEnemyAge = 99;
   private lastTargetId: string | null = null;
+
+  // Scratch vectors to avoid per-tick garbage collection spikes
+  private readonly scratchBotPos: Vec2 = { x: 0, y: 0 };
+  private readonly scratchTargetPos: Vec2 = { x: 0, y: 0 };
 
   // Per-tick live context read by Mistreevous guards & actions
   private currentMatch!: MatchState;
@@ -178,6 +244,8 @@ export class BotBehaviorAgent {
   private currentTarget: BrawlerState | null = null;
   private currentInjuredAlly: BrawlerState | null = null;
   private currentCore: CorePickup | null = null;
+  private currentOvercharge: OverchargeNodeState | null = null;
+  private currentSupplyDrop: SupplyDropState | null = null;
   private currentActiveNode = 'combatEngage';
   private currentBtStatus = 'RUNNING';
 
@@ -190,10 +258,11 @@ export class BotBehaviorAgent {
     staggerOffsetSec = 0
   ) {
     this.botId = botId;
+    this.botSlotHash = hashBotSlot(botId);
     this.profile = profile;
     this.pathfinder = pathfinder;
     this.btTimer = staggerOffsetSec;
-    this.strafeSign = Math.random() < 0.5 ? 1 : -1;
+    this.strafeSign = (this.botSlotHash & 1) === 0 ? 1 : -1;
 
     this.decision = {
       steering: {
@@ -216,12 +285,20 @@ export class BotBehaviorAgent {
     };
 
     const agentBindings = {
+      canZombieBehavior: () => this.guardZombieBehavior(),
+      zombieAct: () => this.actZombie(),
       canDodgeHazard: () => this.guardDodgeHazard(),
       dodgeHazard: () => this.actDodgeHazard(),
       canRetreat: () => this.guardRetreat(),
       retreatToSafety: () => this.actRetreat(),
       canHealAlly: () => this.guardHealAlly(),
       healInjuredAlly: () => this.actHealAlly(),
+      canGrabOvercharge: () => this.guardGrabOvercharge(),
+      grabOvercharge: () => this.actGrabOvercharge(),
+      canGrabSupplyDrop: () => this.guardGrabSupplyDrop(),
+      grabSupplyDrop: () => this.actGrabSupplyDrop(),
+      canContestControl: () => this.guardContestControl(),
+      contestControl: () => this.actContestControl(),
       canContestCore: () => this.guardContestCore(),
       contestCore: () => this.actContestCore(),
       canBushAmbush: () => this.guardBushAmbush(),
@@ -244,12 +321,15 @@ export class BotBehaviorAgent {
     this.ambushBushPos = null;
     this.dodgeCommitted = false;
     this.dodgeRollCooldown = 0;
+    this.padCommitTimer = 0;
+    this.committedPadId = null;
     this.lastKnownEnemyPos = null;
     this.lastKnownEnemyAge = 99;
     this.lastTargetId = null;
     this.reactionTimer = 0;
     this.fireGateTimer = 0;
-    this.decision.aimAngle = bot.aimAngle;
+    // Symmetrical initial facing toward arena center (no Blue/Red directional bias)
+    this.decision.aimAngle = bot.team === 'blue' ? -Math.PI * 0.5 : Math.PI * 0.5;
     this.decision.wantAttack = false;
     this.decision.wantSuper = false;
     this.decision.wantFlash = false;
@@ -258,8 +338,9 @@ export class BotBehaviorAgent {
   }
 
   /**
-   * Advances timers at 60 Hz, steps the Mistreevous BehaviorTree at ~10 Hz,
-   * and returns one-frame Attack / Super / Flash triggers + continuous steering request.
+   * Advances timers at 60 Hz, steps the Mistreevous BehaviorTree at ~8-12 Hz,
+   * and returns one-frame Attack / Super / Flash / Gadget triggers + continuous steering request.
+   * Zero heavy raycasts on non-BT frames to keep CPU usage minimal.
    */
   public update(match: MatchState, bot: BrawlerState, dt: number): BotDecision {
     this.currentMatch = match;
@@ -275,15 +356,28 @@ export class BotBehaviorAgent {
       if (!bot.alive) {
         this.isRetreating = false;
         this.ambushBushPos = null;
+        this.committedPadId = null;
+        this.padCommitTimer = 0;
       }
       this.decision.intent = bot.stunTimer > 0 ? 'stunned' : 'respawning';
       this.decision.btStatus = 'IDLE';
-      this.decision.steering = {
-        mode: 'hold',
-        path: [],
-        targetPos: null,
-        fleePos: null,
-      };
+      this.decision.steering.mode = 'hold';
+      this.decision.steering.path = [];
+      this.decision.steering.targetPos = null;
+      this.decision.steering.fleePos = null;
+      return this.decision;
+    }
+
+    // While launched airborne from a Jump Pad, track target aim and wait for landing
+    if (bot.jumpAirTimer > 0) {
+      this.committedPadId = null;
+      this.padCommitTimer = 0;
+      this.decision.intent = 'airborne_jump';
+      this.decision.btStatus = 'AIRBORNE';
+      this.decision.steering.mode = 'hold';
+      this.decision.steering.path = [];
+      this.decision.steering.targetPos = null;
+      this.decision.steering.fleePos = null;
       return this.decision;
     }
 
@@ -292,15 +386,21 @@ export class BotBehaviorAgent {
     this.fireGateTimer = Math.max(0, this.fireGateTimer - dt);
     this.dodgeRollCooldown = Math.max(0, this.dodgeRollCooldown - dt);
     this.ambushCooldown = Math.max(0, this.ambushCooldown - dt);
+    this.padCommitTimer = Math.max(0, this.padCommitTimer - dt);
+    if (this.padCommitTimer <= 0) {
+      this.committedPadId = null;
+    }
     this.lastKnownEnemyAge += dt;
     this.strafeTimer -= dt;
     if (this.strafeTimer <= 0) {
-      this.strafeTimer = 0.7 + Math.random() * 0.9;
+      this.strafeTimer = 0.65 + Math.random() * 0.85;
       this.strafeSign = Math.random() < 0.5 ? 1 : -1;
     }
 
     if (this.btTimer <= 0) {
-      this.btTimer = this.profile.btIntervalSec;
+      this.btTimer = bot.isZombie
+        ? Math.max(0.12, this.profile.btIntervalSec)
+        : this.profile.btIntervalSec;
       this.refreshPerception(match, bot);
       this.tree.step();
       this.currentBtStatus = this.tree.getState();
@@ -308,27 +408,47 @@ export class BotBehaviorAgent {
       this.decision.activeNode = this.currentActiveNode;
       this.decision.dangerScore = this.currentDanger.score;
     } else if (this.decision.steering.targetPos) {
-      // Refresh cached path reference at 60 Hz (Pathfinder internally throttles A* to 4 Hz)
-      this.decision.steering.path = this.pathfinder.requestPath(
-        bot.id,
-        { x: bot.x, y: bot.y },
-        this.decision.steering.targetPos
-      );
+      // O(1) cached path read at 60 Hz — zero raycasts between BT ticks!
+      const cached = this.pathfinder.getPath(bot.id);
+      if (cached.length > 0) {
+        this.decision.steering.path = cached;
+      }
     }
 
     return this.decision;
   }
 
   private refreshPerception(match: MatchState, bot: BrawlerState): void {
-    this.currentDanger = this.assessDanger(match, bot);
     this.currentTarget = this.selectBestEnemy(match, bot);
+
+    if (bot.isZombie) {
+      this.currentDanger.score = 0;
+      this.currentDanger.critical = false;
+      this.currentDanger.escapePos = null;
+      this.currentDanger.fleeCenter = null;
+      this.currentInjuredAlly = null;
+      this.currentCore = null;
+      this.currentOvercharge = null;
+      this.currentSupplyDrop = null;
+      return;
+    }
+
+    this.currentDanger = this.assessDanger(match, bot);
     this.currentInjuredAlly =
       bot.classId === 'medic' ? this.selectInjuredAlly(match, bot) : null;
     this.currentCore =
       match.config.mode === 'core_grab' ? this.selectBestCore(match, bot) : null;
+    this.currentOvercharge = this.selectBestOvercharge(match, bot);
+    this.currentSupplyDrop =
+      match.config.mode === 'horde' ? this.selectBestSupplyDrop(match, bot) : null;
 
     if (this.currentTarget) {
-      this.lastKnownEnemyPos = { x: this.currentTarget.x, y: this.currentTarget.y };
+      if (!this.lastKnownEnemyPos) {
+        this.lastKnownEnemyPos = { x: this.currentTarget.x, y: this.currentTarget.y };
+      } else {
+        this.lastKnownEnemyPos.x = this.currentTarget.x;
+        this.lastKnownEnemyPos.y = this.currentTarget.y;
+      }
       this.lastKnownEnemyAge = 0;
       if (this.lastTargetId !== this.currentTarget.id) {
         this.lastTargetId = this.currentTarget.id;
@@ -341,7 +461,7 @@ export class BotBehaviorAgent {
     if (this.currentDanger.score >= 0.45) {
       if (this.dodgeRollCooldown <= 0) {
         this.dodgeCommitted = Math.random() < this.profile.dodgeChance;
-        this.dodgeRollCooldown = 0.45;
+        this.dodgeRollCooldown = 0.4;
       }
     } else {
       this.dodgeCommitted = false;
@@ -350,31 +470,54 @@ export class BotBehaviorAgent {
 
   // ==================== BT Guards ====================
 
+  private guardZombieBehavior(): boolean {
+    return this.currentBot.isZombie === true;
+  }
+
   private guardDodgeHazard(): boolean {
-    return this.currentDanger.score >= 0.45 && this.dodgeCommitted && this.currentDanger.escapePos !== null;
+    return (
+      this.currentDanger.score >= 0.45 &&
+      this.dodgeCommitted &&
+      this.currentDanger.escapePos !== null
+    );
   }
 
   private guardRetreat(): boolean {
     const bot = this.currentBot;
+    const match = this.currentMatch;
     const hpRatio = bot.hp / Math.max(1, bot.maxHp);
     const enemyNear =
       this.currentTarget !== null &&
       Math.hypot(this.currentTarget.x - bot.x, this.currentTarget.y - bot.y) < 6.5 * TILE_SIZE;
 
+    // Never abandon a critical Overtime control contest unless on the brink of death
+    if (
+      match.config.mode === 'control' &&
+      match.controlZone?.overtime &&
+      hpRatio > 0.16
+    ) {
+      this.isRetreating = false;
+      return false;
+    }
+
     if (this.isRetreating) {
-      // Hysteresis: recover above 46% HP (or 55% if still under pressure)
-      const recoverThreshold = enemyNear ? 0.55 : 0.44;
+      const recoverThreshold = enemyNear ? 0.56 : 0.45;
       if (hpRatio >= recoverThreshold) {
         this.isRetreating = false;
       }
     } else {
-      const lowHp = hpRatio < 0.3;
+      const lowHp = hpRatio < 0.29;
       const highCoreCaution =
-        this.currentMatch.config.mode === 'core_grab' &&
+        match.config.mode === 'core_grab' &&
         bot.coresHeld >= 5 &&
-        hpRatio < 0.45 &&
+        hpRatio < 0.46 &&
         enemyNear;
-      if (lowHp || highCoreCaution) {
+      const highBountyCaution =
+        match.config.mode === 'bounty' &&
+        bot.bountyValue >= 5 &&
+        hpRatio < 0.48 &&
+        enemyNear;
+      if (lowHp || highCoreCaution || highBountyCaution) {
         this.isRetreating = true;
       }
     }
@@ -384,7 +527,78 @@ export class BotBehaviorAgent {
 
   private guardHealAlly(): boolean {
     if (this.currentBot.classId !== 'medic') return false;
+    // While Red Circuit is active, Medic heals allies by shooting enemies — let combat handle it!
+    if (this.currentBot.gadgetId === 'medic_redgun' && this.currentBot.gadget.active && this.currentTarget) {
+      return false;
+    }
     return this.currentInjuredAlly !== null;
+  }
+
+  private guardGrabOvercharge(): boolean {
+    if (!this.currentOvercharge) return false;
+    const bot = this.currentBot;
+    if (bot.overchargeTimer > 2.5) return false;
+
+    const match = this.currentMatch;
+    // Do not detour far for overcharge if enemy is actively capturing or about to win Control / Core Grab
+    if (match.config.mode === 'control' && match.controlZone) {
+      const cz = match.controlZone;
+      const enemyProg = bot.team === 'blue' ? cz.redProgress : cz.blueProgress;
+      const enemyOwnedUncontested =
+        cz.controllingTeam !== null && cz.controllingTeam !== bot.team && !cz.contested;
+      if (cz.overtime || enemyProg >= 80) return false;
+      if (enemyOwnedUncontested) {
+        const distOc = Math.hypot(
+          this.currentOvercharge.x - bot.x,
+          this.currentOvercharge.y - bot.y
+        );
+        if (distOc > 3.5 * TILE_SIZE) return false;
+      }
+    }
+    if (match.config.mode === 'core_grab') {
+      const enemyCd =
+        bot.team === 'blue' ? match.redCountdownTimer : match.blueCountdownTimer;
+      if (enemyCd > 0) return false;
+    }
+
+    return true;
+  }
+
+  private guardGrabSupplyDrop(): boolean {
+    if (this.currentMatch.config.mode !== 'horde') return false;
+    return this.currentSupplyDrop !== null;
+  }
+
+  private guardContestControl(): boolean {
+    if (this.currentMatch.config.mode !== 'control') return false;
+    const cz = this.currentMatch.controlZone;
+    if (!cz) return false;
+
+    const bot = this.currentBot;
+    const distToZone = Math.hypot(cz.x - bot.x, cz.y - bot.y);
+    const enemyOwned = cz.controllingTeam !== null && cz.controllingTeam !== bot.team;
+    const weOwnUncontested = cz.controllingTeam === bot.team && !cz.contested;
+
+    // Always contest if enemy owns, contested, overtime, or neutral
+    if (cz.overtime || cz.contested || enemyOwned || cz.controllingTeam === null) {
+      return true;
+    }
+
+    // If we own the zone cleanly, stay near/inside zone unless actively chasing a close kill
+    if (weOwnUncontested) {
+      const closeTarget =
+        this.currentTarget !== null &&
+        Math.hypot(this.currentTarget.x - bot.x, this.currentTarget.y - bot.y) < 4.5 * TILE_SIZE;
+      if (distToZone > cz.radius * 1.15 && !closeTarget) {
+        return true;
+      }
+      // Keep at least 1 ally inside the zone
+      const allyCount = bot.team === 'blue' ? cz.blueCount : cz.redCount;
+      if (allyCount === 0) return true;
+      return !closeTarget;
+    }
+
+    return false;
   }
 
   private guardContestCore(): boolean {
@@ -399,35 +613,35 @@ export class BotBehaviorAgent {
 
     if (this.currentCore !== null) return true;
 
-    // Contest central spawner shortly before next core appears if not mid-duel
     const closeEnemy =
       this.currentTarget !== null &&
       Math.hypot(this.currentTarget.x - bot.x, this.currentTarget.y - bot.y) < 3.6 * TILE_SIZE;
-    return this.currentMatch.coreSpawnTimer <= 2.5 && !closeEnemy;
+    return this.currentMatch.coreSpawnTimer <= 2.8 && !closeEnemy;
   }
 
   private guardBushAmbush(): boolean {
     const bot = this.currentBot;
+    const match = this.currentMatch;
+    if (match.config.mode === 'horde') return false;
+
     const hpRatio = bot.hp / Math.max(1, bot.maxHp);
-    if (hpRatio < 0.4 || bot.revealedTimer && bot.revealedTimer > 0) {
+    if (hpRatio < 0.42 || (bot.revealedTimer && bot.revealedTimer > 0)) {
       this.ambushBushPos = null;
       return false;
     }
-    if (bot.coresHeld >= 6 || this.ambushCooldown > 0) {
+    if (bot.coresHeld >= 5 || this.ambushCooldown > 0) {
       this.ambushBushPos = null;
       return false;
     }
 
-    // Assassins, Brawlers, Jesters, and Glitchers excel at bush ambushes
+    // Assassins, Brawlers, Jesters, and Glitchers excel at bush flanks/ambushes
     const ambushClass =
       bot.classId === 'assassin' ||
       bot.classId === 'brawler' ||
       bot.classId === 'jester' ||
-      bot.classId === 'glitcher' ||
-      bot.classId === 'mech';
+      bot.classId === 'glitcher';
     if (!ambushClass) return false;
 
-    // Don't bush-camp if already dueling someone within combat range outside a bush
     const engageCheckTiles =
       bot.classId === 'jester' && bot.jesterMode === 'gun'
         ? 7.0
@@ -444,16 +658,16 @@ export class BotBehaviorAgent {
 
     if (this.ambushBushPos) {
       this.ambushTimer += this.profile.btIntervalSec;
-      if (this.ambushTimer > 4.2) {
+      if (this.ambushTimer > 3.8) {
         this.ambushBushPos = null;
         this.ambushTimer = 0;
-        this.ambushCooldown = 8.0;
+        this.ambushCooldown = 7.5;
         return false;
       }
       return true;
     }
 
-    const bush = this.findTacticalBush(this.currentMatch, bot);
+    const bush = this.findTacticalBush(match, bot);
     if (bush) {
       this.ambushBushPos = bush;
       this.ambushTimer = 0;
@@ -464,10 +678,171 @@ export class BotBehaviorAgent {
 
   // ==================== BT Actions ====================
 
+  /**
+   * Dedicated PvE Cyber-Zombie AI (Runner, Spitter, Brute, Boss) for 'horde' mode.
+   * Runners fan out into flanking pack vectors around cover; Spitters hold fair mid-range
+   * sightlines; Brutes & Bosses apply frontal pressure and weave telegraphed slams.
+   */
+  private actZombie(): State {
+    const bot = this.currentBot;
+    const archetype = bot.zombieArchetype ?? 'runner';
+    const target = this.currentTarget;
+    this.currentActiveNode = `zombie_${archetype}`;
+
+    if (!target) {
+      const center = tileToWorldCenter(CENTRAL_CORE_TILE.x, CENTRAL_CORE_TILE.y);
+      const path = this.requestBotPath(bot, center);
+      this.decision.steering = {
+        mode: 'seek',
+        path,
+        targetPos: center,
+        fleePos: null,
+      };
+      this.decision.targetPos = center;
+      this.decision.targetId = null;
+      this.decision.intent = `zombie_${archetype}_advance`;
+      this.decision.aimAngle = Math.atan2(center.y - bot.y, center.x - bot.x);
+      return State.SUCCEEDED;
+    }
+
+    const classDef = getClassDef(bot.classId);
+    const dx = target.x - bot.x;
+    const dy = target.y - bot.y;
+    const dist = Math.hypot(dx, dy);
+    const aimAngle = this.computeAimAngle(bot, target, classDef.projectileSpeed);
+    this.decision.aimAngle = aimAngle;
+    this.decision.targetId = target.id;
+    this.decision.targetPos = { x: target.x, y: target.y };
+
+    if (archetype === 'spitter') {
+      // Spitters hold mid-range angles (4.2..6.5 tiles) and spread laterally so they don't stack
+      const hasLos = this.hasBotLos(bot, target, 4);
+      let moveGoal: Vec2 = { x: target.x, y: target.y };
+      let mode: 'seek' | 'arrive' | 'flee' = 'seek';
+      let fleePos: Vec2 | null = null;
+      const flankBias = ((this.botSlotHash % 3) - 1) * 0.45;
+      if (dist < 3.8 * TILE_SIZE && hasLos) {
+        mode = 'flee';
+        fleePos = { x: target.x, y: target.y };
+        const away = Math.atan2(bot.y - target.y, bot.x - target.x) + flankBias * 0.5;
+        moveGoal = this.clampWalkableGoal(
+          bot.x + Math.cos(away) * 2.6 * TILE_SIZE,
+          bot.y + Math.sin(away) * 2.6 * TILE_SIZE,
+          bot
+        );
+      } else if (dist <= 6.4 * TILE_SIZE && hasLos) {
+        mode = 'arrive';
+        const angFromTarget = Math.atan2(bot.y - target.y, bot.x - target.x);
+        moveGoal = this.clampWalkableGoal(
+          target.x + Math.cos(angFromTarget + this.strafeSign * 0.35 + flankBias) * 5.2 * TILE_SIZE,
+          target.y + Math.sin(angFromTarget + this.strafeSign * 0.35 + flankBias) * 5.2 * TILE_SIZE,
+          bot
+        );
+      }
+      const path = this.requestBotPath(bot, moveGoal);
+      this.decision.steering = {
+        mode,
+        path,
+        targetPos: moveGoal,
+        fleePos,
+        strafeSign: hasLos ? this.strafeSign : 0,
+        strafeWeight: hasLos ? 0.34 : 0,
+        arriveTolerance: 22,
+      };
+      this.decision.intent = 'zombie_spitter_fire';
+      if (
+        hasLos &&
+        dist <= Math.max(6.8, classDef.rangeTiles) * TILE_SIZE &&
+        bot.ammo >= 1 &&
+        bot.fireCooldown <= 0
+      ) {
+        this.decision.wantAttack = true;
+      }
+      return State.SUCCEEDED;
+    }
+
+    if (archetype === 'boss') {
+      // Boss (Apex / Omega): weaves forward pressure, triggers shockwave slam / taunt & cleaves
+      const enraged = this.currentMatch.horde?.bossEnraged ?? false;
+      const goalPos: Vec2 = { x: target.x, y: target.y };
+      const path = this.requestBotPath(bot, goalPos);
+      this.decision.steering = {
+        mode: 'seek',
+        path,
+        targetPos: goalPos,
+        fleePos: null,
+        strafeSign: dist > 2.2 * TILE_SIZE && dist < 5.5 * TILE_SIZE ? this.strafeSign : 0,
+        strafeWeight: enraged ? 0.24 : 0.14,
+      };
+      this.decision.intent = enraged ? 'zombie_boss_enraged' : 'zombie_boss_crush';
+      if (bot.superCharge >= 1 && dist <= 4.6 * TILE_SIZE) {
+        this.decision.wantSuper = true;
+      } else if (
+        bot.gadget.cooldown <= 0 &&
+        dist > 2.2 * TILE_SIZE &&
+        dist <= 4.8 * TILE_SIZE
+      ) {
+        this.decision.wantGadget = true;
+      } else if (
+        dist <= Math.max(3.1, classDef.rangeTiles) * TILE_SIZE &&
+        bot.ammo >= 1 &&
+        bot.fireCooldown <= 0
+      ) {
+        this.decision.wantAttack = true;
+      }
+      return State.SUCCEEDED;
+    }
+
+    // Runner & Brute: pack flanking! Runners offset approach angle by slot so packs pincer around cover
+    const isRunner = archetype === 'runner';
+    let moveGoal: Vec2 = { x: target.x, y: target.y };
+    if (isRunner && dist > 3.2 * TILE_SIZE && dist < 9.5 * TILE_SIZE) {
+      const slot = (this.botSlotHash % 3) - 1; // -1 left flank, 0 center, +1 right flank
+      if (slot !== 0) {
+        const toBotAngle = Math.atan2(bot.y - target.y, bot.x - target.x);
+        const flankAngle = toBotAngle + slot * 0.65;
+        const flankDist = Math.max(2.0 * TILE_SIZE, dist * 0.45);
+        moveGoal = this.clampWalkableGoal(
+          target.x + Math.cos(flankAngle) * flankDist,
+          target.y + Math.sin(flankAngle) * flankDist,
+          bot
+        );
+      }
+    }
+    const navGoal = isRunner
+      ? this.maybeDetourViaJumpPad(this.currentMatch, bot, moveGoal)
+      : moveGoal;
+    const path = this.requestBotPath(bot, navGoal);
+    this.decision.steering = {
+      mode: 'seek',
+      path,
+      targetPos: navGoal,
+      fleePos: null,
+      strafeSign: isRunner && dist > 2.2 * TILE_SIZE ? this.strafeSign : 0,
+      strafeWeight: isRunner && dist > 2.2 * TILE_SIZE ? 0.28 : 0,
+    };
+    this.decision.intent = isRunner ? 'zombie_runner_flank' : 'zombie_brute_smash';
+
+    const attackReach = Math.max(classDef.rangeTiles, isRunner ? 2.6 : 2.8) * TILE_SIZE;
+    if (bot.superCharge >= 1 && !isRunner && dist <= 3.6 * TILE_SIZE) {
+      this.decision.wantSuper = true;
+    } else if (
+      !isRunner &&
+      bot.gadget.cooldown <= 0 &&
+      dist > 2.0 * TILE_SIZE &&
+      dist <= 4.5 * TILE_SIZE
+    ) {
+      this.decision.wantGadget = true;
+    } else if (dist <= attackReach && bot.ammo >= 1 && bot.fireCooldown <= 0) {
+      this.decision.wantAttack = true;
+    }
+    return State.SUCCEEDED;
+  }
+
   private actDodgeHazard(): State {
     const bot = this.currentBot;
     const escapePos = this.currentDanger.escapePos ?? this.getSafestSpawnPos(bot);
-    const path = this.pathfinder.requestPath(bot.id, { x: bot.x, y: bot.y }, escapePos, true);
+    const path = this.requestBotPath(bot, escapePos, true);
 
     this.decision.steering = {
       mode: 'seek',
@@ -484,12 +859,20 @@ export class BotBehaviorAgent {
     if (
       this.currentDanger.critical &&
       bot.flashCooldown <= 0 &&
-      bot.hp / Math.max(1, bot.maxHp) < 0.72 &&
+      bot.hp / Math.max(1, bot.maxHp) < 0.78 &&
       Math.random() < this.profile.flashChance
     ) {
       this.decision.aimAngle = Math.atan2(escapePos.y - bot.y, escapePos.x - bot.x);
       this.decision.wantFlash = true;
-    } else if (this.currentTarget) {
+      return State.SUCCEEDED;
+    }
+
+    // Also allow defensive emergency gadgets while dodging (e.g. Global Heal, Bulwark, Concussion)
+    if (this.tryDefensiveGadget(bot, this.currentTarget)) {
+      return State.SUCCEEDED;
+    }
+
+    if (this.currentTarget) {
       this.tryFireAtTarget(bot, this.currentTarget, false);
     }
 
@@ -499,7 +882,7 @@ export class BotBehaviorAgent {
   private actRetreat(): State {
     const bot = this.currentBot;
     const safePos = this.findRetreatDestination(this.currentMatch, bot);
-    const path = this.pathfinder.requestPath(bot.id, { x: bot.x, y: bot.y }, safePos);
+    const path = this.requestBotPath(bot, safePos);
 
     this.decision.steering = {
       mode: 'arrive',
@@ -513,11 +896,17 @@ export class BotBehaviorAgent {
     this.decision.intent = 'retreat';
     this.currentActiveNode = 'retreat';
 
-    // Defensive Super when low HP and threatened
     const nearestDist = this.currentTarget
       ? Math.hypot(this.currentTarget.x - bot.x, this.currentTarget.y - bot.y)
       : Infinity;
     const hpRatio = bot.hp / Math.max(1, bot.maxHp);
+
+    // Defensive gadgets while retreating (Global Heal, Bulwark, Concussion, Adrenaline, Lucky Draw)
+    if (this.tryDefensiveGadget(bot, this.currentTarget)) {
+      return State.SUCCEEDED;
+    }
+
+    // Defensive Super when low HP and threatened
     if (
       bot.superCharge >= 1 &&
       Math.random() < this.profile.superChance &&
@@ -528,13 +917,14 @@ export class BotBehaviorAgent {
     ) {
       this.decision.aimAngle = Math.atan2(safePos.y - bot.y, safePos.x - bot.x);
       this.decision.wantSuper = true;
+      return State.SUCCEEDED;
     }
 
     // Defensive Flash away from close pursuer
     if (
-      nearestDist < 175 &&
+      nearestDist < 190 &&
       bot.flashCooldown <= 0 &&
-      bot.hp / Math.max(1, bot.maxHp) < 0.28 &&
+      hpRatio < 0.34 &&
       Math.random() < this.profile.flashChance
     ) {
       this.decision.aimAngle = Math.atan2(safePos.y - bot.y, safePos.x - bot.x);
@@ -542,7 +932,6 @@ export class BotBehaviorAgent {
       return State.SUCCEEDED;
     }
 
-    // Kite backward if enemy is chasing within range
     if (this.currentTarget) {
       this.tryFireAtTarget(bot, this.currentTarget, false);
     }
@@ -558,37 +947,34 @@ export class BotBehaviorAgent {
     const classDef = getClassDef(bot.classId);
     const dist = Math.hypot(ally.x - bot.x, ally.y - bot.y);
     const maxRangePx = classDef.rangeTiles * TILE_SIZE;
-    const hasLos = this.pathfinder.hasLineOfSight(
-      { x: bot.x, y: bot.y },
-      { x: ally.x, y: ally.y },
-      6
-    );
+    const hasLos = this.hasBotLos(bot, ally, 6);
 
-    // Move to ~3.8 tiles from injured ally, avoiding close enemies
+    // Move to ~3.6 tiles from injured ally while staying clear of close melee threats
     let movePos: Vec2 = { x: ally.x, y: ally.y };
-    if (dist < 4.5 * TILE_SIZE && hasLos) {
+    if (dist < 4.6 * TILE_SIZE && hasLos) {
       const ang = Math.atan2(bot.y - ally.y, bot.x - ally.x);
       const desiredPos = {
-        x: ally.x + Math.cos(ang) * 3.5 * TILE_SIZE,
-        y: ally.y + Math.sin(ang) * 3.5 * TILE_SIZE,
+        x: ally.x + Math.cos(ang) * 3.4 * TILE_SIZE,
+        y: ally.y + Math.sin(ang) * 3.4 * TILE_SIZE,
       };
       if (this.pathfinder.isWalkableWorld(desiredPos.x, desiredPos.y, 18)) {
         movePos = desiredPos;
       }
     }
 
-    const path = this.pathfinder.requestPath(bot.id, { x: bot.x, y: bot.y }, movePos);
-    const closeEnemy =
+    const closeThreat =
       this.currentTarget &&
-      Math.hypot(this.currentTarget.x - bot.x, this.currentTarget.y - bot.y) < 3.0 * TILE_SIZE
+      Math.hypot(this.currentTarget.x - bot.x, this.currentTarget.y - bot.y) <
+        (isMeleeThreat(this.currentTarget) ? 4.2 : 3.0) * TILE_SIZE
         ? { x: this.currentTarget.x, y: this.currentTarget.y }
         : null;
 
+    const path = this.requestBotPath(bot, movePos);
     this.decision.steering = {
-      mode: dist <= 4.0 * TILE_SIZE && hasLos ? 'arrive' : 'seek',
+      mode: closeThreat ? 'flee' : dist <= 4.0 * TILE_SIZE && hasLos ? 'arrive' : 'seek',
       path,
       targetPos: movePos,
-      fleePos: closeEnemy,
+      fleePos: closeThreat,
       arriveTolerance: 24,
     };
     this.decision.targetPos = { x: ally.x, y: ally.y };
@@ -596,18 +982,25 @@ export class BotBehaviorAgent {
     this.decision.intent = 'heal_ally';
     this.currentActiveNode = 'heal_ally';
 
+    // Smart Medic gadgets directly inside heal_ally!
+    if (this.tryDefensiveGadget(bot, this.currentTarget)) {
+      return State.SUCCEEDED;
+    }
+
     // Heal Drone Super if ally is seriously hurt or multiple allies hurt
     if (
       bot.superCharge >= 1 &&
       dist <= 4.5 * TILE_SIZE &&
-      (ally.hp / Math.max(1, ally.maxHp) < 0.55 || this.countInjuredAllies(this.currentMatch, bot) >= 2) &&
+      (ally.hp / Math.max(1, ally.maxHp) < 0.58 ||
+        this.countInjuredAllies(this.currentMatch, bot) >= 2) &&
       Math.random() < this.profile.superChance
     ) {
       this.decision.aimAngle = Math.atan2(ally.y - bot.y, ally.x - bot.x);
       this.decision.wantSuper = true;
+      return State.SUCCEEDED;
     }
 
-    // Fire Bio-Pulse Bolt into ally
+    // Fire Bio-Pulse Bolt into injured ally
     if (
       dist <= maxRangePx * 0.96 &&
       hasLos &&
@@ -619,8 +1012,127 @@ export class BotBehaviorAgent {
       this.decision.aimAngle = lead;
       this.decision.wantAttack = true;
       this.fireGateTimer =
-        Math.max(classDef.attackCooldownSec, classDef.attackCooldownSec * this.profile.fireDelayMultiplier) +
-        this.profile.firePauseSec;
+        Math.max(
+          classDef.attackCooldownSec,
+          classDef.attackCooldownSec * this.profile.fireDelayMultiplier
+        ) + this.profile.firePauseSec;
+    }
+
+    return State.SUCCEEDED;
+  }
+
+  private actGrabOvercharge(): State {
+    const bot = this.currentBot;
+    const node = this.currentOvercharge;
+    if (!node) return State.FAILED;
+
+    const goalPos: Vec2 = { x: node.x, y: node.y };
+    const navGoal = this.maybeDetourViaJumpPad(this.currentMatch, bot, goalPos);
+    const path = this.requestBotPath(bot, navGoal);
+
+    this.decision.steering = {
+      mode: 'seek',
+      path,
+      targetPos: navGoal,
+      fleePos: null,
+    };
+    this.decision.targetPos = goalPos;
+    this.decision.targetId = this.currentTarget?.id ?? null;
+    this.decision.intent = 'grab_overcharge';
+    this.currentActiveNode = 'overcharge';
+
+    if (this.currentTarget) {
+      this.tryFireAtTarget(bot, this.currentTarget, true);
+    } else {
+      this.decision.aimAngle = Math.atan2(navGoal.y - bot.y, navGoal.x - bot.x);
+    }
+
+    return State.SUCCEEDED;
+  }
+
+  private actGrabSupplyDrop(): State {
+    const bot = this.currentBot;
+    const drop = this.currentSupplyDrop;
+    if (!drop) return State.FAILED;
+
+    const goalPos: Vec2 = { x: drop.x, y: drop.y };
+    const path = this.requestBotPath(bot, goalPos);
+
+    this.decision.steering = {
+      mode: 'seek',
+      path,
+      targetPos: goalPos,
+      fleePos: null,
+    };
+    this.decision.targetPos = goalPos;
+    this.decision.targetId = this.currentTarget?.id ?? null;
+    this.decision.intent = drop.kind === 'medkit' ? 'grab_medkit_drop' : 'grab_overcharge_drop';
+    this.currentActiveNode = 'supply_drop';
+
+    if (this.currentTarget) {
+      this.tryFireAtTarget(bot, this.currentTarget, true);
+    } else {
+      this.decision.aimAngle = Math.atan2(goalPos.y - bot.y, goalPos.x - bot.x);
+    }
+    return State.SUCCEEDED;
+  }
+
+  private actContestControl(): State {
+    const bot = this.currentBot;
+    const match = this.currentMatch;
+    const cz = match.controlZone;
+    if (!cz) return State.FAILED;
+
+    const slotPos = this.computeControlZoneSlot(match, bot, cz.x, cz.y, cz.radius);
+    const navGoal = this.maybeDetourViaJumpPad(match, bot, slotPos);
+    const distToSlot = Math.hypot(navGoal.x - bot.x, navGoal.y - bot.y);
+    const path = this.requestBotPath(bot, navGoal);
+
+    // Check if a close melee enemy is pressuring a squishy bot inside the zone
+    let fleePos: Vec2 | null = null;
+    const isBackliner =
+      bot.classId === 'hunter' ||
+      bot.classId === 'medic' ||
+      bot.classId === 'hazard' ||
+      bot.classId === 'glitcher';
+    if (
+      isBackliner &&
+      this.currentTarget &&
+      isMeleeThreat(this.currentTarget) &&
+      Math.hypot(this.currentTarget.x - bot.x, this.currentTarget.y - bot.y) < 3.4 * TILE_SIZE
+    ) {
+      fleePos = { x: this.currentTarget.x, y: this.currentTarget.y };
+    }
+
+    const insideZone = Math.hypot(bot.x - cz.x, bot.y - cz.y) <= cz.radius * 0.96;
+    this.decision.steering = {
+      mode: fleePos ? 'flee' : insideZone && distToSlot < 32 ? 'arrive' : 'seek',
+      path,
+      targetPos: navGoal,
+      fleePos,
+      strafeSign: insideZone && this.currentTarget ? this.strafeSign : 0,
+      strafeWeight: insideZone && this.currentTarget ? 0.34 : 0,
+      arriveTolerance: 22,
+    };
+    this.decision.targetPos = slotPos;
+    this.decision.targetId = this.currentTarget?.id ?? null;
+    this.decision.intent = cz.overtime
+      ? 'control_overtime'
+      : cz.contested
+        ? 'control_contest'
+        : 'control_capture';
+    this.currentActiveNode = 'contest_control';
+
+    // Lay mines / barriers / burn fields on the zone even before firing
+    if (this.tryObjectiveGadget(bot, cz.x, cz.y)) {
+      return State.SUCCEEDED;
+    }
+
+    if (this.currentTarget) {
+      this.tryFireAtTarget(bot, this.currentTarget, true);
+    } else {
+      const lookY = bot.team === 'blue' ? cz.y - 3 * TILE_SIZE : cz.y + 3 * TILE_SIZE;
+      this.decision.aimAngle = Math.atan2(lookY - bot.y, cz.x - bot.x);
     }
 
     return State.SUCCEEDED;
@@ -646,13 +1158,14 @@ export class BotBehaviorAgent {
       ? { x: this.currentCore.x, y: this.currentCore.y }
       : tileToWorldCenter(CENTRAL_CORE_TILE.x, CENTRAL_CORE_TILE.y);
 
-    const path = this.pathfinder.requestPath(bot.id, { x: bot.x, y: bot.y }, goalPos);
-    const dist = Math.hypot(goalPos.x - bot.x, goalPos.y - bot.y);
+    const navGoal = this.maybeDetourViaJumpPad(match, bot, goalPos);
+    const path = this.requestBotPath(bot, navGoal);
+    const dist = Math.hypot(navGoal.x - bot.x, navGoal.y - bot.y);
 
     this.decision.steering = {
       mode: this.currentCore ? 'seek' : 'arrive',
       path,
-      targetPos: goalPos,
+      targetPos: navGoal,
       fleePos: null,
       strafeSign: dist < 4.5 * TILE_SIZE ? this.strafeSign : 0,
       strafeWeight: dist < 4.5 * TILE_SIZE ? 0.25 : 0,
@@ -662,11 +1175,10 @@ export class BotBehaviorAgent {
     this.decision.intent = this.currentCore ? 'collect_core' : 'contest_core';
     this.currentActiveNode = 'contest_core';
 
-    // Shoot visible enemies while contesting/collecting cores
     if (this.currentTarget) {
       this.tryFireAtTarget(bot, this.currentTarget, true);
     } else {
-      this.decision.aimAngle = Math.atan2(goalPos.y - bot.y, goalPos.x - bot.x);
+      this.decision.aimAngle = Math.atan2(navGoal.y - bot.y, navGoal.x - bot.x);
     }
 
     return State.SUCCEEDED;
@@ -680,18 +1192,16 @@ export class BotBehaviorAgent {
     const classDef = getClassDef(bot.classId);
     const target = this.currentTarget;
 
-    // Check if an enemy walked into lethal ambush distance
     if (target) {
       const dist = Math.hypot(target.x - bot.x, target.y - bot.y);
       const triggerRangePx =
         classDef.rangeTiles <= 3.5
-          ? classDef.rangeTiles * TILE_SIZE * 1.15
+          ? classDef.rangeTiles * TILE_SIZE * 1.25
           : Math.min(classDef.rangeTiles, 6.5) * TILE_SIZE;
 
       if (bot.inBush && dist <= triggerRangePx) {
-        // Spring the ambush!
         this.ambushBushPos = null;
-        this.ambushCooldown = 8.0;
+        this.ambushCooldown = 7.5;
         this.engageTarget(bot, target, 'bush_ambush_strike');
         this.currentActiveNode = 'bush_ambush';
         return State.SUCCEEDED;
@@ -699,10 +1209,7 @@ export class BotBehaviorAgent {
     }
 
     const distToBush = Math.hypot(bushPos.x - bot.x, bushPos.y - bot.y);
-    const path =
-      distToBush > 20
-        ? this.pathfinder.requestPath(bot.id, { x: bot.x, y: bot.y }, bushPos)
-        : [];
+    const path = distToBush > 20 ? this.requestBotPath(bot, bushPos) : [];
 
     this.decision.steering = {
       mode: distToBush <= 18 ? 'hold' : 'arrive',
@@ -734,29 +1241,29 @@ export class BotBehaviorAgent {
       return State.SUCCEEDED;
     }
 
-    // No visible enemy: advance toward last seen position or center arena
     const patrolGoal =
       this.lastKnownEnemyPos && this.lastKnownEnemyAge < 3.5
         ? this.lastKnownEnemyPos
         : this.getDefaultAdvanceTarget(this.currentMatch, bot);
 
-    const path = this.pathfinder.requestPath(bot.id, { x: bot.x, y: bot.y }, patrolGoal);
+    const navGoal = this.maybeDetourViaJumpPad(this.currentMatch, bot, patrolGoal);
+    const path = this.requestBotPath(bot, navGoal);
     this.decision.steering = {
       mode: 'arrive',
       path,
-      targetPos: patrolGoal,
+      targetPos: navGoal,
       fleePos: null,
       arriveTolerance: 28,
     };
     this.decision.targetPos = patrolGoal;
     this.decision.targetId = null;
     this.decision.intent = 'patrol_advance';
-    this.decision.aimAngle = Math.atan2(patrolGoal.y - bot.y, patrolGoal.x - bot.x);
+    this.decision.aimAngle = Math.atan2(navGoal.y - bot.y, navGoal.x - bot.x);
 
     return State.SUCCEEDED;
   }
 
-  // ==================== Combat & Positioning ====================
+  // ==================== Combat & Role-Authentic Micro ====================
 
   private engageTarget(bot: BrawlerState, target: BrawlerState, intentLabel: string): void {
     const classDef = getClassDef(bot.classId);
@@ -764,14 +1271,18 @@ export class BotBehaviorAgent {
     const dx = target.x - bot.x;
     const dy = target.y - bot.y;
     const dist = Math.hypot(dx, dy);
+
+    const scopeWallPierce = bot.gadgetId === 'hunter_scope' && bot.gadget.active;
     const hasLos =
       classDef.aimType === 'lob' ||
-      this.pathfinder.hasLineOfSight({ x: bot.x, y: bot.y }, { x: target.x, y: target.y }, 4);
+      scopeWallPierce ||
+      this.hasBotLos(bot, target, 4);
 
     // Determine optimal engagement range per class archetype
     let minPreferredPx: number;
     let maxPreferredPx: number;
     let strafeWeight = 0.35;
+    const targetIsMelee = isMeleeThreat(target);
 
     switch (bot.classId) {
       case 'brawler':
@@ -779,15 +1290,15 @@ export class BotBehaviorAgent {
       case 'assassin':
         minPreferredPx = 0;
         maxPreferredPx = maxRangePx * 0.78;
-        strafeWeight = 0.22;
+        strafeWeight = bot.classId === 'assassin' ? 0.3 : 0.2;
         break;
       case 'hunter':
-        minPreferredPx = 5.2 * TILE_SIZE;
+        minPreferredPx = (targetIsMelee ? 6.2 : 5.2) * TILE_SIZE;
         maxPreferredPx = Math.min(classDef.rangeTiles, 9.5) * TILE_SIZE * 0.92;
-        strafeWeight = 0.45;
+        strafeWeight = 0.44;
         break;
       case 'hazard':
-        minPreferredPx = 3.6 * TILE_SIZE;
+        minPreferredPx = (targetIsMelee ? 4.4 : 3.6) * TILE_SIZE;
         maxPreferredPx = 6.0 * TILE_SIZE;
         strafeWeight = 0.3;
         break;
@@ -801,7 +1312,6 @@ export class BotBehaviorAgent {
           maxPreferredPx = 3.0 * TILE_SIZE;
           strafeWeight = 0.3;
         } else {
-          // 'gun' mode
           minPreferredPx = 4.2 * TILE_SIZE;
           maxPreferredPx = 6.2 * TILE_SIZE;
           strafeWeight = 0.42;
@@ -809,10 +1319,18 @@ export class BotBehaviorAgent {
         break;
       default:
         // medic, glitcher
-        minPreferredPx = 3.5 * TILE_SIZE;
+        minPreferredPx = (targetIsMelee ? 4.6 : 3.6) * TILE_SIZE;
         maxPreferredPx = maxRangePx * 0.85;
         strafeWeight = 0.4;
         break;
+    }
+
+    // In Horde mode, Blue bots kite harder when multiple zombies swarm close!
+    if (this.currentMatch.config.mode === 'horde' && !bot.isZombie) {
+      const nearbyZombies = this.countEnemiesWithin(this.currentMatch, bot, 3.6 * TILE_SIZE);
+      if (nearbyZombies >= 2 && bot.classId !== 'mech') {
+        minPreferredPx = Math.max(minPreferredPx, 4.2 * TILE_SIZE);
+      }
     }
 
     let moveGoal: Vec2 = { x: target.x, y: target.y };
@@ -820,15 +1338,26 @@ export class BotBehaviorAgent {
     let mode: 'seek' | 'arrive' | 'flee' = 'seek';
 
     if (dist < minPreferredPx && hasLos) {
-      // Kite away while maintaining firing distance
+      // Role-authentic kiting away from melee divers / swarms
       mode = 'flee';
       fleePos = { x: target.x, y: target.y };
       const awayAngle = Math.atan2(bot.y - target.y, bot.x - target.x);
       moveGoal = this.clampWalkableGoal(
-        bot.x + Math.cos(awayAngle) * 3.0 * TILE_SIZE,
-        bot.y + Math.sin(awayAngle) * 3.0 * TILE_SIZE,
+        bot.x + Math.cos(awayAngle) * 3.2 * TILE_SIZE,
+        bot.y + Math.sin(awayAngle) * 3.2 * TILE_SIZE,
         bot
       );
+
+      // Defensive kite Flash for Snipers/Medics/Bombers when melee gets right in their face
+      if (
+        targetIsMelee &&
+        dist < 2.2 * TILE_SIZE &&
+        bot.flashCooldown <= 0 &&
+        Math.random() < this.profile.flashChance * 0.85
+      ) {
+        this.decision.aimAngle = awayAngle;
+        this.decision.wantFlash = true;
+      }
     } else if (dist <= maxPreferredPx && hasLos) {
       // In sweet spot: hold/strafe around optimal range
       mode = 'arrive';
@@ -840,12 +1369,12 @@ export class BotBehaviorAgent {
         bot
       );
     } else {
-      // Advance into range or around blocking wall for clear LOS
+      // Advance into range — melee/assassins aggressively use Jump Pads & flank bushes to break sniper sightlines
       mode = 'seek';
-      moveGoal = { x: target.x, y: target.y };
+      moveGoal = this.maybeDetourViaJumpPad(this.currentMatch, bot, { x: target.x, y: target.y });
     }
 
-    const path = this.pathfinder.requestPath(bot.id, { x: bot.x, y: bot.y }, moveGoal);
+    const path = this.requestBotPath(bot, moveGoal);
 
     this.decision.steering = {
       mode,
@@ -860,15 +1389,19 @@ export class BotBehaviorAgent {
     this.decision.targetId = target.id;
     this.decision.intent = intentLabel;
 
-    // Offensive Flash gap-close for melee/assassin onto low-HP or ranged enemies
+    // Offensive Flash gap-close for melee/assassin onto squishy backliners or low-HP targets
     if (
+      !this.decision.wantFlash &&
       (bot.classId === 'brawler' || bot.classId === 'mech' || bot.classId === 'assassin') &&
       bot.flashCooldown <= 0 &&
-      dist > 2.4 * TILE_SIZE &&
-      dist <= 4.3 * TILE_SIZE &&
-      (target.hp < 2200 || target.classId === 'hunter' || target.classId === 'hazard') &&
-      bot.hp / Math.max(1, bot.maxHp) > 0.45 &&
-      Math.random() < this.profile.flashChance * 0.75
+      dist > 2.3 * TILE_SIZE &&
+      dist <= 4.4 * TILE_SIZE &&
+      (target.hp < 2400 ||
+        target.classId === 'hunter' ||
+        target.classId === 'hazard' ||
+        target.classId === 'medic') &&
+      bot.hp / Math.max(1, bot.maxHp) > 0.42 &&
+      Math.random() < this.profile.flashChance * 0.85
     ) {
       this.decision.aimAngle = Math.atan2(dy, dx);
       this.decision.wantFlash = true;
@@ -893,21 +1426,19 @@ export class BotBehaviorAgent {
     const dist = Math.hypot(dx, dy);
 
     const isLobber = classDef.aimType === 'lob' || classDef.aimType === 'mine';
-    const hasLos =
-      isLobber ||
-      this.pathfinder.hasLineOfSight({ x: bot.x, y: bot.y }, { x: target.x, y: target.y }, 4);
+    const scopeWallPierce = bot.gadgetId === 'hunter_scope' && bot.gadget.active;
+    const hasLos = isLobber || scopeWallPierce || this.hasBotLos(bot, target, 4);
+    const targetProtected = target.spawnProtectTimer > 0 || target.spawnShieldTimer > 0;
 
-    // Avoid wasting ammo/Supers into a 5s spawn-protected enemy
-    const targetProtected = target.spawnProtectTimer > 0;
-
-    // Evaluate gadget usage (each class has its own logic + trigger rules)
-    if (this.shouldUseGadget(bot, target, dist, targetProtected)) {
-      this.decision.aimAngle = this.computeAimAngle(bot, target, classDef.projectileSpeed);
+    // 1. Evaluate all 24 gadgets with tailored aim lead
+    if (this.shouldUseGadget(bot, target, dist, hasLos, targetProtected)) {
+      const gadgetSpeed = GADGET_PROJECTILE_SPEEDS[bot.gadgetId] ?? classDef.projectileSpeed;
+      this.decision.aimAngle = this.computeAimAngle(bot, target, gadgetSpeed);
       this.decision.wantGadget = true;
       return;
     }
 
-    // Evaluate Super trigger (Hunter Laser Pierce capped at 10.5 tiles)
+    // 2. Evaluate offensive Super
     const superCapPx = bot.classId === 'hunter' ? 10.5 * TILE_SIZE : maxRangePx * 1.3;
     if (
       allowOffensiveSuper &&
@@ -916,18 +1447,17 @@ export class BotBehaviorAgent {
       dist <= superCapPx &&
       Math.random() < this.profile.superChance
     ) {
-      const shouldSuper = this.shouldCastOffensiveSuper(bot, target, dist);
-      if (shouldSuper) {
+      if (this.shouldCastOffensiveSuper(bot, target, dist)) {
         this.decision.aimAngle = this.computeAimAngle(bot, target, classDef.projectileSpeed);
         this.decision.wantSuper = true;
         return;
       }
     }
 
-    // Determine effective primary attack range
+    // 3. Determine effective primary attack range
     let effectiveRange: number;
     if (bot.classId === 'hunter') {
-      effectiveRange = maxRangePx; // Strictly <= 9.5 tiles
+      effectiveRange = scopeWallPierce ? 11.0 * TILE_SIZE : maxRangePx;
     } else if (bot.classId === 'jester') {
       effectiveRange =
         bot.jesterMode === 'slash'
@@ -940,20 +1470,22 @@ export class BotBehaviorAgent {
       classDef.aimType === 'cleave' ||
       classDef.aimType === 'dash'
     ) {
-      effectiveRange = maxRangePx * 0.95;
+      effectiveRange = maxRangePx * 0.96;
     } else {
-      effectiveRange = maxRangePx * 1.0;
+      effectiveRange = maxRangePx;
     }
 
-    // Strict range cap: never lock aim onto Sniper targets beyond 9.5 tiles (nor fire beyond effectiveRange)
-    if (dist > effectiveRange) {
-      return;
-    }
+    if (dist > effectiveRange) return;
 
     this.decision.aimAngle = this.computeAimAngle(bot, target, classDef.projectileSpeed);
 
-    // Don't dump all ammo into spawn-protected foes unless holding full ammo at close range
+    // Don't waste ammo into spawn-shielded targets unless holding full ammo up close
     if (targetProtected && (dist > 2.5 * TILE_SIZE || bot.ammo < bot.maxAmmo - 0.25)) {
+      return;
+    }
+
+    // While Mech Damage Bank is actively banking, Mech cannot auto-attack (wait for discharge)
+    if (bot.gadgetId === 'mech_damagebank' && bot.gadget.active) {
       return;
     }
 
@@ -965,105 +1497,355 @@ export class BotBehaviorAgent {
     ) {
       this.decision.wantAttack = true;
       this.fireGateTimer =
-        Math.max(classDef.attackCooldownSec, classDef.attackCooldownSec * this.profile.fireDelayMultiplier) +
-        this.profile.firePauseSec;
+        Math.max(
+          classDef.attackCooldownSec,
+          classDef.attackCooldownSec * this.profile.fireDelayMultiplier
+        ) + this.profile.firePauseSec;
     }
   }
 
   /**
-   * Decides whether a bot should fire its gadget right now.
-   * Each gadget has its own sensible trigger, so bots use their gadget
-   * roughly as often as a decent human would.
+   * Triggers defensive or team-wide gadgets even when retreating, dodging, or healing.
+   */
+  private tryDefensiveGadget(bot: BrawlerState, target: BrawlerState | null): boolean {
+    const g = bot.gadget;
+    if (!bot.alive || bot.stunTimer > 0) return false;
+    if (g.cooldown > 0) return false;
+
+    const hpRatio = bot.hp / Math.max(1, bot.maxHp);
+    const dist = target ? Math.hypot(target.x - bot.x, target.y - bot.y) : Infinity;
+
+    switch (bot.gadgetId) {
+      case 'medic_globalheal': {
+        const match = this.currentMatch;
+        let injuredCount = 0;
+        let criticalAlly = hpRatio < 0.48;
+        for (let i = 0; i < match.brawlers.length; i++) {
+          const a = match.brawlers[i];
+          if (!a.alive || a.team !== bot.team) continue;
+          const r = a.hp / Math.max(1, a.maxHp);
+          if (r < 0.72) injuredCount++;
+          if (r < 0.42) criticalAlly = true;
+        }
+        if (criticalAlly || injuredCount >= 2) {
+          this.decision.wantGadget = true;
+          return true;
+        }
+        return false;
+      }
+      case 'medic_nanobarrier': {
+        if (
+          this.countInjuredAllies(this.currentMatch, bot) >= 1 ||
+          (hpRatio < 0.65 && dist < 5.5 * TILE_SIZE)
+        ) {
+          this.decision.wantGadget = true;
+          return true;
+        }
+        return false;
+      }
+      case 'hazard_concussion': {
+        if (target && dist < 2.5 * TILE_SIZE) {
+          this.decision.aimAngle = Math.atan2(target.y - bot.y, target.x - bot.x);
+          this.decision.wantGadget = true;
+          return true;
+        }
+        return false;
+      }
+      case 'mech_bulwark': {
+        if (target && hpRatio < 0.78 && dist < 6.5 * TILE_SIZE) {
+          this.decision.aimAngle = Math.atan2(target.y - bot.y, target.x - bot.x);
+          this.decision.wantGadget = true;
+          return true;
+        }
+        return false;
+      }
+      case 'mech_damagebank': {
+        if (g.active && target && dist < 8.8 * TILE_SIZE && this.hasBotLos(bot, target, 4)) {
+          if (g.charge >= 420 || g.activeTimer <= 1.2 || target.hp <= Math.max(300, g.charge) * 1.15) {
+            this.decision.aimAngle = this.computeAimAngle(bot, target, 900);
+            this.decision.wantGadget = true;
+            return true;
+          }
+        }
+        return false;
+      }
+      case 'brawler_adrenaline': {
+        if (hpRatio < 0.4 && dist < 4.5 * TILE_SIZE && Math.random() < this.profile.gadgetChance) {
+          this.decision.wantGadget = true;
+          return true;
+        }
+        return false;
+      }
+      case 'jester_luckydraw': {
+        if (hpRatio < 0.45 && Math.random() < this.profile.gadgetChance) {
+          this.decision.wantGadget = true;
+          return true;
+        }
+        return false;
+      }
+      case 'hunter_mines': {
+        if (target && dist < 3.6 * TILE_SIZE && this.canPlantMineSafely(bot)) {
+          this.decision.wantGadget = true;
+          return true;
+        }
+        return false;
+      }
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * Triggers area-control gadgets on/around objectives (Control Zone, Core Pit).
+   */
+  private tryObjectiveGadget(bot: BrawlerState, objX: number, objY: number): boolean {
+    const g = bot.gadget;
+    if (!bot.alive || bot.stunTimer > 0 || g.cooldown > 0) return false;
+    const distObj = Math.hypot(objX - bot.x, objY - bot.y);
+
+    if (bot.gadgetId === 'hunter_mines' && distObj < 3.2 * TILE_SIZE && this.canPlantMineSafely(bot)) {
+      this.decision.wantGadget = true;
+      return true;
+    }
+    if (
+      bot.gadgetId === 'medic_nanobarrier' &&
+      distObj < 3.0 * TILE_SIZE &&
+      this.countNearbyAllies(this.currentMatch, bot, 3.8 * TILE_SIZE) >= 1 &&
+      this.currentTarget !== null
+    ) {
+      this.decision.wantGadget = true;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Smart context-aware triggers for all 24 gadgets, scaled by bot difficulty.
    */
   private shouldUseGadget(
     bot: BrawlerState,
     target: BrawlerState | null,
     dist: number,
+    hasLos: boolean,
     targetProtected: boolean
   ): boolean {
     const g = bot.gadget;
-    if (g.cooldown > 0) return false;
     if (!bot.alive || bot.stunTimer > 0) return false;
+    if (g.cooldown > 0) return false;
 
-    // Damage Bank needs a second press to release; bots release when hurt.
+    // 2-press Mech Damage Bank: handle Press 2 (discharge) deterministically with zero random gate!
     if (bot.gadgetId === 'mech_damagebank') {
       if (g.active) {
-        return g.charge > 200 && target !== null && !targetProtected;
+        if (!target || targetProtected || dist > 8.8 * TILE_SIZE || !hasLos) {
+          // If about to expire with stored damage, discharge toward nearest enemy even at edge
+          if (g.activeTimer <= 0.65 && g.charge >= 200 && target && !targetProtected) {
+            return true;
+          }
+          return false;
+        }
+        const potentialDmg = Math.max(300, Math.min(3500, g.charge));
+        return (
+          g.charge >= 520 ||
+          g.activeTimer <= 1.25 ||
+          target.hp <= potentialDmg * 1.15 ||
+          bot.hp < bot.maxHp * 0.35
+        );
       }
-      return bot.hp < bot.maxHp * 0.85 && dist < 6.0 * TILE_SIZE;
+      // Press 1: start banking only when actively taking pressure and not already executing a kill
+      if (!target || targetProtected) return false;
+      if (target.hp < 1200 && dist < 2.8 * TILE_SIZE) return false; // just finish them with cleave
+      return (
+        dist < 5.8 * TILE_SIZE &&
+        bot.hp < bot.maxHp * 0.9 &&
+        Math.random() < this.profile.gadgetChance * 0.7
+      );
     }
 
-    // Random gate so bots do not fire the instant the cooldown ends.
-    if (Math.random() > 0.35) return false;
+    // Difficulty-scaled decision cadence (Hard bots execute promptly; Easy bots occasionally miss windows)
+    if (Math.random() > this.profile.gadgetChance * 0.55) return false;
 
     switch (bot.gadgetId) {
+      // --- Fighter ---
       case 'brawler_grapple':
         return (
           target !== null &&
           !targetProtected &&
-          dist > 2.0 * TILE_SIZE &&
-          dist < 7.0 * TILE_SIZE
+          hasLos &&
+          target.shieldHp <= 0 &&
+          target.shieldTimer <= 0 &&
+          dist > 2.2 * TILE_SIZE &&
+          dist < 7.2 * TILE_SIZE
         );
       case 'brawler_wavebreak':
-        return target !== null && !targetProtected && dist > 3.0 * TILE_SIZE;
+        return (
+          target !== null &&
+          !targetProtected &&
+          dist > 3.2 * TILE_SIZE &&
+          dist < 10.6 * TILE_SIZE &&
+          this.hasBotWallOnlyLos(bot, target)
+        );
       case 'brawler_adrenaline':
-        return dist < 4.0 * TILE_SIZE && bot.hp < bot.maxHp * 0.8;
+        return (
+          target !== null &&
+          !targetProtected &&
+          dist > 1.8 * TILE_SIZE &&
+          dist < 5.5 * TILE_SIZE
+        );
 
+      // --- Tank ---
       case 'mech_bulwark':
-        return bot.hp < bot.maxHp * 0.75 && dist < 5.0 * TILE_SIZE;
+        return target !== null && bot.hp < bot.maxHp * 0.8 && dist < 6.0 * TILE_SIZE;
       case 'mech_taunt':
         return (
           target !== null &&
           !targetProtected &&
-          dist < 4.5 * TILE_SIZE &&
-          dist > 1.5 * TILE_SIZE
+          dist < 4.7 * TILE_SIZE &&
+          (dist > 1.3 * TILE_SIZE || this.countEnemiesWithin(this.currentMatch, bot, 4.7 * TILE_SIZE) >= 2)
         );
 
+      // --- Support ---
       case 'medic_globalheal':
-        return this.countInjuredAllies(this.currentMatch, bot) >= 1;
+        return (
+          this.countInjuredAllies(this.currentMatch, bot) >= 1 ||
+          bot.hp < bot.maxHp * 0.55
+        );
       case 'medic_redgun':
-        return target !== null && !targetProtected;
+        return (
+          target !== null &&
+          !targetProtected &&
+          hasLos &&
+          dist < 6.8 * TILE_SIZE &&
+          (this.countInjuredAllies(this.currentMatch, bot) >= 1 || bot.hp < bot.maxHp * 0.75)
+        );
       case 'medic_nanobarrier':
-        return this.countInjuredAllies(this.currentMatch, bot) >= 1;
+        return (
+          this.countInjuredAllies(this.currentMatch, bot) >= 1 ||
+          (this.countNearbyAllies(this.currentMatch, bot, 3.8 * TILE_SIZE) >= 1 && dist < 6.5 * TILE_SIZE)
+        );
 
+      // --- Rogue ---
       case 'assassin_dashfrenzy':
-        return target !== null && !targetProtected && dist < 6.0 * TILE_SIZE;
+        return (
+          target !== null &&
+          !targetProtected &&
+          bot.ammo >= 2 &&
+          dist > 1.4 * TILE_SIZE &&
+          dist < 5.6 * TILE_SIZE
+        );
       case 'assassin_poisonfrenzy':
-        return target !== null && !targetProtected && dist < 5.0 * TILE_SIZE;
+        return (
+          target !== null &&
+          !targetProtected &&
+          dist < 4.4 * TILE_SIZE &&
+          (target.maxHp >= 4500 || bot.ammo >= 2)
+        );
       case 'assassin_toxicflask':
-        return target !== null && !targetProtected && dist > 3.0 * TILE_SIZE;
+        return (
+          target !== null &&
+          !targetProtected &&
+          dist > 2.0 * TILE_SIZE &&
+          dist < 6.0 * TILE_SIZE
+        );
 
+      // --- Sniper ---
       case 'hunter_mines':
-        return g.charges > 0 && g.chargeRegen === 0;
+        return (
+          this.canPlantMineSafely(bot) &&
+          (dist < 4.5 * TILE_SIZE ||
+            Math.hypot(
+              bot.x - tileToWorldCenter(CENTRAL_CORE_TILE.x, CENTRAL_CORE_TILE.y).x,
+              bot.y - tileToWorldCenter(CENTRAL_CORE_TILE.x, CENTRAL_CORE_TILE.y).y
+            ) < 4.5 * TILE_SIZE)
+        );
       case 'hunter_scope':
-        return target !== null && !targetProtected;
+        return (
+          target !== null &&
+          !targetProtected &&
+          dist < 10.6 * TILE_SIZE &&
+          (!hasLos || dist > 5.0 * TILE_SIZE)
+        );
       case 'hunter_spotter':
-        return target !== null && !targetProtected && dist > 4.0 * TILE_SIZE;
+        return (
+          target !== null &&
+          !targetProtected &&
+          hasLos &&
+          dist > 2.8 * TILE_SIZE &&
+          dist < 9.8 * TILE_SIZE
+        );
 
+      // --- AOE Bomber ---
       case 'hazard_concussion':
-        return target !== null && !targetProtected && dist < 3.0 * TILE_SIZE;
+        return target !== null && !targetProtected && dist < 2.6 * TILE_SIZE;
       case 'hazard_burnmode':
-        return target !== null && !targetProtected && dist < 4.0 * TILE_SIZE;
+        return target !== null && !targetProtected && dist < 3.6 * TILE_SIZE;
       case 'hazard_thermite':
-        return target !== null && !targetProtected && dist > 2.5 * TILE_SIZE;
+        return (
+          target !== null &&
+          !targetProtected &&
+          dist > 2.0 * TILE_SIZE &&
+          dist < 7.3 * TILE_SIZE
+        );
 
+      // --- Trickster ---
       case 'jester_luckydraw':
-        return true;
+        return bot.hp < bot.maxHp * 0.72 || (target !== null && !targetProtected && dist < 4.5 * TILE_SIZE);
       case 'jester_mirrorshot':
-        return target !== null && !targetProtected;
+        return (
+          target !== null &&
+          !targetProtected &&
+          hasLos &&
+          dist > 2.2 * TILE_SIZE &&
+          dist < 7.6 * TILE_SIZE
+        );
       case 'jester_twinchaos':
-        return target !== null && !targetProtected;
+        return (
+          target !== null &&
+          !targetProtected &&
+          bot.ammo >= 2 &&
+          dist < 6.5 * TILE_SIZE
+        );
 
+      // --- Disruptor ---
       case 'glitcher_systemcrash':
-        return target !== null && !targetProtected && dist < 6.0 * TILE_SIZE;
-      case 'glitcher_datawipe':
-        return target !== null && !targetProtected && dist < 7.0 * TILE_SIZE;
+        return target !== null && !targetProtected && dist < 5.7 * TILE_SIZE;
+      case 'glitcher_datawipe': {
+        let enemySuperSum = 0;
+        for (let i = 0; i < this.currentMatch.brawlers.length; i++) {
+          const e = this.currentMatch.brawlers[i];
+          if (!e.alive || e.team === bot.team || !e.visibleToEnemy) continue;
+          if (Math.hypot(e.x - bot.x, e.y - bot.y) <= 6.8 * TILE_SIZE) {
+            enemySuperSum += e.superCharge;
+          }
+        }
+        return enemySuperSum >= 0.55;
+      }
       case 'glitcher_firewall':
-        return target !== null && !targetProtected && dist < 6.0 * TILE_SIZE;
+        return (
+          target !== null &&
+          !targetProtected &&
+          dist > 2.6 * TILE_SIZE &&
+          dist < 7.2 * TILE_SIZE &&
+          !isMeleeThreat(target)
+        );
 
       default:
         return false;
     }
+  }
+
+  private canPlantMineSafely(bot: BrawlerState): boolean {
+    const g = bot.gadget;
+    if (g.charges <= 0 || g.chargeRegen > 0) return false;
+    const zones = this.currentMatch.zones;
+    for (let i = 0; i < zones.length; i++) {
+      const z = zones[i];
+      if (z.team === bot.team && z.type === 'gadget_mine') {
+        if (Math.hypot(z.x - bot.x, z.y - bot.y) < 1.8 * TILE_SIZE) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   private shouldCastOffensiveSuper(
@@ -1075,12 +1857,10 @@ export class BotBehaviorAgent {
       case 'brawler':
         return dist <= 3.3 * TILE_SIZE;
       case 'mech':
-        return dist <= 3.8 * TILE_SIZE;
+        return dist <= 3.9 * TILE_SIZE;
       case 'assassin':
-        // Shadow Smoke Nova drops smoke + fires 8 piercing venom shurikens (no dash LOS needed)
-        return dist <= 4.2 * TILE_SIZE;
+        return dist <= 4.3 * TILE_SIZE;
       case 'hunter':
-        // Laser Pierce goes through walls, strictly capped at 10.5 tiles
         return dist <= 10.5 * TILE_SIZE;
       case 'hazard':
         return dist <= 7.5 * TILE_SIZE;
@@ -1093,6 +1873,9 @@ export class BotBehaviorAgent {
     }
   }
 
+  /**
+   * 2-step iterative intercept lead prediction (Hard bots accurately track moving targets).
+   */
   private computeAimAngle(
     bot: BrawlerState,
     target: BrawlerState,
@@ -1101,11 +1884,20 @@ export class BotBehaviorAgent {
     let aimX = target.x;
     let aimY = target.y;
 
-    if (projectileSpeed && projectileSpeed > 0) {
-      const dist = Math.hypot(target.x - bot.x, target.y - bot.y);
-      const flightTime = Math.min(0.8, dist / projectileSpeed);
-      aimX += target.vx * flightTime * this.profile.aimLeadFactor;
-      aimY += target.vy * flightTime * this.profile.aimLeadFactor;
+    if (projectileSpeed && projectileSpeed > 0 && this.profile.aimLeadFactor > 0) {
+      const lead = this.profile.aimLeadFactor;
+      const d1 = Math.hypot(target.x - bot.x, target.y - bot.y);
+      const t1 = Math.min(0.85, d1 / projectileSpeed);
+      aimX = target.x + target.vx * t1 * lead;
+      aimY = target.y + target.vy * t1 * lead;
+
+      // Second refinement pass on Normal/Hard for fast moving targets
+      if (lead >= 0.65) {
+        const d2 = Math.hypot(aimX - bot.x, aimY - bot.y);
+        const t2 = Math.min(0.85, d2 / projectileSpeed);
+        aimX = target.x + target.vx * t2 * lead;
+        aimY = target.y + target.vy * t2 * lead;
+      }
     }
 
     const baseAngle = Math.atan2(aimY - bot.y, aimX - bot.x);
@@ -1115,6 +1907,218 @@ export class BotBehaviorAgent {
 
   // ==================== Spatial / Tactical Queries ====================
 
+  /**
+   * Checks if taking a nearby ready Jump Pad dramatically shortens travel toward `finalGoal`
+   * without landing directly inside a lethal enemy hazard zone.
+   */
+  private maybeDetourViaJumpPad(match: MatchState, bot: BrawlerState, finalGoal: Vec2): Vec2 {
+    const pads = match.jumpPads;
+    if (!pads || pads.length === 0 || bot.isZombie) return finalGoal;
+
+    // If already committed to a pad and it's still ready, keep steering onto it
+    if (this.committedPadId) {
+      for (let i = 0; i < pads.length; i++) {
+        const p = pads[i];
+        if (p.id === this.committedPadId && p.cooldown <= 0) {
+          return { x: p.x, y: p.y };
+        }
+      }
+      this.committedPadId = null;
+    }
+
+    const directDist = Math.hypot(finalGoal.x - bot.x, finalGoal.y - bot.y);
+    if (directDist < 6.8 * TILE_SIZE) return finalGoal;
+
+    // Melee/flankers are extra eager to use Jump Pads to bypass sniper corridors
+    const eagerBonus =
+      bot.classId === 'assassin' || bot.classId === 'brawler' || bot.classId === 'mech'
+        ? 1.15
+        : 1.0;
+    if (Math.random() > Math.min(1, this.profile.tacticalObjectChance * eagerBonus)) {
+      return finalGoal;
+    }
+
+    let bestPad: JumpPadState | null = null;
+    let bestSaving = 2.6 * TILE_SIZE; // must save at least 2.6 tiles of travel
+
+    for (let i = 0; i < pads.length; i++) {
+      const pad = pads[i];
+      if (pad.cooldown > 0) continue;
+      const distToPad = Math.hypot(pad.x - bot.x, pad.y - bot.y);
+      if (distToPad > 4.6 * TILE_SIZE) continue;
+
+      const distAfterJump = Math.hypot(finalGoal.x - pad.targetX, finalGoal.y - pad.targetY);
+      const saving = directDist - (distToPad + distAfterJump);
+      if (saving <= bestSaving) continue;
+
+      if (this.isPositionInLethalHazard(match, bot, pad.targetX, pad.targetY)) continue;
+
+      bestSaving = saving;
+      bestPad = pad;
+    }
+
+    if (bestPad) {
+      this.committedPadId = bestPad.id;
+      this.padCommitTimer = 2.2;
+      return { x: bestPad.x, y: bestPad.y };
+    }
+
+    return finalGoal;
+  }
+
+  private isPositionInLethalHazard(
+    match: MatchState,
+    bot: BrawlerState,
+    x: number,
+    y: number
+  ): boolean {
+    const zones = match.zones;
+    for (let i = 0; i < zones.length; i++) {
+      const z = zones[i];
+      if (z.team === bot.team) continue;
+      if (
+        z.type === 'cluster_telegraph' ||
+        z.type === 'gravity_well' ||
+        z.type === 'gadget_burn_field' ||
+        z.type === 'gadget_toxic_flask'
+      ) {
+        if (Math.hypot(x - z.x, y - z.y) <= z.radius + 16) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Computes a spread-out tactical position inside the Control Zone so teammates
+   * cover angles instead of clumping on a single pixel.
+   */
+  private computeControlZoneSlot(
+    match: MatchState,
+    bot: BrawlerState,
+    cx: number,
+    cy: number,
+    radius: number
+  ): Vec2 {
+    const teamForwardDir = bot.team === 'blue' ? -1 : 1; // Blue pushes up (-Y), Red pushes down (+Y)
+    // Assign deterministic distinct index (0, 1, 2) among alive teammates so teammates never clump on one slot
+    let teamOrder = 0;
+    let teamAlive = 0;
+    for (let i = 0; i < match.brawlers.length; i++) {
+      const b = match.brawlers[i];
+      if (!b.alive || b.team !== bot.team) continue;
+      if (b.id === bot.id) teamOrder = teamAlive;
+      teamAlive++;
+    }
+    const laneOffset =
+      teamAlive <= 1 ? 0 : teamOrder === 0 ? -1 : teamOrder === 1 ? 0 : 1;
+
+    let radialFrac = 0.58;
+    let yBias = 0;
+    if (bot.classId === 'mech' || bot.classId === 'brawler') {
+      // Tanks & Fighters hold the front edge of the zone to frontline & soak pressure
+      radialFrac = 0.62;
+      yBias = teamForwardDir * radius * 0.45;
+    } else if (bot.classId === 'hunter' || bot.classId === 'medic' || bot.classId === 'hazard') {
+      // Backliners hold the back edge inside the zone with clear sightlines
+      radialFrac = 0.68;
+      yBias = -teamForwardDir * radius * 0.45;
+    } else {
+      radialFrac = 0.55;
+      yBias = teamForwardDir * radius * 0.14;
+    }
+
+    const rawX = cx + laneOffset * radius * radialFrac;
+    const rawY = cy + yBias;
+    if (this.pathfinder.isWalkableWorld(rawX, rawY, 18)) {
+      return { x: rawX, y: rawY };
+    }
+
+    const tile = worldToTile(rawX, rawY);
+    const safe = this.pathfinder.findNearestWalkableTile(tile.x, tile.y);
+    const safeWorld = tileToWorldCenter(safe.x, safe.y);
+    if (Math.hypot(safeWorld.x - cx, safeWorld.y - cy) <= radius * 1.05) {
+      return safeWorld;
+    }
+    return { x: cx, y: cy };
+  }
+
+  private selectBestOvercharge(
+    match: MatchState,
+    bot: BrawlerState
+  ): OverchargeNodeState | null {
+    const nodes = match.overchargeNodes;
+    if (!nodes || nodes.length === 0) return null;
+
+    const isIntermission =
+      match.config.mode === 'horde' && (match.horde?.intermissionTimer ?? 0) > 0;
+    if (!isIntermission && Math.random() > this.profile.tacticalObjectChance) {
+      return null;
+    }
+
+    const maxRangePx = (isIntermission ? 11.0 : this.profile.difficulty === 'hard' ? 8.2 : 6.4) * TILE_SIZE;
+    let best: OverchargeNodeState | null = null;
+    let bestScore = -Infinity;
+
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (!node.active && node.respawnTimer > 1.2) continue;
+
+      const dist = Math.hypot(node.x - bot.x, node.y - bot.y);
+      if (dist > maxRangePx) continue;
+
+      // Safety check: don't suicide into 2+ enemies guarding the node when low HP
+      let enemyGuards = 0;
+      for (let j = 0; j < match.brawlers.length; j++) {
+        const e = match.brawlers[j];
+        if (!e.alive || e.team === bot.team || !e.visibleToEnemy) continue;
+        if (Math.hypot(e.x - node.x, e.y - node.y) < 3.0 * TILE_SIZE) {
+          enemyGuards++;
+        }
+      }
+      if (enemyGuards >= 2 && bot.hp / Math.max(1, bot.maxHp) < 0.65) continue;
+
+      const score = 700 - dist - enemyGuards * 160 - (node.active ? 0 : node.respawnTimer * 180);
+      if (score > bestScore) {
+        bestScore = score;
+        best = node;
+      }
+    }
+
+    return best;
+  }
+
+  private selectBestSupplyDrop(
+    match: MatchState,
+    bot: BrawlerState
+  ): SupplyDropState | null {
+    const drops = match.horde?.supplyDrops;
+    if (!drops || drops.length === 0) return null;
+
+    const hpRatio = bot.hp / Math.max(1, bot.maxHp);
+    const maxDistPx = (hpRatio < 0.65 ? 9.5 : 6.5) * TILE_SIZE;
+    let best: SupplyDropState | null = null;
+    let bestScore = -Infinity;
+
+    for (let i = 0; i < drops.length; i++) {
+      const drop = drops[i];
+      if (!drop.active) continue;
+      if (drop.kind === 'medkit' && hpRatio > 0.92) continue;
+      if (drop.kind === 'overcharge' && bot.overchargeTimer > 3.0) continue;
+
+      const dist = Math.hypot(drop.x - bot.x, drop.y - bot.y);
+      if (dist > maxDistPx) continue;
+
+      const needBonus = drop.kind === 'medkit' ? (1 - hpRatio) * 520 : 280;
+      const score = 600 + needBonus - dist;
+      if (score > bestScore) {
+        bestScore = score;
+        best = drop;
+      }
+    }
+
+    return best;
+  }
+
   private assessDanger(match: MatchState, bot: BrawlerState): DangerAssessment {
     let dangerScore = 0;
     let critical = false;
@@ -1123,9 +2127,14 @@ export class BotBehaviorAgent {
     let worstHazardCenter: Vec2 | null = null;
     let worstScore = 0;
 
-    // 1. Telegraphed Supers & Persistent AOE Hazard Zones
-    for (const z of match.zones) {
-      if (z.team === bot.team) continue; // Friendly zones (e.g., heal_ring) are safe
+    // 1. Telegraphed Supers, Persistent AOE Zones, and Gadget Hazard Fields
+    for (let i = 0; i < match.zones.length; i++) {
+      const z = match.zones[i];
+      if (z.team === bot.team) continue;
+
+      // Invisible proximity mines are only visible to Neon Assassin
+      if (z.type === 'gadget_mine' && bot.classId !== 'assassin') continue;
+
       const margin =
         z.type === 'gravity_well' ? 30 : z.type === 'cluster_telegraph' ? 28 : 22;
       const dangerRadius = z.radius + margin;
@@ -1137,19 +2146,25 @@ export class BotBehaviorAgent {
       let weight = 0.7;
       let isCriticalZone = false;
       if (z.type === 'cluster_telegraph') {
-        weight = 1.1;
+        weight = 1.15;
         isCriticalZone = true;
       } else if (z.type === 'gravity_well') {
-        weight = 1.0;
+        weight = 1.05;
         isCriticalZone = true;
-      } else if (z.type === 'shock_mine') {
+      } else if (z.type === 'boss_slam_telegraph') {
+        weight = 1.25;
+        isCriticalZone = true;
+      } else if (z.type === 'shock_mine' || z.type === 'gadget_mine') {
+        weight = 0.88;
+      } else if (z.type === 'gadget_burn_field' || z.type === 'gadget_toxic_flask') {
         weight = 0.85;
+        isCriticalZone = dist < z.radius * 0.7;
       } else if (z.type === 'whirlwind') {
-        weight = 0.9;
+        weight = 0.92;
         isCriticalZone = dist < z.radius * 0.85;
       } else if (z.type === 'cyber_box') {
         if (z.jesterOutcome === 'smoke_invis' || z.jesterOutcome === 'speed_heal') continue;
-        weight = 0.8;
+        weight = 0.85;
         isCriticalZone = dist < z.radius * 0.8;
       } else {
         continue;
@@ -1171,15 +2186,19 @@ export class BotBehaviorAgent {
       repelY += ny * zoneScore;
     }
 
-    // 2. High-threat incoming enemy projectiles (lobbed bombs, railguns, shock mines)
-    for (const p of match.projectiles) {
+    // 2. High-threat incoming enemy projectiles (lobbed bombs, railguns, waves, hooks)
+    for (let i = 0; i < match.projectiles.length; i++) {
+      const p = match.projectiles[i];
       if (!p.alive || p.team === bot.team) continue;
       if (p.lobbed) {
         const dTarget = Math.hypot(bot.x - p.targetX, bot.y - p.targetY);
         const blastDangerR = Math.max(p.aoeRadius, 48) + 22;
         if (dTarget < blastDangerR) {
-          const s = 0.85;
+          const s = 0.9;
           dangerScore += s;
+          if (p.kind === 'cluster_bomblet' || p.kind === 'thermite_charge') {
+            critical = true;
+          }
           if (!worstHazardCenter) worstHazardCenter = { x: p.targetX, y: p.targetY };
           const d = Math.max(1, dTarget);
           repelX += ((bot.x - p.targetX) / d) * s;
@@ -1191,21 +2210,26 @@ export class BotBehaviorAgent {
       const pdx = bot.x - p.x;
       const pdy = bot.y - p.y;
       const dist = Math.hypot(pdx, pdy);
-      if (dist > 230) continue;
+      if (dist > 240) continue;
 
       const speed = Math.hypot(p.vx, p.vy);
       if (speed < 10) continue;
       const dirX = p.vx / speed;
       const dirY = p.vy / speed;
       const forwardDot = pdx * dirX + pdy * dirY;
-      if (forwardDot < 0) continue; // Moving away
+      if (forwardDot < 0) continue;
 
       const perpDist = Math.abs(pdx * -dirY + pdy * dirX);
       const threatCorridor = (p.radius || 10) + 30;
       if (perpDist < threatCorridor) {
-        const s = 0.65;
+        const s =
+          p.kind === 'railgun' || p.kind === 'laser_pierce' || p.kind === 'grapple_hook'
+            ? 0.85
+            : 0.65;
         dangerScore += s;
-        // Sidestep perpendicular to projectile velocity
+        if (p.kind === 'laser_pierce' || p.kind === 'damage_bank_bolt') {
+          critical = true;
+        }
         const sideSign = pdx * -dirY + pdy * dirX >= 0 ? 1 : -1;
         repelX += -dirY * sideSign * s;
         repelY += dirX * sideSign * s;
@@ -1214,7 +2238,11 @@ export class BotBehaviorAgent {
     }
 
     if (dangerScore < 0.45) {
-      return { score: dangerScore, critical: false, escapePos: null, fleeCenter: null };
+      this.currentDanger.score = dangerScore;
+      this.currentDanger.critical = false;
+      this.currentDanger.escapePos = null;
+      this.currentDanger.fleeCenter = null;
+      return this.currentDanger;
     }
 
     const rMag = Math.hypot(repelX, repelY);
@@ -1228,12 +2256,11 @@ export class BotBehaviorAgent {
       match.grid
     );
 
-    return {
-      score: dangerScore,
-      critical,
-      escapePos,
-      fleeCenter: worstHazardCenter,
-    };
+    this.currentDanger.score = dangerScore;
+    this.currentDanger.critical = critical;
+    this.currentDanger.escapePos = escapePos;
+    this.currentDanger.fleeCenter = worstHazardCenter;
+    return this.currentDanger;
   }
 
   private findBestEscapePoint(
@@ -1247,8 +2274,8 @@ export class BotBehaviorAgent {
     const candidateAngles = [0, 0.55, -0.55, 1.1, -1.1, Math.PI * 0.5, -Math.PI * 0.5];
     const dist = 2.6 * TILE_SIZE;
 
-    for (const offset of candidateAngles) {
-      const a = baseAngle + offset;
+    for (let i = 0; i < candidateAngles.length; i++) {
+      const a = baseAngle + candidateAngles[i];
       const cx = bot.x + Math.cos(a) * dist;
       const cy = bot.y + Math.sin(a) * dist;
       if (this.pathfinder.isWalkableWorld(cx, cy, 18)) {
@@ -1262,22 +2289,61 @@ export class BotBehaviorAgent {
   private selectBestEnemy(match: MatchState, bot: BrawlerState): BrawlerState | null {
     let best: BrawlerState | null = null;
     let bestScore = -Infinity;
+    const isTankOrFighter = !bot.isZombie && (bot.classId === 'mech' || bot.classId === 'brawler');
+    const hardFocusBonus = this.profile.difficulty === 'hard' ? 1.35 : 1.0;
 
-    for (const other of match.brawlers) {
-      if (!other.alive || other.team === bot.team || !other.visibleToEnemy) continue;
+    for (let i = 0; i < match.brawlers.length; i++) {
+      const other = match.brawlers[i];
+      if (!other.alive || other.team === bot.team) continue;
+      if (!bot.isZombie && !other.visibleToEnemy) continue;
+
       const dist = Math.hypot(other.x - bot.x, other.y - bot.y);
       const hpRatio = other.hp / Math.max(1, other.maxHp);
 
       let score = 1000 - dist;
-      score += (1 - hpRatio) * 320;
-      if (other.spawnProtectTimer > 0) {
+      score += (1 - hpRatio) * 340 * hardFocusBonus;
+
+      if (other.spawnProtectTimer > 0 || other.spawnShieldTimer > 0) {
         score -= 900;
       }
+
+      // Mode-specific priority targeting
       if (match.config.mode === 'core_grab') {
-        score += other.coresHeld * 75;
+        score += other.coresHeld * 85 * hardFocusBonus;
+      } else if (match.config.mode === 'bounty') {
+        score += (other.bountyValue - 2) * 120 * hardFocusBonus;
+      } else if (match.config.mode === 'control' && match.controlZone) {
+        if (Math.hypot(other.x - match.controlZone.x, other.y - match.controlZone.y) <= match.controlZone.radius) {
+          score += 220;
+        }
+      } else if (match.config.mode === 'horde' && !bot.isZombie) {
+        if (other.zombieArchetype === 'boss') score += 260;
+        else if (other.zombieArchetype === 'spitter') score += 180;
+        else if (other.zombieArchetype === 'runner' && dist < 4.5 * TILE_SIZE) score += 200;
       }
-      if (bot.classId === 'assassin' && (other.classId === 'hunter' || other.classId === 'medic')) {
-        score += 180;
+
+      // Role-authentic targeting: Assassins dive Sniper/Medic/Bomber; Tanks peel for wounded allies
+      if (!bot.isZombie) {
+        if (
+          bot.classId === 'assassin' &&
+          (other.classId === 'hunter' || other.classId === 'medic' || other.classId === 'hazard')
+        ) {
+          score += 220;
+        }
+        if (isTankOrFighter) {
+          // Peel bonus: if this enemy is threatening a low-HP ally (or Player in Horde), peel them!
+          for (let j = 0; j < match.brawlers.length; j++) {
+            const ally = match.brawlers[j];
+            if (!ally.alive || ally.team !== bot.team || ally.id === bot.id) continue;
+            const allyHpRatio = ally.hp / Math.max(1, ally.maxHp);
+            if (allyHpRatio < 0.6 || ally.coresHeld >= 4 || ally.classId === 'medic') {
+              if (Math.hypot(other.x - ally.x, other.y - ally.y) < 3.6 * TILE_SIZE) {
+                score += 260;
+                break;
+              }
+            }
+          }
+        }
       }
 
       if (score > bestScore) {
@@ -1293,13 +2359,18 @@ export class BotBehaviorAgent {
     let best: BrawlerState | null = null;
     let bestScore = -Infinity;
 
-    for (const other of match.brawlers) {
+    for (let i = 0; i < match.brawlers.length; i++) {
+      const other = match.brawlers[i];
       if (!other.alive || other.team !== bot.team || other.id === bot.id) continue;
       const hpRatio = other.hp / Math.max(1, other.maxHp);
-      if (hpRatio >= 0.78) continue;
+      if (hpRatio >= 0.8) continue;
 
       const dist = Math.hypot(other.x - bot.x, other.y - bot.y);
-      const score = (1 - hpRatio) * 600 + other.coresHeld * 40 - dist * 0.35;
+      const priorityBonus =
+        other.coresHeld * 45 +
+        (match.config.mode === 'horde' && other.isPlayer ? 120 : 0) +
+        (match.config.mode === 'bounty' ? (other.bountyValue - 2) * 35 : 0);
+      const score = (1 - hpRatio) * 650 + priorityBonus - dist * 0.35;
       if (score > bestScore) {
         bestScore = score;
         best = other;
@@ -1311,13 +2382,40 @@ export class BotBehaviorAgent {
 
   private countInjuredAllies(match: MatchState, bot: BrawlerState): number {
     let count = 0;
-    for (const other of match.brawlers) {
+    for (let i = 0; i < match.brawlers.length; i++) {
+      const other = match.brawlers[i];
       if (!other.alive || other.team !== bot.team) continue;
       if (other.hp / Math.max(1, other.maxHp) < 0.85) {
-        if (Math.hypot(other.x - bot.x, other.y - bot.y) <= 4.0 * TILE_SIZE) {
+        if (Math.hypot(other.x - bot.x, other.y - bot.y) <= 4.2 * TILE_SIZE) {
           count++;
         }
       }
+    }
+    return count;
+  }
+
+  private countNearbyAllies(match: MatchState, bot: BrawlerState, radiusPx: number): number {
+    let count = 0;
+    const rSq = radiusPx * radiusPx;
+    for (let i = 0; i < match.brawlers.length; i++) {
+      const other = match.brawlers[i];
+      if (!other.alive || other.team !== bot.team || other.id === bot.id) continue;
+      const dx = other.x - bot.x;
+      const dy = other.y - bot.y;
+      if (dx * dx + dy * dy <= rSq) count++;
+    }
+    return count;
+  }
+
+  private countEnemiesWithin(match: MatchState, bot: BrawlerState, radiusPx: number): number {
+    let count = 0;
+    const rSq = radiusPx * radiusPx;
+    for (let i = 0; i < match.brawlers.length; i++) {
+      const other = match.brawlers[i];
+      if (!other.alive || other.team === bot.team || !other.visibleToEnemy) continue;
+      const dx = other.x - bot.x;
+      const dy = other.y - bot.y;
+      if (dx * dx + dy * dy <= rSq) count++;
     }
     return count;
   }
@@ -1326,14 +2424,15 @@ export class BotBehaviorAgent {
     let best: CorePickup | null = null;
     let bestScore = -Infinity;
 
-    for (const core of match.cores) {
+    for (let i = 0; i < match.cores.length; i++) {
+      const core = match.cores[i];
       if (!core.active) continue;
       const dist = Math.hypot(core.x - bot.x, core.y - bot.y);
       let threatPenalty = 0;
-      for (const e of match.brawlers) {
+      for (let j = 0; j < match.brawlers.length; j++) {
+        const e = match.brawlers[j];
         if (!e.alive || e.team === bot.team || !e.visibleToEnemy) continue;
-        const ed = Math.hypot(core.x - e.x, core.y - e.y);
-        if (ed < 3.0 * TILE_SIZE) {
+        if (Math.hypot(core.x - e.x, core.y - e.y) < 3.0 * TILE_SIZE) {
           threatPenalty += 220;
         }
       }
@@ -1350,7 +2449,8 @@ export class BotBehaviorAgent {
   private findTopEnemyCoreCarrier(match: MatchState, bot: BrawlerState): BrawlerState | null {
     let best: BrawlerState | null = null;
     let maxCores = 0;
-    for (const e of match.brawlers) {
+    for (let i = 0; i < match.brawlers.length; i++) {
+      const e = match.brawlers[i];
       if (!e.alive || e.team === bot.team || !e.visibleToEnemy) continue;
       if (e.coresHeld > maxCores) {
         maxCores = e.coresHeld;
@@ -1361,16 +2461,14 @@ export class BotBehaviorAgent {
   }
 
   private findRetreatDestination(match: MatchState, bot: BrawlerState): Vec2 {
-    // Check if a friendly Medic heal ring is nearby and safe
-    for (const z of match.zones) {
+    for (let i = 0; i < match.zones.length; i++) {
+      const z = match.zones[i];
       if (z.team === bot.team && z.type === 'heal_ring') {
-        const d = Math.hypot(z.x - bot.x, z.y - bot.y);
-        if (d < 6 * TILE_SIZE) {
+        if (Math.hypot(z.x - bot.x, z.y - bot.y) < 6 * TILE_SIZE) {
           return { x: z.x, y: z.y };
         }
       }
     }
-
     return this.getSafestSpawnPos(bot);
   }
 
@@ -1379,12 +2477,15 @@ export class BotBehaviorAgent {
     let best = tileToWorldCenter(spawns[1].x, spawns[1].y);
     let bestScore = -Infinity;
 
-    for (const s of spawns) {
+    for (let i = 0; i < spawns.length; i++) {
+      const s = spawns[i];
       const world = tileToWorldCenter(s.x, s.y);
       let nearestEnemy = 9999;
-      for (const other of this.currentMatch.brawlers) {
+      for (let j = 0; j < this.currentMatch.brawlers.length; j++) {
+        const other = this.currentMatch.brawlers[j];
         if (!other.alive || other.team === bot.team || !other.visibleToEnemy) continue;
-        nearestEnemy = Math.min(nearestEnemy, Math.hypot(world.x - other.x, world.y - other.y));
+        const d = Math.hypot(world.x - other.x, world.y - other.y);
+        if (d < nearestEnemy) nearestEnemy = d;
       }
       const distSelf = Math.hypot(world.x - bot.x, world.y - bot.y);
       const score = nearestEnemy - distSelf * 0.35;
@@ -1400,6 +2501,7 @@ export class BotBehaviorAgent {
   private findTacticalBush(match: MatchState, bot: BrawlerState): Vec2 | null {
     const botTile = worldToTile(bot.x, bot.y);
     const coreCenter = tileToWorldCenter(CENTRAL_CORE_TILE.x, CENTRAL_CORE_TILE.y);
+    const isFlanker = bot.classId === 'assassin' || bot.classId === 'brawler';
     let best: Vec2 | null = null;
     let bestScore = -Infinity;
 
@@ -1413,10 +2515,11 @@ export class BotBehaviorAgent {
         if (match.grid[r]?.[c] !== 3) continue;
         const pos = tileToWorldCenter(c, r);
         const distSelf = Math.hypot(pos.x - bot.x, pos.y - bot.y);
-        const distCore = Math.hypot(pos.x - coreCenter.x, pos.y - coreCenter.y);
-        // Prefer bushes within 6 tiles that are closer to the mid-arena action
         if (distSelf > 6.5 * TILE_SIZE) continue;
-        const score = 500 - distSelf * 0.5 - distCore * 0.45;
+        const distCore = Math.hypot(pos.x - coreCenter.x, pos.y - coreCenter.y);
+        // Assassins/Brawlers slightly favor outer flank bushes to avoid sniper mid-lanes
+        const flankBonus = isFlanker && (c <= 3 || c >= GRID_WIDTH - 4) ? 65 : 0;
+        const score = 500 + flankBonus - distSelf * 0.5 - distCore * 0.42;
         if (score > bestScore) {
           bestScore = score;
           best = pos;
@@ -1428,16 +2531,33 @@ export class BotBehaviorAgent {
   }
 
   private getDefaultAdvanceTarget(match: MatchState, bot: BrawlerState): Vec2 {
+    if (match.config.mode === 'control' && match.controlZone) {
+      return this.computeControlZoneSlot(
+        match,
+        bot,
+        match.controlZone.x,
+        match.controlZone.y,
+        match.controlZone.radius
+      );
+    }
+
     const coreWorld = tileToWorldCenter(CENTRAL_CORE_TILE.x, CENTRAL_CORE_TILE.y);
-    // Offset slightly per class/team so bots fan out cleanly around center
     const offsetY = bot.team === 'blue' ? 1.8 * TILE_SIZE : -1.8 * TILE_SIZE;
-    const laneHash = (bot.id.charCodeAt(bot.id.length - 1) % 3) - 1; // -1, 0, 1
+    // Flankers prefer outer lanes; tanks/snipers take mid/off-mid
+    const laneHash =
+      bot.classId === 'assassin'
+        ? (this.botSlotHash & 1) === 0
+          ? -1.8
+          : 1.8
+        : (this.botSlotHash % 3) - 1;
+
     const raw: Vec2 = {
       x: coreWorld.x + laneHash * 2.5 * TILE_SIZE,
       y: coreWorld.y + offsetY,
     };
     const tile = worldToTile(raw.x, raw.y);
-    if (match.grid[tile.y]?.[tile.x] === 0 || match.grid[tile.y]?.[tile.x] === 3 || match.grid[tile.y]?.[tile.x] === 4) {
+    const t = match.grid[tile.y]?.[tile.x];
+    if (t === 0 || t === 3 || t === 4) {
       return raw;
     }
     const safeTile = this.pathfinder.findNearestWalkableTile(tile.x, tile.y);
@@ -1454,6 +2574,28 @@ export class BotBehaviorAgent {
     const safe = this.pathfinder.findNearestWalkableTile(tile.x, tile.y);
     const world = tileToWorldCenter(safe.x, safe.y);
     return Math.hypot(world.x - bot.x, world.y - bot.y) > 12 ? world : { x: bot.x, y: bot.y };
+  }
+
+  private requestBotPath(bot: BrawlerState, target: Vec2, force = false): Vec2[] {
+    this.scratchBotPos.x = bot.x;
+    this.scratchBotPos.y = bot.y;
+    return this.pathfinder.requestPath(bot.id, this.scratchBotPos, target, force);
+  }
+
+  private hasBotLos(bot: BrawlerState, target: BrawlerState, clearancePx: number): boolean {
+    this.scratchBotPos.x = bot.x;
+    this.scratchBotPos.y = bot.y;
+    this.scratchTargetPos.x = target.x;
+    this.scratchTargetPos.y = target.y;
+    return this.pathfinder.hasLineOfSight(this.scratchBotPos, this.scratchTargetPos, clearancePx);
+  }
+
+  private hasBotWallOnlyLos(bot: BrawlerState, target: BrawlerState): boolean {
+    this.scratchBotPos.x = bot.x;
+    this.scratchBotPos.y = bot.y;
+    this.scratchTargetPos.x = target.x;
+    this.scratchTargetPos.y = target.y;
+    return this.pathfinder.hasWallOnlyLineOfSight(this.scratchBotPos, this.scratchTargetPos);
   }
 }
 

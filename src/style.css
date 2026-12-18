@@ -153,3 +153,37 @@ canvas {
     transparent 3px
   );
 }
+
+/* Custom Range Sliders */
+.cyber-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  outline: none;
+  cursor: pointer;
+}
+
+.cyber-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--neon-cyan);
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 10px rgba(34, 230, 255, 0.75);
+  cursor: pointer;
+}
+
+.cyber-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--neon-cyan);
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 10px rgba(34, 230, 255, 0.75);
+  cursor: pointer;
+}

@@ -3,13 +3,27 @@ import { CLASSES } from '../data/classes';
 import { GADGETS } from '../data/gadgets';
 import type { AbilityPadElements } from '../input/InputManager';
 import type {
+  BrawlerMatchStats,
   BrawlerState,
   ClassId,
   GadgetId,
   KillFeedEntry,
+  SettingsState,
   SimulationSnapshot,
+  TeamId,
 } from '../types';
+import { TacticalMinimap } from './Minimap';
+import { SettingsModal } from './SettingsModal';
 import { hideTooltip, initCyberTooltips } from './tooltip';
+import {
+  loadCareerStats,
+  loadSettings,
+  onGamepadStateChange,
+  onSettingsChange,
+  recordCareerMatch,
+  saveSettings,
+  syncExternalSettings,
+} from './uiState';
 import './ui.css';
 
 export interface HudOptions {
@@ -29,6 +43,12 @@ function formatTimer(seconds: number): string {
   const mins = Math.floor(clamped / 60);
   const secs = clamped % 60;
   return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function formatCompactNum(val: number): string {
+  const n = Math.round(val);
+  if (n >= 10000) return `${(n / 1000).toFixed(1)}k`;
+  return n.toLocaleString();
 }
 
 function createRingSvg(strokeColor: string): {
@@ -72,14 +92,36 @@ export class Hud {
   private readonly onResume: () => void;
   private readonly onPlayAgain: () => void;
   private readonly onBackToLobby: () => void;
+  private readonly minimap: TacticalMinimap;
+  private readonly settingsModal: SettingsModal;
+  private readonly unsubSettings: () => void;
+  private readonly unsubGamepad: () => void;
+  private readonly handlePostMatchKeyDown: (e: KeyboardEvent) => void;
 
   // Top scoreboard
+  private blueSideLabelEl!: HTMLSpanElement;
+  private redSideLabelEl!: HTMLSpanElement;
   private blueScoreEl!: HTMLSpanElement;
   private redScoreEl!: HTMLSpanElement;
   private timerEl!: HTMLSpanElement;
+  private modeTagEl!: HTMLDivElement;
   private winBannerEl!: HTMLDivElement;
+  private controlBarEl!: HTMLDivElement;
+  private controlBlueFillEl!: HTMLDivElement;
+  private controlRedFillEl!: HTMLDivElement;
+  private controlBadgeEl!: HTMLSpanElement;
+  private hordeBarEl!: HTMLDivElement;
+  private hordeWaveEl!: HTMLSpanElement;
+  private hordeRemainingEl!: HTMLSpanElement;
+  private hordeIntermissionEl!: HTMLSpanElement;
+  private bossHpWrapEl!: HTMLDivElement;
+  private bossNameEl!: HTMLSpanElement;
+  private bossHpValEl!: HTMLSpanElement;
+  private bossHpFillEl!: HTMLDivElement;
+  private calloutBannerEl!: HTMLDivElement;
   private countdownEl!: HTMLDivElement;
   private muteChipBtn!: HTMLButtonElement;
+  private hudGamepadPillEl!: HTMLSpanElement;
   private killFeedEl!: HTMLDivElement;
 
   // Pause overlay
@@ -103,33 +145,96 @@ export class Hud {
   private matchEndOverlayEl!: HTMLDivElement;
   private matchEndResultEl!: HTMLHeadingElement;
   private matchEndReasonEl!: HTMLParagraphElement;
+  private mvpSpotlightEl!: HTMLDivElement;
   private matchEndTableBodyEl!: HTMLTableSectionElement;
+  private careerSummaryEl!: HTMLDivElement;
 
   // Diff caches to avoid DOM churn every frame
-  private lastBlueScore = -1;
-  private lastRedScore = -1;
+  private lastBlueLabelText = 'BLUE';
+  private lastRedLabelText = 'RED';
+  private lastModeTagText = '';
+  private lastBlueScoreText = '';
+  private lastRedScoreText = '';
   private lastTimerText = '';
   private lastBannerKey = '';
+  private lastControlKey = '';
+  private lastHordeKey = '';
+  private lastBossKey = '';
   private lastCountdownText = '';
   private lastKillFeedKey = '';
+  private lastHasAmmo: boolean | null = null;
+  private lastSuperReady: boolean | null = null;
+  private lastSuperOffset = '';
+  private lastFlashCooldown: boolean | null = null;
+  private lastFlashOffset = '';
   private lastFlashSecText = '';
+  private lastGadgetCooldown: boolean | null = null;
+  private lastGadgetReady: boolean | null = null;
+  private lastGadgetOffset = '';
   private lastGadgetSecText = '';
   private lastGadgetId: GadgetId | null = null;
+  private lastGadgetCharges = -1;
   private lastAbilityClassId: ClassId | null = null;
   private lastAttackModeKey = '';
   private gameOverRendered = false;
 
+  // Callout tracking
+  private lastMultiKill = 0;
+  private lastKillStreak = 0;
+  private lastOvercharged = false;
+  private lastControlTeam: TeamId | null = null;
+  private lastHordeWave = 0;
+  private lastHordeBoss = false;
+  private lastHordeBossEnraged = false;
+  private lastHordeIntermission = false;
+  private lastHyperSurge = false;
+  private calloutExpiresAt = 0;
+  private lastCalloutVisible = false;
+
   constructor(options: HudOptions) {
     initCyberTooltips();
+    loadSettings();
     this.onPauseToggle = options.onPauseToggle;
     this.onResume = options.onResume;
     this.onPlayAgain = options.onPlayAgain;
     this.onBackToLobby = options.onBackToLobby;
 
+    this.minimap = new TacticalMinimap();
+
     this.root = document.createElement('div');
     this.root.className = 'hud-layer hidden';
     this.buildDom();
     options.parent.appendChild(this.root);
+
+    this.settingsModal = new SettingsModal({ parent: this.root });
+
+    this.minimap.setEnabled(loadSettings().showMinimap);
+    this.unsubSettings = onSettingsChange((s) => {
+      this.minimap.setEnabled(s.showMinimap);
+      this.syncMuteButton();
+    });
+
+    this.unsubGamepad = onGamepadStateChange((connected) => {
+      this.hudGamepadPillEl.classList.toggle('hidden', !connected);
+    });
+
+    this.handlePostMatchKeyDown = (e: KeyboardEvent): void => {
+      if (!this.gameOverRendered || this.root.classList.contains('hidden')) return;
+      if (this.settingsModal.isOpen()) return;
+      if (e.code === 'KeyR' || e.code === 'Space') {
+        e.preventDefault();
+        synth.unlock();
+        synth.play('uiClick');
+        this.onPlayAgain();
+      }
+    };
+    window.addEventListener('keydown', this.handlePostMatchKeyDown);
+  }
+
+  public applySettings(settings: SettingsState): void {
+    const merged = syncExternalSettings(settings);
+    this.minimap.setEnabled(merged.showMinimap);
+    this.syncMuteButton();
   }
 
   public show(): void {
@@ -137,11 +242,16 @@ export class Hud {
     this.gameOverRendered = false;
     this.matchEndOverlayEl.classList.add('hidden');
     this.pauseOverlayEl.classList.add('hidden');
+    this.settingsModal.close();
+    this.minimap.reset();
+    this.minimap.setEnabled(loadSettings().showMinimap);
+    this.resetCalloutState();
     this.syncMuteButton();
   }
 
   public hide(): void {
     hideTooltip();
+    this.settingsModal.close();
     this.root.classList.add('hidden');
     this.matchEndOverlayEl.classList.add('hidden');
     this.pauseOverlayEl.classList.add('hidden');
@@ -150,6 +260,9 @@ export class Hud {
 
   public setPaused(paused: boolean): void {
     hideTooltip();
+    if (!paused) {
+      this.settingsModal.close();
+    }
     this.pauseOverlayEl.classList.toggle('hidden', !paused);
     this.syncMuteButton();
   }
@@ -165,20 +278,55 @@ export class Hud {
 
   public syncMuteButton(): void {
     const muted = synth.isMuted();
-    this.muteChipBtn.textContent = muted ? 'AUDIO: OFF' : 'AUDIO: ON';
-    this.pauseMuteBtn.textContent = muted ? 'AUDIO: OFF' : 'AUDIO: ON';
+    const chipLabel = muted ? 'AUDIO: OFF' : 'AUDIO: ON';
+    if (this.muteChipBtn.textContent !== chipLabel) {
+      this.muteChipBtn.textContent = chipLabel;
+    }
+    if (this.pauseMuteBtn.textContent !== chipLabel) {
+      this.pauseMuteBtn.textContent = chipLabel;
+    }
     this.pauseMuteBtn.classList.toggle('is-muted', muted);
   }
 
   public update(snapshot: SimulationSnapshot): void {
-    // 1. Scoreboard
-    if (snapshot.blueScore !== this.lastBlueScore) {
-      this.lastBlueScore = snapshot.blueScore;
-      this.blueScoreEl.textContent = String(snapshot.blueScore);
+    // 1. Mode-aware Scoreboard
+    const isControl = snapshot.mode === 'control' && snapshot.controlZone !== null;
+    const isBounty = snapshot.mode === 'bounty';
+    const isHorde = snapshot.mode === 'horde' && snapshot.horde !== null;
+
+    const blueLabel = isBounty
+      ? `★ YOU:${snapshot.player?.bountyValue ?? 2}`
+      : isHorde
+        ? 'SQUAD'
+        : 'BLUE';
+    const redLabel = isBounty ? 'RED ★' : isHorde ? 'ZOMBIES' : 'RED';
+    if (blueLabel !== this.lastBlueLabelText) {
+      this.lastBlueLabelText = blueLabel;
+      this.blueSideLabelEl.textContent = blueLabel;
     }
-    if (snapshot.redScore !== this.lastRedScore) {
-      this.lastRedScore = snapshot.redScore;
-      this.redScoreEl.textContent = String(snapshot.redScore);
+    if (redLabel !== this.lastRedLabelText) {
+      this.lastRedLabelText = redLabel;
+      this.redSideLabelEl.textContent = redLabel;
+    }
+
+    const blueText = isControl
+      ? `${Math.min(100, Math.floor(snapshot.controlZone!.blueProgress))}%`
+      : isHorde
+        ? String(snapshot.horde!.score)
+        : String(snapshot.blueScore);
+    const redText = isControl
+      ? `${Math.min(100, Math.floor(snapshot.controlZone!.redProgress))}%`
+      : isHorde
+        ? String(snapshot.horde!.zombiesRemaining)
+        : String(snapshot.redScore);
+
+    if (blueText !== this.lastBlueScoreText) {
+      this.lastBlueScoreText = blueText;
+      this.blueScoreEl.textContent = blueText;
+    }
+    if (redText !== this.lastRedScoreText) {
+      this.lastRedScoreText = redText;
+      this.redScoreEl.textContent = redText;
     }
 
     const timerText = formatTimer(snapshot.matchTimeRemaining);
@@ -187,35 +335,66 @@ export class Hud {
       this.timerEl.textContent = timerText;
     }
 
+    const modeTagText =
+      snapshot.mode === 'core_grab'
+        ? 'CORE GRAB • EXTRACTION'
+        : snapshot.mode === 'bounty'
+          ? 'BOUNTY • STAR HUNT'
+          : snapshot.mode === 'control'
+            ? 'CYBER CONTROL • KOTH'
+            : 'CYBER HORDE • CO-OP PVE';
+    if (modeTagText !== this.lastModeTagText) {
+      this.lastModeTagText = modeTagText;
+      this.modeTagEl.textContent = modeTagText;
+    }
+
+    // Update stereo audio listener + adaptive tension music
+    if (snapshot.player) {
+      synth.setListenerPos(snapshot.player.x, snapshot.player.y);
+    }
+    const highTension =
+      snapshot.phase === 'playing' &&
+      (snapshot.blueCountdownTimer > 0 ||
+        snapshot.redCountdownTimer > 0 ||
+        Boolean(snapshot.controlZone?.overtime) ||
+        Boolean(snapshot.horde?.bossActive));
+    synth.setMusicTension(highTension);
+
+    // 1b. Cyber Control bar & Cyber Horde wave/boss bars
+    this.updateControlBar(snapshot);
+    this.updateHordeHud(snapshot);
+
     // 2. Core Grab 15s win-countdown banner
     let bannerKey = '';
+    let bannerClass = 'win-countdown-banner hidden';
+    let bannerText = '';
     if (snapshot.blueCountdownTimer > 0 && snapshot.redCountdownTimer <= 0) {
-      bannerKey = `blue:${snapshot.blueCountdownTimer.toFixed(1)}`;
-      this.winBannerEl.className =
-        'win-countdown-banner win-countdown-banner--blue';
-      this.winBannerEl.textContent = `BLUE TEAM COUNTDOWN: ${snapshot.blueCountdownTimer.toFixed(1)}s`;
+      const sec = snapshot.blueCountdownTimer.toFixed(1);
+      bannerKey = `blue:${sec}`;
+      bannerClass = 'win-countdown-banner win-countdown-banner--blue';
+      bannerText = `BLUE TEAM COUNTDOWN: ${sec}s`;
     } else if (
       snapshot.redCountdownTimer > 0 &&
       snapshot.blueCountdownTimer <= 0
     ) {
-      bannerKey = `red:${snapshot.redCountdownTimer.toFixed(1)}`;
-      this.winBannerEl.className =
-        'win-countdown-banner win-countdown-banner--red';
-      this.winBannerEl.textContent = `RED TEAM COUNTDOWN: ${snapshot.redCountdownTimer.toFixed(1)}s`;
+      const sec = snapshot.redCountdownTimer.toFixed(1);
+      bannerKey = `red:${sec}`;
+      bannerClass = 'win-countdown-banner win-countdown-banner--red';
+      bannerText = `RED TEAM COUNTDOWN: ${sec}s`;
     } else if (
       snapshot.blueCountdownTimer > 0 &&
       snapshot.redCountdownTimer > 0
     ) {
       bannerKey = 'tie';
-      this.winBannerEl.className =
-        'win-countdown-banner win-countdown-banner--blue';
-      this.winBannerEl.textContent = 'OVERTIME TIE — CONTESTING CORES!';
+      bannerClass = 'win-countdown-banner win-countdown-banner--blue';
+      bannerText = 'OVERTIME TIE — CONTESTING CORES!';
     }
 
     if (bannerKey !== this.lastBannerKey) {
       this.lastBannerKey = bannerKey;
-      if (!bannerKey) {
-        this.winBannerEl.className = 'win-countdown-banner hidden';
+      this.winBannerEl.className = bannerClass;
+      if (bannerText !== this.winBannerEl.textContent) {
+        this.winBannerEl.textContent = bannerText;
       }
     }
 
@@ -231,17 +410,24 @@ export class Hud {
       this.countdownEl.classList.toggle('hidden', cdText.length === 0);
     }
 
-    // 4. Kill feed (last 3 entries)
+    // 4. Kill feed (last 3 entries with class icons)
     this.updateKillFeed(snapshot.killFeed);
 
-    // 5. Player Ability Cluster & Tooltips
+    // 5. Tactical Minimap (internally throttled to ~16 Hz)
+    this.minimap.update(snapshot);
+
+    // 6. Center-top Multikill / Streak / Event Callout
+    this.updateCallouts(snapshot);
+
+    // 7. Player Ability Cluster & Tooltips
     this.updateAbilityCluster(snapshot.player);
 
-    // 6. Match End Overlay
+    // 8. Match End Overlay
     if (snapshot.phase === 'gameover') {
       if (!this.gameOverRendered) {
         this.gameOverRendered = true;
         this.pauseOverlayEl.classList.add('hidden');
+        this.settingsModal.close();
         this.renderMatchEnd(snapshot);
       }
     } else if (this.gameOverRendered) {
@@ -251,7 +437,213 @@ export class Hud {
   }
 
   public destroy(): void {
+    window.removeEventListener('keydown', this.handlePostMatchKeyDown);
+    this.unsubSettings();
+    this.unsubGamepad();
+    this.settingsModal.destroy();
     this.root.remove();
+  }
+
+  private resetCalloutState(): void {
+    this.lastMultiKill = 0;
+    this.lastKillStreak = 0;
+    this.lastOvercharged = false;
+    this.lastControlTeam = null;
+    this.lastHordeWave = 0;
+    this.lastHordeBoss = false;
+    this.lastHordeBossEnraged = false;
+    this.lastHordeIntermission = false;
+    this.lastHyperSurge = false;
+    this.calloutExpiresAt = 0;
+    this.lastCalloutVisible = false;
+    this.calloutBannerEl.classList.add('hidden');
+  }
+
+  private triggerCallout(
+    text: string,
+    variant: 'default' | 'overcharge' | 'control' = 'default'
+  ): void {
+    this.calloutBannerEl.textContent = text;
+    this.calloutBannerEl.className =
+      variant === 'overcharge'
+        ? 'hud-callout-banner hud-callout-banner--overcharge'
+        : variant === 'control'
+          ? 'hud-callout-banner hud-callout-banner--control'
+          : 'hud-callout-banner';
+    this.calloutExpiresAt = performance.now() + 2200;
+    this.lastCalloutVisible = true;
+  }
+
+  private updateCallouts(snapshot: SimulationSnapshot): void {
+    if (snapshot.phase !== 'playing') {
+      if (this.lastCalloutVisible) {
+        this.lastCalloutVisible = false;
+        this.calloutBannerEl.classList.add('hidden');
+      }
+      return;
+    }
+
+    const player = snapshot.player;
+    if (player) {
+      if (player.multiKillTimer > 0 && player.multiKillCount > this.lastMultiKill) {
+        this.lastMultiKill = player.multiKillCount;
+        if (player.multiKillCount === 2) this.triggerCallout('⚡ DOUBLE KILL!');
+        else if (player.multiKillCount === 3) this.triggerCallout('🔥 TRIPLE KILL!');
+        else if (player.multiKillCount >= 4)
+          this.triggerCallout(`💥 ${player.multiKillCount}X MEGA KILL!`);
+      } else if (player.multiKillTimer <= 0) {
+        this.lastMultiKill = 0;
+      }
+
+      if (player.killStreak > this.lastKillStreak) {
+        this.lastKillStreak = player.killStreak;
+        if (player.killStreak === 3) this.triggerCallout('★ KILLING SPREE (3)!');
+        else if (player.killStreak === 5) this.triggerCallout('★ RAMPAGE (5)!');
+        else if (player.killStreak >= 7 && player.killStreak % 2 === 1)
+          this.triggerCallout(`★ UNSTOPPABLE (${player.killStreak})!`);
+      } else if (!player.alive) {
+        this.lastKillStreak = 0;
+      }
+
+      const overcharged = player.overchargeTimer > 0;
+      if (overcharged && !this.lastOvercharged) {
+        this.triggerCallout('⚡ OVERCHARGE ACTIVE (+20% DMG / +15% SPD)', 'overcharge');
+      }
+      this.lastOvercharged = overcharged;
+    }
+
+    if (snapshot.controlZone) {
+      const ctrl = snapshot.controlZone.controllingTeam;
+      if (ctrl && ctrl !== this.lastControlTeam) {
+        this.triggerCallout(
+          ctrl === 'blue' ? '◈ BLUE TEAM CONTROLS ZONE!' : '◈ RED TEAM CONTROLS ZONE!',
+          'control'
+        );
+      }
+      this.lastControlTeam = ctrl;
+    }
+
+    if (snapshot.mode === 'core_grab' && snapshot.matchTimeRemaining <= 45) {
+      if (!this.lastHyperSurge) {
+        this.lastHyperSurge = true;
+        this.triggerCallout('⚡ HYPER SURGE! FASTER CORE SPAWNS!', 'overcharge');
+      }
+    } else {
+      this.lastHyperSurge = false;
+    }
+
+    if (snapshot.mode === 'horde' && snapshot.horde) {
+      const h = snapshot.horde;
+      if (h.bossActive && !this.lastHordeBoss) {
+        this.triggerCallout(`⚠ BOSS INCOMING: ${h.bossName.toUpperCase()}!`);
+      } else if (h.bossActive && h.bossEnraged && !this.lastHordeBossEnraged) {
+        this.triggerCallout(`🔥 ${h.bossName.toUpperCase()} ENRAGED!`);
+      } else if (h.wave > this.lastHordeWave && h.wave > 0) {
+        this.triggerCallout(`☠ WAVE ${h.wave}/${h.maxWaves} INCOMING!`, 'control');
+      } else if (h.intermissionTimer > 0 && !this.lastHordeIntermission && h.wave > 0) {
+        this.triggerCallout(`✔ WAVE ${h.wave} CLEARED! (+45% HP)`, 'overcharge');
+      }
+      this.lastHordeWave = h.wave;
+      this.lastHordeBoss = h.bossActive;
+      this.lastHordeBossEnraged = h.bossEnraged;
+      this.lastHordeIntermission = h.intermissionTimer > 0;
+    }
+
+    if (this.lastCalloutVisible && performance.now() > this.calloutExpiresAt) {
+      this.lastCalloutVisible = false;
+      this.calloutBannerEl.classList.add('hidden');
+    }
+  }
+
+  private updateHordeHud(snapshot: SimulationSnapshot): void {
+    const h = snapshot.horde;
+    if (snapshot.mode !== 'horde' || !h) {
+      if (this.lastHordeKey !== 'hidden') {
+        this.lastHordeKey = 'hidden';
+        this.hordeBarEl.classList.add('hidden');
+      }
+      if (this.lastBossKey !== 'hidden') {
+        this.lastBossKey = 'hidden';
+        this.bossHpWrapEl.classList.add('hidden');
+      }
+      return;
+    }
+
+    const interText =
+      h.intermissionTimer > 0 ? `NEXT WAVE ${h.intermissionTimer.toFixed(1)}s` : '';
+    const hordeKey = `${h.wave}|${h.maxWaves}|${h.zombiesRemaining}|${h.totalWaveZombies}|${interText}`;
+    if (hordeKey !== this.lastHordeKey) {
+      this.lastHordeKey = hordeKey;
+      this.hordeBarEl.classList.remove('hidden');
+      this.hordeWaveEl.textContent = `WAVE ${h.wave}/${h.maxWaves}`;
+      this.hordeRemainingEl.textContent = `LEFT: ${h.zombiesRemaining}/${h.totalWaveZombies}`;
+      this.hordeIntermissionEl.textContent = interText;
+      this.hordeIntermissionEl.classList.toggle('hidden', interText.length === 0);
+    }
+
+    if (!h.bossActive || h.bossMaxHp <= 0) {
+      if (this.lastBossKey !== 'hidden') {
+        this.lastBossKey = 'hidden';
+        this.bossHpWrapEl.classList.add('hidden');
+      }
+      return;
+    }
+
+    const hpNow = Math.max(0, Math.ceil(h.bossHp));
+    const hpMax = Math.max(1, Math.ceil(h.bossMaxHp));
+    const pct = Math.max(0, Math.min(100, (hpNow / hpMax) * 100)).toFixed(1);
+    const bossKey = `${h.bossName}|${h.bossEnraged ? 1 : 0}|${hpNow}|${hpMax}`;
+    if (bossKey !== this.lastBossKey) {
+      this.lastBossKey = bossKey;
+      this.bossHpWrapEl.classList.remove('hidden');
+      this.bossNameEl.textContent = h.bossEnraged
+        ? `🔥 ${h.bossName.toUpperCase()} [ENRAGED]`
+        : `☠ ${h.bossName.toUpperCase()}`;
+      this.bossHpValEl.textContent = `${hpNow.toLocaleString()} / ${hpMax.toLocaleString()}`;
+      this.bossHpFillEl.style.width = `${pct}%`;
+    }
+  }
+
+  private updateControlBar(snapshot: SimulationSnapshot): void {
+    const cz = snapshot.controlZone;
+    if (snapshot.mode !== 'control' || !cz) {
+      if (this.lastControlKey !== 'hidden') {
+        this.lastControlKey = 'hidden';
+        this.controlBarEl.classList.add('hidden');
+      }
+      return;
+    }
+
+    const bluePct = Math.max(0, Math.min(100, Math.round(cz.blueProgress)));
+    const redPct = Math.max(0, Math.min(100, Math.round(cz.redProgress)));
+    let badgeText = 'ZONE NEUTRAL';
+    let badgeMod = '';
+
+    if (cz.overtime) {
+      badgeText = 'OVERTIME!';
+      badgeMod = 'is-overtime';
+    } else if (cz.contested) {
+      badgeText = 'CONTESTED';
+      badgeMod = 'is-contested';
+    } else if (cz.controllingTeam === 'blue') {
+      badgeText = `BLUE +${cz.blueCount}`;
+      badgeMod = 'is-blue';
+    } else if (cz.controllingTeam === 'red') {
+      badgeText = `RED +${cz.redCount}`;
+      badgeMod = 'is-red';
+    }
+
+    const key = `${bluePct}|${redPct}|${badgeText}|${badgeMod}`;
+    if (key === this.lastControlKey) return;
+    this.lastControlKey = key;
+
+    this.controlBarEl.classList.remove('hidden');
+    this.controlBlueFillEl.style.width = `${bluePct}%`;
+    this.controlRedFillEl.style.width = `${redPct}%`;
+    this.controlBadgeEl.className = badgeMod
+      ? `control-status-badge ${badgeMod}`
+      : 'control-status-badge';
+    this.controlBadgeEl.textContent = badgeText;
   }
 
   private updateAbilityCluster(player: BrawlerState | null): void {
@@ -272,21 +664,37 @@ export class Hud {
 
     this.syncAttackModeBadge(player);
 
-    const hasAmmo = player.ammo >= 1;
-    this.attackBtn.classList.toggle('is-empty', !hasAmmo || !player.alive);
+    const isEmpty = player.ammo < 1 || !player.alive;
+    if (isEmpty !== this.lastHasAmmo) {
+      this.lastHasAmmo = isEmpty;
+      this.attackBtn.classList.toggle('is-empty', isEmpty);
+    }
 
     const charge = Math.max(0, Math.min(1, player.superCharge));
-    const superOffset = RING_CIRCUMFERENCE * (1 - charge);
-    this.superRingCircle.style.strokeDashoffset = superOffset.toFixed(2);
-    this.superBtn.classList.toggle('is-ready', charge >= 0.999 && player.alive);
+    const superOffset = (RING_CIRCUMFERENCE * (1 - charge)).toFixed(1);
+    if (superOffset !== this.lastSuperOffset) {
+      this.lastSuperOffset = superOffset;
+      this.superRingCircle.style.strokeDashoffset = superOffset;
+    }
+    const superReady = charge >= 0.999 && player.alive;
+    if (superReady !== this.lastSuperReady) {
+      this.lastSuperReady = superReady;
+      this.superBtn.classList.toggle('is-ready', superReady);
+    }
 
     const cd = Math.max(0, player.flashCooldown);
     const onCooldown = cd > 0.05;
-    this.flashBtn.classList.toggle('is-cooldown', onCooldown);
+    if (onCooldown !== this.lastFlashCooldown) {
+      this.lastFlashCooldown = onCooldown;
+      this.flashBtn.classList.toggle('is-cooldown', onCooldown);
+    }
 
     const flashProgress = 1 - Math.min(1, cd / FLASH_MAX_COOLDOWN);
-    const flashOffset = RING_CIRCUMFERENCE * (1 - flashProgress);
-    this.flashRingCircle.style.strokeDashoffset = flashOffset.toFixed(2);
+    const flashOffset = (RING_CIRCUMFERENCE * (1 - flashProgress)).toFixed(1);
+    if (flashOffset !== this.lastFlashOffset) {
+      this.lastFlashOffset = flashOffset;
+      this.flashRingCircle.style.strokeDashoffset = flashOffset;
+    }
 
     const secText = onCooldown ? `${Math.ceil(cd)}s` : '';
     if (secText !== this.lastFlashSecText) {
@@ -303,7 +711,8 @@ export class Hud {
     const gdef = GADGETS[player.gadgetId];
     if (this.lastGadgetId !== player.gadgetId) {
       this.lastGadgetId = player.gadgetId;
-      this.gadgetIconEl.src = `/assets/icons/gadgets/${gdef.icon}`;
+      this.lastGadgetCharges = -1;
+      this.gadgetIconEl.src = `./assets/icons/gadgets/${gdef.icon}`;
       this.gadgetBtn.dataset.tooltipTitle = `${gdef.name} (Q)`;
       this.gadgetBtn.dataset.tooltip = gdef.desc;
       this.gadgetRingCircle.style.stroke = gdef.colorHex;
@@ -312,13 +721,23 @@ export class Hud {
 
     const cd = Math.max(0, player.gadget.cooldown);
     const onCooldown = cd > 0.05;
-    this.gadgetBtn.classList.toggle('is-cooldown', onCooldown);
-    this.gadgetBtn.classList.toggle('is-ready', !onCooldown && player.alive);
+    if (onCooldown !== this.lastGadgetCooldown) {
+      this.lastGadgetCooldown = onCooldown;
+      this.gadgetBtn.classList.toggle('is-cooldown', onCooldown);
+    }
+    const isReady = !onCooldown && player.alive;
+    if (isReady !== this.lastGadgetReady) {
+      this.lastGadgetReady = isReady;
+      this.gadgetBtn.classList.toggle('is-ready', isReady);
+    }
 
     const total = Math.max(0.1, gdef.cooldownSec);
     const progress = 1 - Math.min(1, cd / total);
-    const offset = RING_CIRCUMFERENCE * (1 - progress);
-    this.gadgetRingCircle.style.strokeDashoffset = offset.toFixed(2);
+    const offset = (RING_CIRCUMFERENCE * (1 - progress)).toFixed(1);
+    if (offset !== this.lastGadgetOffset) {
+      this.lastGadgetOffset = offset;
+      this.gadgetRingCircle.style.strokeDashoffset = offset;
+    }
 
     const txt = onCooldown ? `${Math.ceil(cd)}s` : '';
     if (txt !== this.lastGadgetSecText) {
@@ -327,10 +746,12 @@ export class Hud {
       this.gadgetCdTextEl.classList.toggle('hidden', !onCooldown);
     }
 
-    // Sniper mines show their remaining charges.
-    if (player.gadgetId === 'hunter_mines') {
-      const charges = player.gadget.charges;
-      this.gadgetBtn.dataset.tooltipTitle = `${gdef.name} (Q) - ${charges} mines`;
+    if (
+      player.gadgetId === 'hunter_mines' &&
+      player.gadget.charges !== this.lastGadgetCharges
+    ) {
+      this.lastGadgetCharges = player.gadget.charges;
+      this.gadgetBtn.dataset.tooltipTitle = `${gdef.name} (Q) - ${player.gadget.charges} mines`;
     }
   }
 
@@ -396,6 +817,12 @@ export class Hud {
       const row = document.createElement('div');
       row.className = 'kill-feed-item';
 
+      const kIcon = document.createElement('img');
+      kIcon.className = 'kill-class-icon';
+      kIcon.src = `./assets/icons/${item.killerClass}.svg`;
+      kIcon.alt = '';
+      kIcon.draggable = false;
+
       const killerSpan = document.createElement('span');
       killerSpan.className = `kill-name--${item.killerTeam}`;
       killerSpan.textContent = item.killerName;
@@ -404,11 +831,17 @@ export class Hud {
       sep.className = 'kill-sep';
       sep.textContent = '✕';
 
+      const vIcon = document.createElement('img');
+      vIcon.className = 'kill-class-icon';
+      vIcon.src = `./assets/icons/${item.victimClass}.svg`;
+      vIcon.alt = '';
+      vIcon.draggable = false;
+
       const victimSpan = document.createElement('span');
       victimSpan.className = `kill-name--${item.victimTeam}`;
       victimSpan.textContent = item.victimName;
 
-      row.append(killerSpan, sep, victimSpan);
+      row.append(kIcon, killerSpan, sep, vIcon, victimSpan);
       this.killFeedEl.appendChild(row);
     }
   }
@@ -417,12 +850,15 @@ export class Hud {
     const playerTeam = snapshot.player?.team ?? 'blue';
     let resultText = 'DRAW';
     let resultModifier = 'draw';
+    let outcome: 'win' | 'loss' | 'draw' = 'draw';
     if (snapshot.winner === playerTeam) {
       resultText = 'VICTORY';
       resultModifier = 'victory';
+      outcome = 'win';
     } else if (snapshot.winner && snapshot.winner !== 'draw') {
       resultText = 'DEFEAT';
       resultModifier = 'defeat';
+      outcome = 'loss';
     }
 
     this.matchEndResultEl.className = `match-end-result match-end-result--${resultModifier}`;
@@ -430,8 +866,89 @@ export class Hud {
     this.matchEndReasonEl.textContent =
       snapshot.endReason || `Final Score: BLUE ${snapshot.blueScore} — ${snapshot.redScore} RED`;
 
-    const sorted = [...snapshot.brawlers].sort((a, b) => {
+    // Build stats list from snapshot.matchStats or fallback to snapshot.brawlers
+    const statsList: BrawlerMatchStats[] =
+      snapshot.matchStats && snapshot.matchStats.length > 0
+        ? [...snapshot.matchStats]
+        : snapshot.brawlers.map((b) => {
+            const score =
+              b.kills * 120 +
+              b.assists * 60 +
+              b.damageDealt * 0.02 +
+              b.healingDone * 0.02 +
+              b.objectiveScore * 50 -
+              b.deaths * 40;
+            return {
+              id: b.id,
+              name: b.name,
+              team: b.team,
+              classId: b.classId,
+              gadgetId: b.gadgetId,
+              isPlayer: b.isPlayer,
+              kills: b.kills,
+              deaths: b.deaths,
+              assists: b.assists,
+              damageDealt: b.damageDealt,
+              healingDone: b.healingDone,
+              objectiveScore: b.objectiveScore,
+              mvpScore: score,
+              isMvp: snapshot.mvpId ? b.id === snapshot.mvpId : false,
+            };
+          });
+
+    let mvp =
+      statsList.find((s) => s.isMvp || (snapshot.mvpId && s.id === snapshot.mvpId)) ??
+      null;
+    if (!mvp && statsList.length > 0) {
+      mvp = [...statsList].sort((a, b) => b.mvpScore - a.mvpScore)[0];
+      mvp.isMvp = true;
+    }
+
+    // MVP Spotlight Card
+    this.mvpSpotlightEl.innerHTML = '';
+    if (mvp) {
+      const mvpDef = CLASSES[mvp.classId];
+      const left = document.createElement('div');
+      left.className = 'mvp-spotlight__left';
+
+      const portrait = document.createElement('img');
+      portrait.className = 'mvp-spotlight__portrait';
+      portrait.src = `./assets/portraits/${mvp.classId}.png`;
+      portrait.alt = mvp.name;
+      portrait.draggable = false;
+
+      const info = document.createElement('div');
+      const badge = document.createElement('span');
+      badge.className = 'mvp-spotlight__badge';
+      badge.textContent = '★ MATCH MVP';
+
+      const name = document.createElement('div');
+      name.className = 'mvp-spotlight__name';
+      const showYouSuffix =
+        mvp.isPlayer && mvp.name.trim().toUpperCase() !== 'YOU';
+      name.textContent = `${mvp.name}${showYouSuffix ? ' (YOU)' : ''}`;
+
+      const sub = document.createElement('div');
+      sub.className = 'mvp-spotlight__sub';
+      sub.textContent = `${mvp.team.toUpperCase()} • ${mvpDef.name} (${mvpDef.role})`;
+
+      info.append(badge, name, sub);
+      left.append(portrait, info);
+
+      const right = document.createElement('div');
+      right.className = 'mvp-spotlight__stats';
+      right.innerHTML = `
+        <div class="mvp-stat-chip"><span class="mvp-stat-chip__val">${mvp.kills}/${mvp.deaths}/${mvp.assists}</span><span class="mvp-stat-chip__lbl">K/D/A</span></div>
+        <div class="mvp-stat-chip"><span class="mvp-stat-chip__val">${formatCompactNum(mvp.damageDealt)}</span><span class="mvp-stat-chip__lbl">Damage</span></div>
+        <div class="mvp-stat-chip"><span class="mvp-stat-chip__val">${formatCompactNum(mvp.healingDone)}</span><span class="mvp-stat-chip__lbl">Healing</span></div>
+      `;
+
+      this.mvpSpotlightEl.append(left, right);
+    }
+
+    const sorted = [...statsList].sort((a, b) => {
       if (a.team !== b.team) return a.team === 'blue' ? -1 : 1;
+      if (b.mvpScore !== a.mvpScore) return b.mvpScore - a.mvpScore;
       if (b.kills !== a.kills) return b.kills - a.kills;
       return a.deaths - b.deaths;
     });
@@ -452,7 +969,7 @@ export class Hud {
 
       const icon = document.createElement('img');
       icon.className = 'stat-player-icon';
-      icon.src = `/assets/icons/${b.classId}.svg`;
+      icon.src = `./assets/icons/${b.classId}.svg`;
       icon.alt = '';
 
       const nameSpan = document.createElement('span');
@@ -465,6 +982,15 @@ export class Hud {
         youTag.textContent = 'YOU';
         cellWrap.appendChild(youTag);
       }
+      if (b.isMvp) {
+        const mvpTag = document.createElement('span');
+        mvpTag.className = 'you-tag';
+        mvpTag.style.borderColor = 'rgba(251, 191, 36, 0.7)';
+        mvpTag.style.color = '#fde047';
+        mvpTag.style.background = 'rgba(251, 191, 36, 0.16)';
+        mvpTag.textContent = 'MVP';
+        cellWrap.appendChild(mvpTag);
+      }
       nameTd.appendChild(cellWrap);
 
       const killsTd = document.createElement('td');
@@ -475,18 +1001,67 @@ export class Hud {
       deathsTd.className = 'num';
       deathsTd.textContent = String(b.deaths);
 
-      const coresTd = document.createElement('td');
-      coresTd.className = 'num';
-      coresTd.textContent = String(b.coresHeld);
+      const assistsTd = document.createElement('td');
+      assistsTd.className = 'num';
+      assistsTd.textContent = String(b.assists);
 
-      tr.append(nameTd, killsTd, deathsTd, coresTd);
+      const dmgTd = document.createElement('td');
+      dmgTd.className = 'num';
+      dmgTd.textContent = formatCompactNum(b.damageDealt);
+
+      const healTd = document.createElement('td');
+      healTd.className = 'num';
+      healTd.textContent = formatCompactNum(b.healingDone);
+
+      const objTd = document.createElement('td');
+      objTd.className = 'num';
+      objTd.textContent = String(Math.round(b.objectiveScore));
+
+      tr.append(nameTd, killsTd, deathsTd, assistsTd, dmgTd, healTd, objTd);
       this.matchEndTableBodyEl.appendChild(tr);
     }
+
+    // Record persistent career stats
+    const pStats = statsList.find((s) => s.isPlayer);
+    const playerState = snapshot.player;
+    const career = pStats
+      ? recordCareerMatch({
+          outcome,
+          classId: pStats.classId,
+          kills: pStats.kills,
+          deaths: pStats.deaths,
+          assists: pStats.assists,
+          damageDealt: pStats.damageDealt,
+          healingDone: pStats.healingDone,
+          isMvp: pStats.isMvp,
+          bestStreak: playerState?.killStreak ?? 0,
+          hordeWave: snapshot.mode === 'horde' ? snapshot.horde?.wave : undefined,
+          hordeScore: snapshot.mode === 'horde' ? snapshot.horde?.score : undefined,
+        })
+      : loadCareerStats();
+
+    const winPct =
+      career.matchesPlayed > 0
+        ? Math.round((career.wins / career.matchesPlayed) * 100)
+        : 0;
+    const fourthCell =
+      snapshot.mode === 'horde' || career.bestHordeWave > 0
+        ? `<div class="career-summary-cell"><span class="career-summary-cell__val">W${career.bestHordeWave} (${career.bestHordeScore})</span><span class="career-summary-cell__lbl">Best Horde</span></div>`
+        : `<div class="career-summary-cell"><span class="career-summary-cell__val">${career.bestStreak}</span><span class="career-summary-cell__lbl">Best Streak</span></div>`;
+    this.careerSummaryEl.innerHTML = `
+      <div class="career-summary-cell"><span class="career-summary-cell__val">${career.wins}W - ${career.losses}L</span><span class="career-summary-cell__lbl">Career (${winPct}%)</span></div>
+      <div class="career-summary-cell"><span class="career-summary-cell__val">${career.kills}/${career.deaths}/${career.assists}</span><span class="career-summary-cell__lbl">Career K/D/A</span></div>
+      <div class="career-summary-cell"><span class="career-summary-cell__val">${career.mvpCount}</span><span class="career-summary-cell__lbl">Total MVPs</span></div>
+      ${fourthCell}
+    `;
 
     this.matchEndOverlayEl.classList.remove('hidden');
   }
 
   private buildDom(): void {
+    // ================= TOP-LEFT MINIMAP =================
+    this.root.appendChild(this.minimap.container);
+
     // ================= TOP BAR =================
     const topBar = document.createElement('div');
     topBar.className = 'hud-top-bar';
@@ -496,13 +1071,13 @@ export class Hud {
 
     const blueSide = document.createElement('div');
     blueSide.className = 'score-side score-side--blue';
-    const blueLabel = document.createElement('span');
-    blueLabel.className = 'score-team-label';
-    blueLabel.textContent = 'BLUE';
+    this.blueSideLabelEl = document.createElement('span');
+    this.blueSideLabelEl.className = 'score-team-label';
+    this.blueSideLabelEl.textContent = 'BLUE';
     this.blueScoreEl = document.createElement('span');
     this.blueScoreEl.className = 'score-num';
     this.blueScoreEl.textContent = '0';
-    blueSide.append(blueLabel, this.blueScoreEl);
+    blueSide.append(this.blueSideLabelEl, this.blueScoreEl);
 
     this.timerEl = document.createElement('div');
     this.timerEl.className = 'score-timer';
@@ -513,17 +1088,81 @@ export class Hud {
     this.redScoreEl = document.createElement('span');
     this.redScoreEl.className = 'score-num';
     this.redScoreEl.textContent = '0';
-    const redLabel = document.createElement('span');
-    redLabel.className = 'score-team-label';
-    redLabel.textContent = 'RED';
-    redSide.append(this.redScoreEl, redLabel);
+    this.redSideLabelEl = document.createElement('span');
+    this.redSideLabelEl.className = 'score-team-label';
+    this.redSideLabelEl.textContent = 'RED';
+    redSide.append(this.redScoreEl, this.redSideLabelEl);
 
     pill.append(blueSide, this.timerEl, redSide);
+
+    this.modeTagEl = document.createElement('div');
+    this.modeTagEl.className = 'hud-mode-tag';
+
+    // Cyber Control Progress Bar
+    this.controlBarEl = document.createElement('div');
+    this.controlBarEl.className = 'control-hud-bar hidden';
+    const blueMeter = document.createElement('div');
+    blueMeter.className = 'control-meter control-meter--blue';
+    this.controlBlueFillEl = document.createElement('div');
+    this.controlBlueFillEl.className = 'control-meter__fill';
+    blueMeter.appendChild(this.controlBlueFillEl);
+
+    this.controlBadgeEl = document.createElement('span');
+    this.controlBadgeEl.className = 'control-status-badge';
+    this.controlBadgeEl.textContent = 'ZONE NEUTRAL';
+
+    const redMeter = document.createElement('div');
+    redMeter.className = 'control-meter control-meter--red';
+    this.controlRedFillEl = document.createElement('div');
+    this.controlRedFillEl.className = 'control-meter__fill';
+    redMeter.appendChild(this.controlRedFillEl);
+
+    this.controlBarEl.append(blueMeter, this.controlBadgeEl, redMeter);
+
+    // Cyber Horde Wave & Boss Bars
+    this.hordeBarEl = document.createElement('div');
+    this.hordeBarEl.className = 'horde-hud-bar hidden';
+    this.hordeWaveEl = document.createElement('span');
+    this.hordeWaveEl.className = 'horde-wave-tag';
+    this.hordeRemainingEl = document.createElement('span');
+    this.hordeRemainingEl.className = 'horde-remaining-tag';
+    this.hordeIntermissionEl = document.createElement('span');
+    this.hordeIntermissionEl.className = 'horde-intermission-tag hidden';
+    this.hordeBarEl.append(
+      this.hordeWaveEl,
+      this.hordeRemainingEl,
+      this.hordeIntermissionEl
+    );
+
+    this.bossHpWrapEl = document.createElement('div');
+    this.bossHpWrapEl.className = 'boss-hp-wrap hidden';
+    const bossHead = document.createElement('div');
+    bossHead.className = 'boss-hp-head';
+    this.bossNameEl = document.createElement('span');
+    this.bossHpValEl = document.createElement('span');
+    bossHead.append(this.bossNameEl, this.bossHpValEl);
+    const bossTrack = document.createElement('div');
+    bossTrack.className = 'boss-hp-track';
+    this.bossHpFillEl = document.createElement('div');
+    this.bossHpFillEl.className = 'boss-hp-fill';
+    bossTrack.appendChild(this.bossHpFillEl);
+    this.bossHpWrapEl.append(bossHead, bossTrack);
 
     this.winBannerEl = document.createElement('div');
     this.winBannerEl.className = 'win-countdown-banner hidden';
 
-    topBar.append(pill, this.winBannerEl);
+    topBar.append(
+      pill,
+      this.modeTagEl,
+      this.controlBarEl,
+      this.hordeBarEl,
+      this.bossHpWrapEl,
+      this.winBannerEl
+    );
+
+    // ================= CALLOUT BANNER =================
+    this.calloutBannerEl = document.createElement('div');
+    this.calloutBannerEl.className = 'hud-callout-banner hidden';
 
     // ================= TOP RIGHT CONTROLS & KILL FEED =================
     const topRight = document.createElement('div');
@@ -538,9 +1177,10 @@ export class Hud {
     this.muteChipBtn.setAttribute('data-hud-interactive', 'true');
     this.muteChipBtn.addEventListener('click', () => {
       synth.unlock();
-      synth.toggleMute();
+      const nextMuted = !loadSettings().muted;
+      saveSettings({ muted: nextMuted });
       this.syncMuteButton();
-      if (!synth.isMuted()) {
+      if (!nextMuted) {
         synth.play('uiClick');
       }
     });
@@ -549,9 +1189,9 @@ export class Hud {
     menuBtn.type = 'button';
     menuBtn.className = 'hud-chip-btn hud-chip-btn--menu';
     menuBtn.setAttribute('data-hud-interactive', 'true');
-    menuBtn.textContent = 'MENU (ESC)';
+    menuBtn.innerHTML = 'MENU<span class="hud-hide-mobile"> (ESC)</span>';
     menuBtn.dataset.tooltipTitle = 'Pause Menu';
-    menuBtn.dataset.tooltip = 'Pause match, toggle audio, restart, or inspect controls (Esc).';
+    menuBtn.dataset.tooltip = 'Pause match, open Settings, restart, or inspect controls (Esc).';
     menuBtn.addEventListener('click', () => {
       synth.unlock();
       synth.play('uiClick');
@@ -562,7 +1202,7 @@ export class Hud {
     exitBtn.type = 'button';
     exitBtn.className = 'hud-chip-btn hud-chip-btn--exit';
     exitBtn.setAttribute('data-hud-interactive', 'true');
-    exitBtn.textContent = 'EXIT TO LOBBY';
+    exitBtn.textContent = 'EXIT';
     exitBtn.dataset.tooltipTitle = 'Leave Match';
     exitBtn.dataset.tooltip = 'Immediately end the current match and return to Character Select.';
     exitBtn.addEventListener('click', () => {
@@ -571,7 +1211,16 @@ export class Hud {
       this.onBackToLobby();
     });
 
-    quickActions.append(this.muteChipBtn, menuBtn, exitBtn);
+    this.hudGamepadPillEl = document.createElement('span');
+    this.hudGamepadPillEl.className = 'gamepad-pill hidden';
+    this.hudGamepadPillEl.textContent = '🎮 PAD';
+
+    quickActions.append(
+      this.hudGamepadPillEl,
+      this.muteChipBtn,
+      menuBtn,
+      exitBtn
+    );
 
     this.killFeedEl = document.createElement('div');
     this.killFeedEl.className = 'kill-feed';
@@ -592,7 +1241,7 @@ export class Hud {
     this.attackBtn.className = 'ability-btn ability-btn--attack';
     this.attackBtn.setAttribute('data-hud-interactive', 'true');
     this.attackBtn.innerHTML = `
-      <img class="ability-btn__icon" src="/assets/icons/attack.svg" alt="Attack" draggable="false" />
+      <img class="ability-btn__icon" src="./assets/icons/attack.svg" alt="Attack" draggable="false" />
       <span class="ability-key-hint">LMB</span>
     `;
     this.attackLabelEl = document.createElement('span');
@@ -608,13 +1257,13 @@ export class Hud {
     const superRing = createRingSvg('#facc15');
     this.superRingCircle = superRing.progressCircle;
     this.superBtn.innerHTML = `
-      <img class="ability-btn__icon" src="/assets/icons/super.svg" alt="Super" draggable="false" />
+      <img class="ability-btn__icon" src="./assets/icons/super.svg" alt="Super" draggable="false" />
       <span class="ability-key-hint">RMB / E</span>
       <span class="ability-btn__label">SUPER</span>
     `;
     this.superBtn.prepend(superRing.svg);
 
-    // Flash Button (cyan + 16s radial SVG sweep)
+    // Flash Button (cyan + 10s radial SVG sweep)
     this.flashBtn = document.createElement('button');
     this.flashBtn.type = 'button';
     this.flashBtn.className = 'ability-btn ability-btn--flash';
@@ -622,7 +1271,7 @@ export class Hud {
     const flashRing = createRingSvg('#22e6ff');
     this.flashRingCircle = flashRing.progressCircle;
     this.flashBtn.innerHTML = `
-      <img class="ability-btn__icon" src="/assets/icons/flash.svg" alt="Flash" draggable="false" />
+      <img class="ability-btn__icon" src="./assets/icons/flash.svg" alt="Flash" draggable="false" />
       <span class="ability-key-hint">SPACE</span>
       <span class="ability-btn__label">FLASH</span>
     `;
@@ -697,15 +1346,26 @@ export class Hud {
       this.onPlayAgain();
     });
 
+    const settingsBtn = document.createElement('button');
+    settingsBtn.type = 'button';
+    settingsBtn.className = 'match-end-btn match-end-btn--secondary';
+    settingsBtn.textContent = '⚙ SYSTEM SETTINGS';
+    settingsBtn.addEventListener('click', () => {
+      synth.unlock();
+      synth.play('uiClick');
+      this.settingsModal.open();
+    });
+
     this.pauseMuteBtn = document.createElement('button');
     this.pauseMuteBtn.type = 'button';
     this.pauseMuteBtn.className = 'match-end-btn match-end-btn--secondary';
     this.pauseMuteBtn.textContent = 'AUDIO: ON';
     this.pauseMuteBtn.addEventListener('click', () => {
       synth.unlock();
-      synth.toggleMute();
+      const nextMuted = !loadSettings().muted;
+      saveSettings({ muted: nextMuted });
       this.syncMuteButton();
-      if (!synth.isMuted()) {
+      if (!nextMuted) {
         synth.play('uiClick');
       }
     });
@@ -720,7 +1380,13 @@ export class Hud {
       this.onBackToLobby();
     });
 
-    pauseActions.append(resumeBtn, restartBtn, this.pauseMuteBtn, leaveBtn);
+    pauseActions.append(
+      resumeBtn,
+      restartBtn,
+      settingsBtn,
+      this.pauseMuteBtn,
+      leaveBtn
+    );
 
     const legend = document.createElement('div');
     legend.className = 'pause-controls-legend';
@@ -731,6 +1397,7 @@ export class Hud {
         <span><b>Mouse Cursor</b></span><span>Aim Direction & Lob Range</span>
         <span><b>Left Click</b></span><span>Attack (Tap = Smart Auto-Aim)</span>
         <span><b>Right Click / E</b></span><span>Cast Super Ability</span>
+        <span><b>Q</b></span><span>Activate Class Gadget</span>
         <span><b>Space / Shift</b></span><span>Universal Flash (3.8t Wall Blink, 10s CD)</span>
         <span><b>Esc / F3</b></span><span>Pause Menu / Debug Overlay</span>
       </div>
@@ -755,20 +1422,32 @@ export class Hud {
     this.matchEndReasonEl.className = 'match-end-reason';
     endHeader.append(this.matchEndResultEl, this.matchEndReasonEl);
 
+    this.mvpSpotlightEl = document.createElement('div');
+    this.mvpSpotlightEl.className = 'mvp-spotlight';
+
+    const tableWrap = document.createElement('div');
+    tableWrap.className = 'match-table-scroll';
     const table = document.createElement('table');
     table.className = 'match-stats-table';
     table.innerHTML = `
       <thead>
         <tr>
           <th>Brawler</th>
-          <th class="num">Kills</th>
-          <th class="num">Deaths</th>
-          <th class="num">Cores</th>
+          <th class="num">K</th>
+          <th class="num">D</th>
+          <th class="num">A</th>
+          <th class="num">DMG</th>
+          <th class="num">HEAL</th>
+          <th class="num">OBJ</th>
         </tr>
       </thead>
     `;
     this.matchEndTableBodyEl = document.createElement('tbody');
     table.appendChild(this.matchEndTableBodyEl);
+    tableWrap.appendChild(table);
+
+    this.careerSummaryEl = document.createElement('div');
+    this.careerSummaryEl.className = 'career-summary-strip';
 
     const actions = document.createElement('div');
     actions.className = 'match-end-actions';
@@ -794,11 +1473,22 @@ export class Hud {
     });
 
     actions.append(playAgainBtn, backToLobbyBtn);
-    card.append(endHeader, table, actions);
+    const shortcutHint = document.createElement('div');
+    shortcutHint.className = 'play-again-hint';
+    shortcutHint.innerHTML = 'Press <b>R</b> or <b>SPACE</b> to Play Again';
+    card.append(
+      endHeader,
+      this.mvpSpotlightEl,
+      tableWrap,
+      this.careerSummaryEl,
+      actions,
+      shortcutHint
+    );
     this.matchEndOverlayEl.appendChild(card);
 
     this.root.append(
       topBar,
+      this.calloutBannerEl,
       topRight,
       this.countdownEl,
       cluster,

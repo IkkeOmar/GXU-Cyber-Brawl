@@ -50,6 +50,7 @@ export class SpatialGrid {
 
   public insert(brawler: BrawlerState): void {
     if (!brawler.alive) return;
+    if (!Number.isFinite(brawler.x) || !Number.isFinite(brawler.y)) return;
     const col = this.clampCol(Math.floor(brawler.x / this.cellSize));
     const row = this.clampRow(Math.floor(brawler.y / this.cellSize));
     const idx = row * this.cols + col;
@@ -82,6 +83,9 @@ export class SpatialGrid {
     out: BrawlerState[] = this.queryScratch
   ): BrawlerState[] {
     out.length = 0;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(radius) || radius < 0) {
+      return out;
+    }
     const pad = includeEntityRadius ? 24 : 0;
     const searchR = radius + pad;
     const minCol = this.clampCol(Math.floor((x - searchR) / this.cellSize));
@@ -117,6 +121,9 @@ export class SpatialGrid {
     selfTeam: TeamId,
     radiusPx: number
   ): boolean {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(radiusPx) || radiusPx <= 0) {
+      return false;
+    }
     const rSq = radiusPx * radiusPx;
     const minCol = this.clampCol(Math.floor((x - radiusPx) / this.cellSize));
     const maxCol = this.clampCol(Math.floor((x + radiusPx) / this.cellSize));
@@ -152,6 +159,9 @@ export class SpatialGrid {
     requireVisible = true,
     filter?: (enemy: BrawlerState) => boolean
   ): BrawlerState | null {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(maxRangePx) || maxRangePx <= 0) {
+      return null;
+    }
     const minCol = this.clampCol(Math.floor((x - maxRangePx) / this.cellSize));
     const maxCol = this.clampCol(Math.floor((x + maxRangePx) / this.cellSize));
     const minRow = this.clampRow(Math.floor((y - maxRangePx) / this.cellSize));

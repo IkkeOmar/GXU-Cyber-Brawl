@@ -10,7 +10,8 @@ export type ClassId =
 
 export type TeamId = 'blue' | 'red';
 export type MapId = 'cavern' | 'void' | 'foundry' | 'nexus';
-export type GameMode = 'core_grab' | 'bounty';
+export type GameMode = 'core_grab' | 'bounty' | 'control' | 'horde';
+export type ZombieArchetype = 'runner' | 'spitter' | 'brute' | 'boss';
 export type BotDifficulty = 'easy' | 'normal' | 'hard';
 export type BotComp = 'balanced' | 'random';
 export type TeamSize = 1 | 2 | 3;
@@ -197,14 +198,42 @@ export interface BrawlerState {
   coresHeld: number;
   kills: number;
   deaths: number;
+  assists: number;
+  damageDealt: number;
+  healingDone: number;
+  objectiveScore: number;
+  killStreak: number;
+  multiKillCount: number;
+  multiKillTimer: number;
+  /** Star bounty value in 'bounty' mode (starts 2, +1 per kill up to 7, resets to 2 on death). */
+  bountyValue: number;
+  /** True for Red Cyber-Zombie enemies in 'horde' PvE mode. */
+  isZombie: boolean;
+  /** Archetype for Cyber-Zombies in 'horde' mode, or null for normal brawlers. */
+  zombieArchetype: ZombieArchetype | null;
   jesterCycle: 0 | 1 | 2;
   jesterMode: JesterMode;
   jesterBoxState: JesterBoxState;
   jesterBoxTelegraph: string;
+  /** Backwards-compatible alias kept in sync with spawnShieldTimer. */
   spawnProtectTimer: number;
+  /** Spawn invulnerability shield timer (2.0s on spawn/respawn, breaks early on firing). */
+  spawnShieldTimer: number;
+  /** Remaining Overcharge buff duration (8.0s: +20% dmg, +15% move speed, +25% reload speed). */
+  overchargeTimer: number;
+  /** Remaining airborne time while launched by a Jump Pad (0 = grounded). */
+  jumpAirTimer: number;
+  /** Total flight duration of the current Jump Pad arc. */
+  jumpDuration: number;
+  jumpStartX: number;
+  jumpStartY: number;
+  jumpTargetX: number;
+  jumpTargetY: number;
   visibleToEnemy: boolean;
   inBush: boolean;
   attackAnimAngle: number;
+  attackAnimTimer: number;
+  hitFlashTimer: number;
   superAnimTimer: number;
   outOfCombatTimer: number;
   isRegenerating: boolean;
@@ -225,11 +254,8 @@ export interface BrawlerState {
   dashTimer?: number;
   dashVx?: number;
   dashVy?: number;
-  attackAnimTimer?: number;
-  hitFlashTimer?: number;
   revealedTimer?: number;
   lastDamagedBy?: string | null;
-  damageDealt?: number;
 }
 
 export type ProjectileKind =
@@ -299,6 +325,7 @@ export type ZoneType =
   | 'whirlwind'
   | 'cluster_telegraph'
   | 'cyber_box'
+  | 'boss_slam_telegraph'
   | 'gadget_burn_field'
   | 'gadget_mine'
   | 'gadget_toxic_flask'
@@ -412,6 +439,148 @@ export interface CrateRespawnEntry {
   total: number;
 }
 
+export interface JumpPadDef {
+  id: string;
+  /** Launch pad tile coordinates (col, row). */
+  tile: Vec2;
+  /** Landing destination tile coordinates (col, row). */
+  targetTile: Vec2;
+  /** Flight duration in seconds (default 0.55). */
+  airDuration?: number;
+  /** Cooldown in seconds after a launch (default 4.0). */
+  cooldownSec?: number;
+}
+
+export interface JumpPadState {
+  id: string;
+  x: number;
+  y: number;
+  targetX: number;
+  targetY: number;
+  radius: number;
+  airDuration: number;
+  cooldown: number;
+  maxCooldown: number;
+  angle: number;
+  /** Decaying 1..0 pulse right after launching a brawler (for VFX). */
+  triggerPulse: number;
+}
+
+export interface OverchargeNodeDef {
+  id: string;
+  /** Spawn tile coordinates (col, row). */
+  tile: Vec2;
+  /** Delay before first spawn in seconds (default 15). */
+  initialDelaySec?: number;
+  /** Respawn interval after pickup in seconds (default 25). */
+  respawnSec?: number;
+}
+
+export interface OverchargeNodeState {
+  id: string;
+  x: number;
+  y: number;
+  radius: number;
+  active: boolean;
+  respawnTimer: number;
+  respawnDuration: number;
+  pulsePhase: number;
+}
+
+export interface ControlZoneDef {
+  /** Center tile coordinates (col, row). */
+  centerTile: Vec2;
+  /** Zone radius in tiles (default 3.2). */
+  radiusTiles?: number;
+}
+
+export interface ControlZoneState {
+  x: number;
+  y: number;
+  radius: number;
+  /** Blue capture progress 0..100. */
+  blueProgress: number;
+  /** Red capture progress 0..100. */
+  redProgress: number;
+  /** Team currently capturing the zone, or null if neutral/contested. */
+  controllingTeam: TeamId | null;
+  /** True when both teams have alive grounded brawlers in the zone. */
+  contested: boolean;
+  /** True when a team is at 99%+ and the opposing team is contesting. */
+  overtime: boolean;
+  blueCount: number;
+  redCount: number;
+}
+
+export type SupplyDropKind = 'medkit' | 'overcharge';
+
+export interface SupplyDropState {
+  id: string;
+  kind: SupplyDropKind;
+  x: number;
+  y: number;
+  radius: number;
+  active: boolean;
+  bobPhase: number;
+  ttl: number;
+}
+
+export interface HordeState {
+  wave: number;
+  maxWaves: number;
+  zombiesRemaining: number;
+  totalWaveZombies: number;
+  intermissionTimer: number;
+  bossActive: boolean;
+  bossName: string;
+  bossHp: number;
+  bossMaxHp: number;
+  bossEnraged: boolean;
+  score: number;
+  supplyDrops: SupplyDropState[];
+}
+
+export interface BrawlerMatchStats {
+  id: string;
+  name: string;
+  team: TeamId;
+  classId: ClassId;
+  gadgetId: GadgetId;
+  isPlayer: boolean;
+  kills: number;
+  deaths: number;
+  assists: number;
+  damageDealt: number;
+  healingDone: number;
+  objectiveScore: number;
+  mvpScore: number;
+  isMvp: boolean;
+}
+
+export type GraphicsQuality = 'low' | 'balanced' | 'high';
+
+export interface SettingsState {
+  masterVolume: number; // 0..1
+  sfxVolume: number; // 0..1
+  musicVolume: number; // 0..1
+  muted: boolean;
+  graphicsQuality: GraphicsQuality;
+  screenShakeScale: number; // 0..1.5
+  showMinimap: boolean;
+}
+
+export const SETTINGS_STORAGE_KEY = 'gxu_cyber_brawl_settings_v1';
+
+export const DEFAULT_SETTINGS: SettingsState = {
+  masterVolume: 0.7,
+  sfxVolume: 0.85,
+  musicVolume: 0.35,
+  muted: false,
+  graphicsQuality: 'high',
+  screenShakeScale: 1.0,
+  showMinimap: true,
+};
+
 export interface MatchState {
   config: MatchConfig;
   phase: MatchPhase;
@@ -433,12 +602,19 @@ export interface MatchState {
   projectiles: ProjectileState[];
   zones: ZoneState[];
   cores: CorePickup[];
+  jumpPads: JumpPadState[];
+  overchargeNodes: OverchargeNodeState[];
+  controlZone: ControlZoneState | null;
+  horde: HordeState | null;
   popups: DamagePopup[];
   particles: ParticleState[];
   killFeed: KillFeedEntry[];
   winner: TeamId | 'draw' | null;
   endReason: string;
   screenShake: number;
+  hitStopTimer: number;
+  mvpId: string | null;
+  matchStats: BrawlerMatchStats[];
 }
 
 export interface InputState {
@@ -458,6 +634,8 @@ export interface InputState {
 }
 
 export interface SimulationSnapshot {
+  mode: GameMode;
+  mapId: MapId;
   phase: MatchPhase;
   elapsed: number;
   countdownTimer: number;
@@ -473,12 +651,19 @@ export interface SimulationSnapshot {
   projectiles: ProjectileState[];
   zones: ZoneState[];
   cores: CorePickup[];
+  jumpPads: JumpPadState[];
+  overchargeNodes: OverchargeNodeState[];
+  controlZone: ControlZoneState | null;
+  horde: HordeState | null;
   popups: DamagePopup[];
   particles: ParticleState[];
   killFeed: KillFeedEntry[];
   grid: TileType[][];
   crateRespawns: CrateRespawnEntry[];
   screenShake: number;
+  hitStopTimer: number;
+  mvpId: string | null;
+  matchStats: BrawlerMatchStats[];
 }
 
 export interface SimulationEvent {
@@ -496,6 +681,18 @@ export interface SimulationEvent {
     | 'crateBreak'
     | 'crate_respawn'
     | 'gadget'
+    | 'jumpPad'
+    | 'overcharge'
+    | 'controlCapture'
+    | 'multikill'
+    | 'hitstop'
+    | 'waveStart'
+    | 'waveClear'
+    | 'bossSpawn'
+    | 'bossSlam'
+    | 'supplyPickup'
+    | 'hyperSurge'
+    | 'bountyClaimed'
     | 'victory'
     | 'defeat';
   x?: number;
@@ -503,6 +700,8 @@ export interface SimulationEvent {
   classId?: ClassId;
   team?: TeamId;
   value?: number;
+  label?: string;
+  brawlerId?: string;
 }
 
 export interface ISimulationEngine {
@@ -539,5 +738,8 @@ export interface MapDefinition {
   redSpawns: Vec2[]; // tile coordinates (col, row)
   blueSpawns: Vec2[]; // tile coordinates (col, row)
   coreSpawns: Vec2[]; // tile coordinates (col, row)
+  jumpPads?: JumpPadDef[];
+  overchargeNodes?: OverchargeNodeDef[];
+  controlZone?: ControlZoneDef;
   theme: MapThemeColors;
 }

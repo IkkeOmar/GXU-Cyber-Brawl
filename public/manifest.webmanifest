@@ -1,0 +1,26 @@
+{
+  "name": "GXU Cyber Brawl // Neon Arena",
+  "short_name": "Cyber Brawl",
+  "description": "Fast-paced 2.5D top-down cyberpunk arena brawler with 8 classes, 24 gadgets, Jump Pads, Overcharge Nodes, and 3 game modes.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#070b12",
+  "theme_color": "#070b12",
+  "categories": ["games", "action"],
+  "icons": [
+    {
+      "src": "./assets/icons/pwa-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./assets/icons/pwa-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

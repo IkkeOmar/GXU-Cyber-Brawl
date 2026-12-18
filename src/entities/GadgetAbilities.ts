@@ -1,5 +1,5 @@
 import { GADGETS } from '../data/gadgets';
-import { TILE_SIZE } from '../data/maps';
+import { TILE_SIZE, WORLD_HEIGHT, WORLD_WIDTH } from '../data/maps';
 import type { MapEngine } from '../core/MapEngine';
 import type { SpatialGrid } from '../core/SpatialGrid';
 import type {
@@ -25,6 +25,7 @@ export interface GadgetContext {
   readonly map: MapEngine;
   readonly spatialGrid: SpatialGrid;
   readonly brawlers: BrawlerState[];
+  readonly zones: readonly ZoneState[];
   spawnProjectile(init: Partial<ProjectileState> & {
     ownerId: string;
     team: BrawlerState['team'];
@@ -110,32 +111,30 @@ export const GADGET_COOLDOWN_SEC = 10;
 /** How far the Grapple Hook can reach, in tiles. */
 const GRAPPLE_RANGE_TILES = 7.5;
 
+const _scratchTargets: BrawlerState[] = [];
+
+function clampWorld(x: number, y: number, pad = 24): { x: number; y: number } {
+  const sx = Number.isFinite(x) ? x : WORLD_WIDTH * 0.5;
+  const sy = Number.isFinite(y) ? y : WORLD_HEIGHT * 0.5;
+  return {
+    x: Math.max(pad, Math.min(WORLD_WIDTH - pad, sx)),
+    y: Math.max(pad, Math.min(WORLD_HEIGHT - pad, sy)),
+  };
+}
+
 function enemiesInRadius(
   ctx: GadgetContext,
   source: BrawlerState,
   radiusPx: number
 ): BrawlerState[] {
-  const out: BrawlerState[] = [];
+  _scratchTargets.length = 0;
   const candidates = ctx.spatialGrid.queryRadius(source.x, source.y, radiusPx);
-  for (const t of candidates) {
-    if (!t.alive || t.team === source.team) continue;
-    out.push(t);
+  for (let i = 0; i < candidates.length; i++) {
+    const t = candidates[i];
+    if (!t.alive || t.team === source.team || t.jumpAirTimer > 0) continue;
+    _scratchTargets.push(t);
   }
-  return out;
-}
-
-function alliesInRadius(
-  ctx: GadgetContext,
-  source: BrawlerState,
-  radiusPx: number
-): BrawlerState[] {
-  const out: BrawlerState[] = [];
-  const candidates = ctx.spatialGrid.queryRadius(source.x, source.y, radiusPx);
-  for (const t of candidates) {
-    if (!t.alive || t.team !== source.team) continue;
-    out.push(t);
-  }
-  return out;
+  return _scratchTargets;
 }
 
 /**
@@ -145,16 +144,21 @@ function alliesInRadius(
 export function executeGadget(
   ctx: GadgetContext,
   caster: BrawlerState,
-  _input: InputState,
-  angle: number
+  input: InputState,
+  rawAngle: number
 ): boolean {
   const g = caster.gadget;
-  if (g.cooldown > 0) return false;
+  const angle = Number.isFinite(rawAngle) ? rawAngle : caster.aimAngle;
+  const isBankDischarge =
+    caster.gadgetId === 'mech_damagebank' && g.active && g.cooldown <= 0;
+
+  if (!isBankDischarge && g.cooldown > 0) return false;
 
   const def = GADGETS[caster.gadgetId];
   g.aimAngle = angle;
 
   let fired = true;
+  let customCooldown: number | null = null;
   switch (caster.gadgetId) {
     case 'brawler_grapple':
       fired = fireGrapple(ctx, caster, angle);
@@ -164,6 +168,8 @@ export function executeGadget(
       break;
     case 'brawler_adrenaline':
       caster.speedBuffTimer = Math.max(caster.speedBuffTimer, 4);
+      caster.shieldTimer = Math.max(caster.shieldTimer, 4);
+      caster.shieldHp = Math.max(caster.shieldHp, 750);
       g.active = true;
       g.activeTimer = 4;
       ctx.spawnParticles(caster.x, caster.y, 16, def.colorHex, 'ring', 220, 9, 0.35);
@@ -172,9 +178,12 @@ export function executeGadget(
     case 'mech_bulwark':
       fireBulwark(ctx, caster, angle);
       break;
-    case 'mech_damagebank':
-      fired = fireDamageBank(ctx, caster, angle);
+    case 'mech_damagebank': {
+      const bankRes = fireDamageBank(ctx, caster, angle);
+      fired = bankRes.fired;
+      customCooldown = bankRes.cooldown;
       break;
+    }
     case 'mech_taunt':
       fireTaunt(ctx, caster);
       break;
@@ -194,15 +203,19 @@ export function executeGadget(
     case 'assassin_dashfrenzy':
       caster.gadget.active = true;
       caster.gadget.activeTimer = 5;
+      caster.shieldTimer = Math.max(caster.shieldTimer, 3.5);
+      caster.shieldHp = Math.max(caster.shieldHp, 1250);
+      caster.speedBuffTimer = Math.max(caster.speedBuffTimer, 2.5);
       ctx.spawnParticles(caster.x, caster.y, 16, def.colorHex, 'spark', 240, 7, 0.35);
       break;
     case 'assassin_poisonfrenzy':
       caster.gadget.active = true;
       caster.gadget.activeTimer = 5;
+      caster.speedBuffTimer = Math.max(caster.speedBuffTimer, 2.0);
       ctx.spawnParticles(caster.x, caster.y, 16, def.colorHex, 'circle', 180, 7, 0.4);
       break;
     case 'assassin_toxicflask':
-      fireToxicFlask(ctx, caster, angle);
+      fireToxicFlask(ctx, caster, input, angle);
       break;
 
     case 'hunter_mines':
@@ -210,7 +223,7 @@ export function executeGadget(
       break;
     case 'hunter_scope':
       caster.gadget.active = true;
-      caster.gadget.activeTimer = 5;
+      caster.gadget.activeTimer = 4;
       ctx.spawnParticles(caster.x, caster.y, 20, def.colorHex, 'ring', 260, 11, 0.45);
       break;
     case 'hunter_spotter':
@@ -224,7 +237,7 @@ export function executeGadget(
       fireBurnMode(ctx, caster);
       break;
     case 'hazard_thermite':
-      fireThermite(ctx, caster, angle);
+      fireThermite(ctx, caster, input, angle);
       break;
 
     case 'jester_luckydraw':
@@ -234,9 +247,10 @@ export function executeGadget(
       fireMirrorShot(ctx, caster, angle);
       break;
     case 'jester_twinchaos':
-      caster.gadget.charges = 3;
+      caster.gadget.charges = 4;
       caster.gadget.active = true;
       caster.gadget.activeTimer = 10;
+      caster.speedBuffTimer = Math.max(caster.speedBuffTimer, 2.0);
       ctx.spawnParticles(caster.x, caster.y, 14, def.colorHex, 'spark', 200, 7, 0.35);
       break;
 
@@ -252,7 +266,7 @@ export function executeGadget(
   }
 
   if (fired) {
-    g.cooldown = def.cooldownSec;
+    g.cooldown = customCooldown !== null ? customCooldown : def.cooldownSec;
     ctx.emitEvent({
       type: 'gadget',
       x: caster.x,
@@ -260,6 +274,7 @@ export function executeGadget(
       classId: caster.classId,
       team: caster.team,
       value: 0,
+      brawlerId: caster.id,
     });
   }
   return fired;
@@ -279,7 +294,7 @@ function fireGrapple(
 ): boolean {
   const def = GADGETS.brawler_grapple;
   const range = GRAPPLE_RANGE_TILES * TILE_SIZE;
-  const speed = 900;
+  const speed = 1050;
 
   ctx.spawnProjectile({
     ownerId: caster.id,
@@ -291,8 +306,8 @@ function fireGrapple(
     vx: Math.cos(angle) * speed,
     vy: Math.sin(angle) * speed,
     angle,
-    radius: 16,
-    damage: 0,
+    radius: 18,
+    damage: 240,
     speed,
     maxRange: range,
     flightDuration: range / speed,
@@ -326,7 +341,7 @@ function fireWaveBreaker(
     vy: Math.sin(angle) * speed,
     angle,
     radius: 22,
-    damage: 1500,
+    damage: 1250,
     speed,
     maxRange: range,
     flightDuration: range / speed,
@@ -357,53 +372,61 @@ function fireBulwark(
 }
 
 /**
- * Damage Bank: bank 40% of incoming damage for 5s, then discharge it.
- * While banking you take 30% less damage and cannot auto-attack.
+ * Damage Bank: bank 40% of incoming damage for 5s, then discharge it on 2nd press.
+ * Press 1 starts banking with a brief 0.25s debounce; Press 2 fires the stored bolt
+ * and starts the full 10s cooldown.
  */
 function fireDamageBank(
   ctx: GadgetContext,
   caster: BrawlerState,
   angle: number
-): boolean {
+): { fired: boolean; cooldown: number | null } {
   const def = GADGETS.mech_damagebank;
 
   // Second press while the bank is running: discharge the stored damage.
   if (caster.gadget.active) {
-    const stored = caster.gadget.charge;
+    const stored = Math.round(caster.gadget.charge);
     caster.gadget.active = false;
     caster.gadget.activeTimer = 0;
     caster.gadget.charge = 0;
-    if (stored <= 0) {
-      ctx.spawnPopup(caster.x, caster.y, 'EMPTY', 0, 'status', def.colorHex);
-      return false;
-    }
+    const boltDamage = Math.max(500, Math.min(3500, stored));
     ctx.spawnProjectile({
       ownerId: caster.id,
       team: caster.team,
       classId: caster.classId,
       kind: 'damage_bank_bolt',
-      x: caster.x,
-      y: caster.y,
+      x: caster.x + Math.cos(angle) * 20,
+      y: caster.y + Math.sin(angle) * 20,
       vx: Math.cos(angle) * 900,
       vy: Math.sin(angle) * 900,
       angle,
-      radius: 20,
-      damage: stored,
+      radius: 22,
+      damage: boltDamage,
       speed: 900,
       maxRange: 9 * TILE_SIZE,
       flightDuration: (9 * TILE_SIZE) / 900,
       colorHex: def.colorHex,
     });
-    ctx.spawnPopup(caster.x, caster.y, `RELEASE ${Math.round(stored)}`, stored, 'status', def.colorHex);
-    ctx.addScreenShake(0.3);
-    return true;
+    ctx.spawnPopup(
+      caster.x,
+      caster.y,
+      stored > 0 ? `RELEASE ${boltDamage}` : 'PULSE 500',
+      boltDamage,
+      'status',
+      def.colorHex
+    );
+    ctx.addScreenShake(stored > 800 ? 0.35 : 0.2);
+    return { fired: true, cooldown: def.cooldownSec };
   }
 
   caster.gadget.active = true;
-  caster.gadget.activeTimer = 5;
+  caster.gadget.activeTimer = 4;
   caster.gadget.charge = 0;
+  ctx.spawnPopup(caster.x, caster.y - 26, 'BANKING', 0, 'status', def.colorHex);
   ctx.spawnParticles(caster.x, caster.y, 14, def.colorHex, 'ring', 170, 9, 0.35);
-  return true;
+  // Short 0.25s debounce so accidental double-clicks don't immediately release 0 charge,
+  // while deliberate 2nd press works anytime during the 5s banking window.
+  return { fired: true, cooldown: 0.25 };
 }
 
 /**
@@ -415,9 +438,9 @@ function fireTaunt(ctx: GadgetContext, caster: BrawlerState): void {
   const targets = enemiesInRadius(ctx, caster, radius);
 
   for (const t of targets) {
-    ctx.pullToward(t, caster.x, caster.y, 2.2 * TILE_SIZE);
-    t.stunTimer = Math.max(t.stunTimer, 0.8);
-    ctx.applyDamage(t, 400, caster, false);
+    ctx.pullToward(t, caster.x, caster.y, 2.0 * TILE_SIZE);
+    t.stunTimer = Math.max(t.stunTimer, 0.65);
+    ctx.applyDamage(t, 260, caster, false);
   }
 
   ctx.spawnParticles(caster.x, caster.y, 24, def.colorHex, 'ring', 320, 12, 0.5);
@@ -431,12 +454,12 @@ function fireTaunt(ctx: GadgetContext, caster: BrawlerState): void {
  */
 function fireGlobalHeal(ctx: GadgetContext, caster: BrawlerState): void {
   const def = GADGETS.medic_globalheal;
-  const allies = alliesInRadius(ctx, caster, 99 * TILE_SIZE);
-  for (const a of allies) {
-    const amount = Math.round(a.maxHp * 0.4);
+  for (let i = 0; i < ctx.brawlers.length; i++) {
+    const a = ctx.brawlers[i];
+    if (!a.alive || a.team !== caster.team) continue;
+    const amount = Math.round(a.maxHp * 0.30);
     ctx.applyHeal(a, amount, caster, false);
     ctx.spawnParticles(a.x, a.y, 10, def.colorHex, 'circle', 90, 7, 0.4);
-    ctx.spawnPopup(a.x, a.y, `+${amount}`, amount, 'heal', def.colorHex);
   }
   ctx.addScreenShake(0.2);
 }
@@ -468,11 +491,27 @@ function fireNanoBarrier(ctx: GadgetContext, caster: BrawlerState): void {
 function fireToxicFlask(
   ctx: GadgetContext,
   caster: BrawlerState,
+  input: InputState,
   angle: number
 ): void {
   const def = GADGETS.assassin_toxicflask;
-  const range = 6 * TILE_SIZE;
+  const maxRange = 6 * TILE_SIZE;
   const speed = 620;
+  const rawAimMag = Math.hypot(
+    Number.isFinite(input.aimX) ? input.aimX : 0,
+    Number.isFinite(input.aimY) ? input.aimY : 0
+  );
+  const desiredDist =
+    rawAimMag > 1.5
+      ? Math.max(TILE_SIZE, Math.min(maxRange, rawAimMag))
+      : maxRange * 0.85;
+  const dest = clampWorld(
+    caster.x + Math.cos(angle) * desiredDist,
+    caster.y + Math.sin(angle) * desiredDist,
+    24
+  );
+  const actualDist = Math.hypot(dest.x - caster.x, dest.y - caster.y);
+  const flightDuration = Math.max(0.2, actualDist / speed);
 
   ctx.spawnProjectile({
     ownerId: caster.id,
@@ -481,15 +520,20 @@ function fireToxicFlask(
     kind: 'toxic_flask',
     x: caster.x,
     y: caster.y,
-    vx: Math.cos(angle) * speed,
-    vy: Math.sin(angle) * speed,
+    targetX: dest.x,
+    targetY: dest.y,
+    vx: (dest.x - caster.x) / flightDuration,
+    vy: (dest.y - caster.y) / flightDuration,
     angle,
     radius: 14,
     damage: 600,
     speed,
-    maxRange: range,
-    flightDuration: range / speed,
+    maxRange,
+    flightDuration,
     lobbed: true,
+    pierceWalls: true,
+    pierceTargets: true,
+    aoeRadius: 2.5 * TILE_SIZE,
     colorHex: def.colorHex,
   });
   ctx.spawnParticles(caster.x, caster.y, 8, def.colorHex, 'circle', 120, 6, 0.3);
@@ -498,8 +542,8 @@ function fireToxicFlask(
 /* ------------------------------------------------------------------- Sniper */
 
 /**
- * Proximity Mines: you hold 3. Each takes 15s to recharge and you need 3s
- * between plants. Mines cannot stack on the same spot.
+ * Proximity Mines: you hold 3. Each takes 15s to recharge (tracked in chargeRegen)
+ * and you need 3s between plants (tracked in cooldown). Mines cannot stack on the same spot.
  */
 function layMine(ctx: GadgetContext, caster: BrawlerState): boolean {
   const def = GADGETS.hunter_mines;
@@ -508,22 +552,18 @@ function layMine(ctx: GadgetContext, caster: BrawlerState): boolean {
     ctx.spawnPopup(caster.x, caster.y, 'NO MINES', 0, 'status', def.colorHex);
     return false;
   }
-  if (caster.gadget.chargeRegen > 0) {
-    ctx.spawnPopup(caster.x, caster.y, 'RELOADING', 0, 'status', def.colorHex);
-    return false;
-  }
 
-  // A mine cannot be planted on top of another mine.
-  const existing = ctx.brawlers.some(
-    (b) =>
-      b.alive &&
-      b.team === caster.team &&
-      b.id !== caster.id &&
-      Math.hypot(b.x - caster.x, b.y - caster.y) < 0.9 * TILE_SIZE
-  );
-  if (existing) {
-    ctx.spawnPopup(caster.x, caster.y, 'BLOCKED', 0, 'status', def.colorHex);
-    return false;
+  // A mine cannot be planted on top of another active mine from the same team.
+  const minDistSq = (0.9 * TILE_SIZE) * (0.9 * TILE_SIZE);
+  for (let i = 0; i < ctx.zones.length; i++) {
+    const z = ctx.zones[i];
+    if (z.type !== 'gadget_mine' || z.triggered || z.team !== caster.team) continue;
+    const dx = z.x - caster.x;
+    const dy = z.y - caster.y;
+    if (dx * dx + dy * dy < minDistSq) {
+      ctx.spawnPopup(caster.x, caster.y, 'TOO CLOSE', 0, 'status', def.colorHex);
+      return false;
+    }
   }
 
   ctx.spawnZone({
@@ -537,12 +577,14 @@ function layMine(ctx: GadgetContext, caster: BrawlerState): boolean {
     // tickInterval 0 disables the generic zone damage tick — the mine
     // detonates once, in Simulation.updateZones.
     tickInterval: 0,
-    damagePerTick: 1200,
+    damagePerTick: 720,
     colorHex: def.colorHex,
   });
 
   caster.gadget.charges -= 1;
-  caster.gadget.chargeRegen = 3; // 3s between plants
+  if (caster.gadget.chargeRegen <= 0) {
+    caster.gadget.chargeRegen = 15; // 15s per mine recharge
+  }
   ctx.spawnParticles(caster.x, caster.y, 10, def.colorHex, 'ring', 120, 7, 0.3);
   return true;
 }
@@ -570,7 +612,7 @@ function fireSpotterRounds(
     vy: Math.sin(angle) * speed,
     angle,
     radius: 18,
-    damage: 1400,
+    damage: 840,
     speed,
     maxRange: range,
     flightDuration: range / speed,
@@ -617,10 +659,7 @@ function fireConcussion(ctx: GadgetContext, caster: BrawlerState): void {
  */
 function fireBurnMode(ctx: GadgetContext, caster: BrawlerState): void {
   const def = GADGETS.hazard_burnmode;
-  // 80% of Hazard's 740 base damage, spread over the 5s window
-  // (5 ticks of 1s => ~592 total).
-  const burnDamage = Math.round(740 * 0.8);
-  const ticks = 5;
+  caster.speedBuffTimer = Math.max(caster.speedBuffTimer, 2.0);
 
   ctx.spawnZone({
     ownerId: caster.id,
@@ -630,8 +669,8 @@ function fireBurnMode(ctx: GadgetContext, caster: BrawlerState): void {
     y: caster.y,
     radius: 3.5 * TILE_SIZE,
     duration: 5,
-    tickInterval: 1,
-    damagePerTick: Math.round(burnDamage / ticks),
+    tickInterval: 0.75,
+    damagePerTick: 165,
     colorHex: def.colorHex,
   });
 
@@ -646,11 +685,27 @@ function fireBurnMode(ctx: GadgetContext, caster: BrawlerState): void {
 function fireThermite(
   ctx: GadgetContext,
   caster: BrawlerState,
+  input: InputState,
   angle: number
 ): void {
   const def = GADGETS.hazard_thermite;
-  const range = 7.5 * TILE_SIZE;
+  const maxRange = 7.5 * TILE_SIZE;
   const speed = 560;
+  const rawAimMag = Math.hypot(
+    Number.isFinite(input.aimX) ? input.aimX : 0,
+    Number.isFinite(input.aimY) ? input.aimY : 0
+  );
+  const desiredDist =
+    rawAimMag > 1.5
+      ? Math.max(TILE_SIZE, Math.min(maxRange, rawAimMag))
+      : maxRange * 0.85;
+  const dest = clampWorld(
+    caster.x + Math.cos(angle) * desiredDist,
+    caster.y + Math.sin(angle) * desiredDist,
+    24
+  );
+  const actualDist = Math.hypot(dest.x - caster.x, dest.y - caster.y);
+  const flightDuration = Math.max(0.22, actualDist / speed);
 
   ctx.spawnProjectile({
     ownerId: caster.id,
@@ -659,16 +714,20 @@ function fireThermite(
     kind: 'thermite_charge',
     x: caster.x,
     y: caster.y,
-    vx: Math.cos(angle) * speed,
-    vy: Math.sin(angle) * speed,
+    targetX: dest.x,
+    targetY: dest.y,
+    vx: (dest.x - caster.x) / flightDuration,
+    vy: (dest.y - caster.y) / flightDuration,
     angle,
     radius: 16,
-    damage: 1200,
+    damage: 780,
     speed,
-    maxRange: range,
-    flightDuration: range / speed,
+    maxRange,
+    flightDuration,
     pierceWalls: true,
+    pierceTargets: true,
     lobbed: true,
+    aoeRadius: 3.0 * TILE_SIZE,
     colorHex: def.colorHex,
   });
   ctx.spawnParticles(caster.x, caster.y, 10, def.colorHex, 'spark', 160, 7, 0.3);
@@ -677,32 +736,55 @@ function fireThermite(
 /* --------------------------------------------------------------- Trickster */
 
 /**
- * Lucky Draw: a random outcome.
+ * Lucky Draw: fair chaos roll (avoids wasting self-heal when already near full HP,
+ * and avoids rolling the exact same outcome twice in a row via gadget.charge2).
  */
 function fireLuckyDraw(ctx: GadgetContext, caster: BrawlerState): void {
   const def = GADGETS.jester_luckydraw;
-  const roll = Math.random();
+  const lastOutcome = caster.gadget.charge2; // 1=heal, 2=surge, 3=shock
+  const hpRatio = caster.hp / Math.max(1, caster.maxHp);
 
-  if (roll < 0.35) {
+  const weights: Array<{ id: number; w: number }> = [
+    { id: 1, w: hpRatio > 0.9 ? 0.05 : lastOutcome === 1 ? 0.15 : 0.35 },
+    { id: 2, w: lastOutcome === 2 ? 0.15 : 0.35 },
+    { id: 3, w: lastOutcome === 3 ? 0.15 : 0.3 },
+  ];
+  const totalW = weights[0].w + weights[1].w + weights[2].w;
+  let roll = Math.random() * totalW;
+  let pick = 2;
+  for (let i = 0; i < weights.length; i++) {
+    roll -= weights[i].w;
+    if (roll <= 0) {
+      pick = weights[i].id;
+      break;
+    }
+  }
+  caster.gadget.charge2 = pick;
+
+  if (pick === 1) {
     // Instant self-heal.
     const amount = 1500;
     ctx.applyHeal(caster, amount, caster, false);
-    ctx.spawnPopup(caster.x, caster.y, `+${amount}`, amount, 'heal', def.colorHex);
     ctx.spawnParticles(caster.x, caster.y, 20, def.colorHex, 'circle', 110, 9, 0.5);
-  } else if (roll < 0.7) {
+  } else if (pick === 2) {
     // 3s damage surge.
     caster.gadget.active = true;
     caster.gadget.activeTimer = 3;
     caster.gadget.charge = 1.6; // 1.6x = +60%
-    ctx.spawnPopup(caster.x, caster.y, 'SURGE', 0, 'status', def.colorHex);
+    ctx.spawnPopup(caster.x, caster.y, 'SURGE +60%', 0, 'status', def.colorHex);
     ctx.spawnParticles(caster.x, caster.y, 20, def.colorHex, 'spark', 230, 9, 0.45);
   } else {
     // Shock burst: damage + stun nearby enemies.
     const radius = 4 * TILE_SIZE;
-    for (const t of enemiesInRadius(ctx, caster, radius)) {
+    const targets = enemiesInRadius(ctx, caster, radius);
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i];
       ctx.applyDamage(t, 900, caster, false);
-      t.stunTimer = Math.max(t.stunTimer, 1.0);
+      if (t.alive && t.spawnShieldTimer <= 0) {
+        t.stunTimer = Math.max(t.stunTimer, 1.0);
+      }
     }
+    ctx.spawnPopup(caster.x, caster.y, 'SHOCK BURST', 0, 'status', def.colorHex);
     ctx.spawnParticles(caster.x, caster.y, 26, def.colorHex, 'ring', 300, 12, 0.5);
     ctx.addScreenShake(0.4);
   }
@@ -731,7 +813,7 @@ function fireMirrorShot(
     vy: Math.sin(angle) * speed,
     angle,
     radius: 16,
-    damage: 1100,
+    damage: 780,
     speed,
     maxRange: range,
     flightDuration: range / speed,
@@ -773,6 +855,7 @@ function fireDataWipe(ctx: GadgetContext, caster: BrawlerState): void {
     const taken = t.superCharge * 0.35;
     t.superCharge = Math.max(0, t.superCharge - taken);
     stolen += taken;
+    ctx.applyDamage(t, 450, caster, false);
     ctx.spawnParticles(t.x, t.y, 6, def.colorHex, 'spark', 130, 6, 0.35);
   }
 
@@ -792,27 +875,37 @@ function fireFirewall(
   angle: number
 ): void {
   const def = GADGETS.glitcher_firewall;
-  const range = 4 * TILE_SIZE;
+  const offset = 2.0 * TILE_SIZE;
+  const dest = clampWorld(
+    caster.x + Math.cos(angle) * offset,
+    caster.y + Math.sin(angle) * offset,
+    TILE_SIZE
+  );
 
   ctx.spawnZone({
     ownerId: caster.id,
     team: caster.team,
     type: 'gadget_firewall',
-    x: caster.x + Math.cos(angle) * range * 0.5,
-    y: caster.y + Math.sin(angle) * range * 0.5,
-    radius: range,
+    x: dest.x,
+    y: dest.y,
+    radius: 2.3 * TILE_SIZE,
     duration: 6,
-    tickInterval: 0,
+    tickInterval: 0.6,
+    damagePerTick: 130,
+    slowFactor: 0.25,
     colorHex: def.colorHex,
   });
-  ctx.spawnParticles(caster.x, caster.y, 16, def.colorHex, 'ring', 190, 9, 0.4);
+  ctx.spawnParticles(dest.x, dest.y, 16, def.colorHex, 'ring', 190, 9, 0.4);
 }
 
 /* ------------------------------------------------------------- shared utils */
 
 /** True when the brawler currently has a shield that blocks a hook. */
 export function hasActiveShield(b: BrawlerState): boolean {
-  return b.shieldTimer > 0 && b.shieldHp > 0;
+  return (
+    (b.shieldTimer > 0 && b.shieldHp > 0) ||
+    (b.gadgetId === 'mech_bulwark' && b.gadget.active)
+  );
 }
 
 /** Gadget id -> definition helper for the renderer and AI. */
