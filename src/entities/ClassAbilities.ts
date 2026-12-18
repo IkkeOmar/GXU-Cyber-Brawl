@@ -21,6 +21,7 @@ export interface AbilityContext {
   readonly map: MapEngine;
   readonly spatialGrid: SpatialGrid;
   readonly brawlers: BrawlerState[];
+  readonly isHordeMode?: boolean;
   spawnProjectile(init: Partial<ProjectileState> & {
     ownerId: string;
     team: BrawlerState['team'];
@@ -232,7 +233,8 @@ export function executeAutoAttack(
 
   switch (caster.classId) {
     case 'brawler': {
-      // Wide melee cone combo (1100 dmg, 3.5t, 85 deg)
+      // Wide melee cone combo (+20% reach in Horde PvE via Siphon Fists Cyber-Mod)
+      const coneRange = ctx.isHordeMode ? rangePx * 1.2 : rangePx;
       const coneHalfRad = ((def.coneAngleDeg ?? 85) * Math.PI) / 360;
       ctx.spawnProjectile({
         ownerId: caster.id,
@@ -243,21 +245,21 @@ export function executeAutoAttack(
         y: caster.y,
         angle,
         damage: def.baseDmg,
-        maxRange: rangePx,
-        aoeRadius: rangePx,
+        maxRange: coneRange,
+        aoeRadius: coneRange,
         flightDuration: 0.16,
         pierceTargets: true,
         colorHex: def.colorHex,
       });
 
-      const nearby = ctx.spatialGrid.queryRadius(caster.x, caster.y, rangePx);
+      const nearby = ctx.spatialGrid.queryRadius(caster.x, caster.y, coneRange);
       for (let i = 0; i < nearby.length; i++) {
         const target = nearby[i];
         if (target.team === caster.team || !target.alive || target.jumpAirTimer > 0) continue;
         const dx = target.x - caster.x;
         const dy = target.y - caster.y;
         const dist = Math.hypot(dx, dy);
-        if (dist > rangePx + (target.radius ?? 19.2)) continue;
+        if (dist > coneRange + (target.radius ?? 19.2)) continue;
         const angleToTarget = Math.atan2(dy, dx);
         if (dist > 16 && normalizeAngleDiff(angleToTarget, angle) > coneHalfRad) {
           continue;
@@ -272,7 +274,7 @@ export function executeAutoAttack(
         caster.x,
         caster.y,
         angle,
-        rangePx,
+        coneRange,
         coneHalfRad,
         def.baseDmg
       );
@@ -519,7 +521,7 @@ export function executeAutoAttack(
     }
 
     case 'hunter': {
-      // High-velocity thin railgun shot (1900 dmg, 10.0t)
+      // High-velocity thin railgun shot (pierces up to 3 zombies in Horde PvE via Hyper-Pierce Rail)
       const speed = def.projectileSpeed ?? 1120;
       const cos = Math.cos(angle);
       const sin = Math.sin(angle);
@@ -540,6 +542,7 @@ export function executeAutoAttack(
         speed,
         maxRange: rangePx,
         pierceWalls: scoped,
+        pierceTargets: Boolean(ctx.isHordeMode),
         colorHex: def.colorHex,
       });
       ctx.emitEvent({
@@ -913,7 +916,7 @@ export function executeSuperAbility(
         duration: 4.0,
         tickInterval: 0.5,
         tickTimer: 0.05, // Trigger first tick promptly
-        healPerTick: 280, // 560 HP/s
+        healPerTick: 270, // 540 HP/s
         colorHex: def.colorHex,
       });
 

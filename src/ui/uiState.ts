@@ -1,5 +1,6 @@
 import { synth } from '../audio/synth';
 import {
+  type BotDifficulty,
   type ClassId,
   DEFAULT_SETTINGS,
   type GraphicsQuality,
@@ -9,6 +10,24 @@ import {
 
 export interface GameSettings extends SettingsState {
   musicEnabled: boolean;
+}
+
+export type MasteryRankTier =
+  | 'RECRUIT'
+  | 'OPERATIVE'
+  | 'VANGUARD'
+  | 'CYBER LEGEND';
+
+export interface HordeClassClearRecord {
+  cleared: boolean;
+  hardCleared: boolean;
+}
+
+export interface HordeMasterySummary {
+  clearedCount: number;
+  hardClearedCount: number;
+  totalClasses: number;
+  tier: MasteryRankTier;
 }
 
 export interface CareerStats {
@@ -26,6 +45,7 @@ export interface CareerStats {
   bestHordeWave: number;
   bestHordeScore: number;
   classPlays: Partial<Record<ClassId, number>>;
+  hordeClears: Partial<Record<ClassId, HordeClassClearRecord>>;
 }
 
 interface BeforeInstallPromptEvent extends Event {
@@ -35,6 +55,15 @@ interface BeforeInstallPromptEvent extends Event {
 
 const CAREER_KEY = 'gxu_cyber_brawl_career_v1';
 const MUSIC_ENABLED_KEY = 'gxu_cyber_brawl_music_enabled_v1';
+let lastMatchDifficulty: BotDifficulty = 'normal';
+
+export function setLastMatchDifficulty(diff: BotDifficulty): void {
+  lastMatchDifficulty = diff;
+}
+
+export function getLastMatchDifficulty(): BotDifficulty {
+  return lastMatchDifficulty;
+}
 
 function detectDefaultGraphicsQuality(): GraphicsQuality {
   if (typeof window === 'undefined') return 'balanced';
@@ -230,6 +259,7 @@ export function getDefaultCareerStats(): CareerStats {
     bestHordeWave: 0,
     bestHordeScore: 0,
     classPlays: {},
+    hordeClears: {},
   };
 }
 
@@ -257,6 +287,10 @@ export function loadCareerStats(): CareerStats {
         parsed.classPlays && typeof parsed.classPlays === 'object'
           ? { ...parsed.classPlays }
           : {},
+      hordeClears:
+        parsed.hordeClears && typeof parsed.hordeClears === 'object'
+          ? { ...parsed.hordeClears }
+          : {},
     };
   } catch {
     return defaults;
@@ -275,6 +309,8 @@ export function recordCareerMatch(entry: {
   bestStreak?: number;
   hordeWave?: number;
   hordeScore?: number;
+  hordeCleared?: boolean;
+  difficulty?: BotDifficulty;
 }): CareerStats {
   const stats = loadCareerStats();
   stats.matchesPlayed += 1;
@@ -296,6 +332,16 @@ export function recordCareerMatch(entry: {
   if (entry.hordeScore && entry.hordeScore > stats.bestHordeScore) {
     stats.bestHordeScore = entry.hordeScore;
   }
+  if (entry.hordeCleared) {
+    const prev = stats.hordeClears[entry.classId] ?? {
+      cleared: false,
+      hardCleared: false,
+    };
+    stats.hordeClears[entry.classId] = {
+      cleared: true,
+      hardCleared: prev.hardCleared || entry.difficulty === 'hard',
+    };
+  }
   stats.classPlays[entry.classId] = (stats.classPlays[entry.classId] ?? 0) + 1;
 
   try {
@@ -304,6 +350,30 @@ export function recordCareerMatch(entry: {
     // Ignore storage errors
   }
   return stats;
+}
+
+export function getMasteryTier(clearedCount: number): MasteryRankTier {
+  if (clearedCount >= 8) return 'CYBER LEGEND';
+  if (clearedCount >= 5) return 'VANGUARD';
+  if (clearedCount >= 2) return 'OPERATIVE';
+  return 'RECRUIT';
+}
+
+export function getHordeMasterySummary(
+  stats: CareerStats = loadCareerStats()
+): HordeMasterySummary {
+  let clearedCount = 0;
+  let hardClearedCount = 0;
+  for (const rec of Object.values(stats.hordeClears)) {
+    if (rec?.cleared) clearedCount += 1;
+    if (rec?.hardCleared) hardClearedCount += 1;
+  }
+  return {
+    clearedCount: Math.min(8, clearedCount),
+    hardClearedCount: Math.min(8, hardClearedCount),
+    totalClasses: 8,
+    tier: getMasteryTier(clearedCount),
+  };
 }
 
 export function getFavoriteClass(stats: CareerStats): ClassId | null {

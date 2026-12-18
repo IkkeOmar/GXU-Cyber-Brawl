@@ -17,12 +17,14 @@ import { SettingsModal } from './SettingsModal';
 import { hideTooltip, initCyberTooltips } from './tooltip';
 import {
   getFavoriteClass,
+  getHordeMasterySummary,
   loadCareerStats,
   loadSettings,
   onGamepadStateChange,
   onPwaInstallStateChange,
   onSettingsChange,
   saveSettings,
+  setLastMatchDifficulty,
   syncExternalSettings,
   triggerPwaInstall,
 } from './uiState';
@@ -107,6 +109,13 @@ export class Lobby {
 
   // Dynamic elements
   private classCards = new Map<ClassId, HTMLButtonElement>();
+  private classClearBadges = new Map<ClassId, HTMLSpanElement>();
+  private pveMasteryBarEl!: HTMLDivElement;
+  private pveMasteryTextEl!: HTMLSpanElement;
+  private pveMasteryTierEl!: HTMLSpanElement;
+  private pveCyberModCardEl!: HTMLDivElement;
+  private pveCyberModTitleEl!: HTMLDivElement;
+  private pveCyberModDescEl!: HTMLDivElement;
   private previewGlowEl!: HTMLDivElement;
   private previewImgEl!: HTMLImageElement;
   private previewRoleEl!: HTMLSpanElement;
@@ -201,6 +210,7 @@ export class Lobby {
     this.root.classList.remove('hidden');
     this.syncMuteButton();
     this.syncCareerPill();
+    this.syncPveMastery();
     this.syncMatchOptions();
   }
 
@@ -369,8 +379,11 @@ export class Lobby {
       nameSpan.className = 'class-card__name';
       nameSpan.textContent = def.name;
 
+      const clearBadge = document.createElement('span');
+      clearBadge.className = 'class-card__clear-badge hidden';
+
       meta.append(roleSpan, nameSpan);
-      card.append(portrait, scrim, icon, meta);
+      card.append(portrait, scrim, icon, clearBadge, meta);
 
       card.addEventListener('pointerenter', () => {
         synth.play('uiHover');
@@ -387,8 +400,17 @@ export class Lobby {
       });
 
       this.classCards.set(classId, card);
+      this.classClearBadges.set(classId, clearBadge);
       grid.appendChild(card);
     }
+
+    // ---- PvE Mastery Progress Bar (shown when Cyber Horde is active) ----
+    this.pveMasteryBarEl = document.createElement('div');
+    this.pveMasteryBarEl.className = 'pve-mastery-bar hidden';
+    this.pveMasteryTextEl = document.createElement('span');
+    this.pveMasteryTierEl = document.createElement('span');
+    this.pveMasteryTierEl.className = 'pve-mastery-tier';
+    this.pveMasteryBarEl.append(this.pveMasteryTextEl, this.pveMasteryTierEl);
 
     // ---- Gadget Picker (choose 1 of 3 for the selected class) ----
     const gadgetSection = document.createElement('div');
@@ -585,9 +607,21 @@ export class Lobby {
 
     abilities.append(autoBox, superBox);
 
-    preview.append(hero, statsGrid, abilities);
+    // PvE Cyber-Mod Card (shown when Cyber Horde mode is selected)
+    this.pveCyberModCardEl = document.createElement('div');
+    this.pveCyberModCardEl.className = 'pve-cybermod-card hidden';
+    const modTag = document.createElement('div');
+    modTag.className = 'pve-cybermod-card__tag';
+    modTag.textContent = 'CYBER HORDE PVE MOD';
+    this.pveCyberModTitleEl = document.createElement('div');
+    this.pveCyberModTitleEl.className = 'pve-cybermod-card__title';
+    this.pveCyberModDescEl = document.createElement('div');
+    this.pveCyberModDescEl.className = 'pve-cybermod-card__desc';
+    this.pveCyberModCardEl.append(modTag, this.pveCyberModTitleEl, this.pveCyberModDescEl);
+
+    preview.append(hero, statsGrid, abilities, this.pveCyberModCardEl);
     charBody.append(grid, preview);
-    charPanel.append(header, gadgetSection, charBody);
+    charPanel.append(header, this.pveMasteryBarEl, gadgetSection, charBody);
 
     // ================= RIGHT: MATCH CONFIG & PLAY =================
     const configCol = document.createElement('aside');
@@ -755,6 +789,7 @@ export class Lobby {
     playBtn.addEventListener('click', () => {
       synth.unlock();
       synth.play('uiClick');
+      setLastMatchDifficulty(this.config.difficulty);
       this.onPlay({ ...this.config });
     });
 
@@ -854,6 +889,37 @@ export class Lobby {
     this.syncMatchOptions();
     this.syncMuteButton();
     this.syncCareerPill();
+    this.syncPveMastery();
+  }
+
+  private syncPveMastery(): void {
+    const isHorde = this.config.mode === 'horde';
+    this.pveMasteryBarEl.classList.toggle('hidden', !isHorde);
+    this.pveCyberModCardEl.classList.toggle('hidden', !isHorde);
+
+    const stats = loadCareerStats();
+    const mastery = getHordeMasterySummary(stats);
+    const hardNote =
+      mastery.hardClearedCount > 0 ? ` (${mastery.hardClearedCount} ★ HARD)` : '';
+    this.pveMasteryTextEl.textContent = `PVE MASTERY: ${mastery.clearedCount}/${mastery.totalClasses} CLASSES${hardNote}`;
+    this.pveMasteryTierEl.textContent = mastery.tier;
+
+    for (const classId of CLASS_ORDER) {
+      const badge = this.classClearBadges.get(classId);
+      if (!badge) continue;
+      const rec = stats.hordeClears[classId];
+      if (!isHorde || !rec?.cleared) {
+        badge.classList.add('hidden');
+        badge.classList.remove('is-hard');
+      } else if (rec.hardCleared) {
+        badge.textContent = '★ HARD';
+        badge.classList.remove('hidden');
+        badge.classList.add('is-hard');
+      } else {
+        badge.textContent = '✓ CLEAR';
+        badge.classList.remove('hidden', 'is-hard');
+      }
+    }
   }
 
   private syncCareerPill(): void {
@@ -957,6 +1023,12 @@ export class Lobby {
     this.autoDescEl.textContent = def.autoDesc;
     this.superTitleEl.textContent = def.superTitle;
     this.superDescEl.textContent = def.superDesc;
+
+    if (def.hordePerk) {
+      this.pveCyberModTitleEl.textContent = def.hordePerk.title;
+      this.pveCyberModDescEl.textContent = def.hordePerk.summary;
+      this.pveCyberModCardEl.style.borderColor = def.hordePerk.colorHex;
+    }
   }
 
   private syncMatchOptions(): void {
@@ -1005,5 +1077,7 @@ export class Lobby {
     for (const [comp, btn] of this.compButtons.entries()) {
       btn.classList.toggle('is-active--magenta', comp === this.config.botComp);
     }
+
+    this.syncPveMastery();
   }
 }

@@ -1,4 +1,9 @@
-import { CLASS_ORDER, CLASSES } from '../data/classes';
+import {
+  CLASS_ORDER,
+  CLASSES,
+  HORDE_AUGMENT_ORDER,
+  HORDE_AUGMENTS,
+} from '../data/classes';
 import { GADGETS, GADGETS_BY_CLASS } from '../data/gadgets';
 import {
   BLUE_SPAWNS,
@@ -27,6 +32,7 @@ import type {
   CrateRespawnEntry,
   DamagePopup,
   GadgetId,
+  HordeAugmentId,
   HordeState,
   InputState,
   ISimulationEngine,
@@ -91,6 +97,15 @@ const MULTIKILL_WINDOW_SEC = 4.5;
 const CONTROL_OVERTIME_MAX_SEC = 25.0;
 const HORDE_MAX_WAVES = 5;
 const HORDE_INTERMISSION_SEC = 3.5;
+const HORDE_AUGMENT_DRAFT_SEC = 6.5;
+
+const HORDE_STAGE_TITLES: readonly string[] = [
+  'STAGE 1/5 — BREACH CONTAINMENT',
+  'STAGE 2/5 — OVERDRIVE SWARM',
+  'STAGE 3/5 — APEX MECH INTERCEPT',
+  'STAGE 4/5 — TOXIC BARRAGE',
+  'STAGE 5/5 — EXTRACTION: OMEGA ABOMINATION',
+];
 
 interface InputBufferEntry {
   attackTimer: number;
@@ -101,6 +116,15 @@ interface InputBufferEntry {
   aimX: number;
   aimY: number;
   autoAim: boolean;
+}
+
+function countAugment(b: BrawlerState, id: HordeAugmentId): number {
+  const augs = b.hordeAugments;
+  let n = 0;
+  for (let i = 0; i < augs.length; i++) {
+    if (augs[i] === id) n++;
+  }
+  return n;
 }
 
 function createInputBuffer(): InputBufferEntry {
@@ -435,6 +459,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   private hordeSpawnTimer = 0;
   private coreHyperSurgeEmitted = false;
   private bossSlamTimer = 4.2;
+  private mechBastionTimer = 6.0;
+  private applyingThornsOrArc = false;
   private snapshot: SimulationSnapshot;
 
   constructor() {
@@ -513,6 +539,10 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     return this.zonePool.active;
   }
 
+  public get isHordeMode(): boolean {
+    return this.state.config.mode === 'horde';
+  }
+
   public setBotInputs(inputs: Map<string, InputState>): void {
     this.botInputs = inputs;
   }
@@ -565,6 +595,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.hordeSpawnTimer = 0;
     this.coreHyperSurgeEmitted = false;
     this.bossSlamTimer = 4.2;
+    this.mechBastionTimer = 6.0;
+    this.applyingThornsOrArc = false;
 
     this.state.phase = 'countdown';
     this.state.elapsed = 0;
@@ -789,10 +821,61 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       bossEnraged: false,
       score: 0,
       supplyDrops: [],
+      stageTitle: HORDE_STAGE_TITLES[0],
+      sectorProgress: 0,
+      augmentDraftActive: false,
+      augmentChoices: [],
+      augmentTimer: 0,
+      selectedAugments: [],
     };
     this.state.horde = horde;
     this.state.redScore = 1;
     this.prepareHordeWave(1, config);
+  }
+
+  public selectHordeAugment(id: HordeAugmentId): boolean {
+    const horde = this.state.horde;
+    if (!horde || this.state.config.mode !== 'horde' || !horde.augmentDraftActive) {
+      return false;
+    }
+    if (!horde.augmentChoices.includes(id)) {
+      return false;
+    }
+    horde.augmentDraftActive = false;
+    horde.augmentTimer = 0;
+    horde.augmentChoices = [];
+    horde.selectedAugments.push(id);
+
+    const def = HORDE_AUGMENTS[id];
+    const brawlers = this.state.brawlers;
+    for (let i = 0; i < brawlers.length; i++) {
+      const b = brawlers[i];
+      if (b.team !== 'blue' || b.isZombie) continue;
+      b.hordeAugments.push(id);
+      if (id === 'aegis') {
+        b.maxHp += 900;
+        if (b.alive) {
+          b.hp = Math.min(b.maxHp, b.hp + 900);
+          b.shieldHp = Math.max(b.shieldHp, 600);
+          b.shieldTimer = Math.max(b.shieldTimer, 8.0);
+        }
+      }
+      if (b.alive) {
+        this.spawnPopup(b.x, b.y - 32, def.name.toUpperCase(), 0, 'status', def.colorHex);
+        this.spawnParticles(b.x, b.y, 16, def.colorHex, 'ring', 200, 10, 0.42);
+      }
+    }
+
+    const player = this.brawlerById.get('player');
+    this.emitEvent({
+      type: 'augmentPick',
+      x: player?.x,
+      y: player?.y,
+      team: 'blue',
+      label: def.name,
+      brawlerId: player?.id,
+    });
+    return true;
   }
 
   private prepareHordeWave(wave: number, config: MatchConfig): void {
@@ -821,18 +904,18 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       case 3:
         runners = Math.max(3, Math.round(5 * teamScale));
         spitters = Math.max(2, Math.round(3 * teamScale));
-        brutes = 1;
+        brutes = config.difficulty === 'hard' ? 2 : 1;
         hasBoss = true;
         break;
       case 4:
         runners = Math.max(4, Math.round(6 * teamScale));
         spitters = Math.max(2, Math.round(4 * teamScale));
-        brutes = Math.max(1, Math.round(2 * teamScale));
+        brutes = Math.max(1, Math.round((config.difficulty === 'hard' ? 3 : 2) * teamScale));
         break;
       default:
         runners = Math.max(4, Math.round(6 * teamScale));
         spitters = Math.max(3, Math.round(4 * teamScale));
-        brutes = Math.max(2, Math.round(2 * teamScale));
+        brutes = Math.max(2, Math.round((config.difficulty === 'hard' ? 3 : 2) * teamScale));
         hasBoss = true;
         break;
     }
@@ -849,6 +932,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     }
 
     horde.wave = wave;
+    horde.stageTitle =
+      HORDE_STAGE_TITLES[Math.min(HORDE_STAGE_TITLES.length - 1, Math.max(0, wave - 1))];
     horde.totalWaveZombies = this.hordeSpawnQueue.length;
     horde.zombiesRemaining = this.hordeSpawnQueue.length;
     horde.intermissionTimer = 0;
@@ -875,11 +960,11 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       config.difficulty === 'easy'
         ? 0.78
         : config.difficulty === 'hard'
-          ? 1.25
-          : 1.0;
+          ? 1.56
+          : 1.22;
     const teamScale =
       config.teamSize === 1 ? 0.68 : config.teamSize === 2 ? 0.86 : 1.0;
-    const waveScale = 1 + (wave - 1) * 0.12;
+    const waveScale = 1 + (wave - 1) * 0.15;
 
     const spawnIdx = Math.floor(Math.random() * RED_SPAWNS.length);
     const tile = RED_SPAWNS[spawnIdx];
@@ -1128,6 +1213,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       bountyValue: 2,
       isZombie: false,
       zombieArchetype: null,
+      hordeAugments: [],
       jesterCycle: 0,
       jesterMode: pickRandomJesterMode(),
       jesterBoxState: {
@@ -1457,6 +1543,12 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       const angle = this.resolveCastAngle(b, input);
       if (executeGadget(this, b, input, angle)) {
         if (buf) buf.gadgetTimer = 0;
+        if (this.state.config.mode === 'horde') {
+          const kin = countAugment(b, 'kinetics');
+          if (kin > 0 && b.gadget.cooldown > 1.0) {
+            b.gadget.cooldown *= Math.pow(0.75, kin);
+          }
+        }
         // Firing an offensive/active gadget breaks Spawn Shield early
         if (b.spawnShieldTimer > 0) {
           b.spawnShieldTimer = 0;
@@ -1512,7 +1604,18 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   ): void {
     if (!b.alive) {
       if (b.isZombie) return;
-      b.respawnTimer -= dt;
+      let reviveTick = dt;
+      // Medic Nanite Uplink halves mid-wave revive time while an alive Blue Medic stands
+      if (this.state.config.mode === 'horde') {
+        for (let i = 0; i < this.state.brawlers.length; i++) {
+          const ally = this.state.brawlers[i];
+          if (ally.alive && ally.team === 'blue' && ally.classId === 'medic') {
+            reviveTick = dt * 2.0;
+            break;
+          }
+        }
+      }
+      b.respawnTimer -= reviveTick;
       if (b.respawnTimer <= 0) {
         this.respawnBrawler(b);
       }
@@ -1552,10 +1655,14 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       );
     }
 
-    // Ammo reload (Overcharge +25% reload speed, Adrenaline +25% reload speed)
+    // Ammo reload (Overcharge +25%, Adrenaline +25%, Horde Rapid augment +22%/stack)
     let reloadMult = 1.0;
     if (b.overchargeTimer > 0) reloadMult *= OVERCHARGE_RELOAD_MULT;
     if (b.gadgetId === 'brawler_adrenaline' && b.gadget.active) reloadMult *= 1.25;
+    if (this.state.config.mode === 'horde' && !b.isZombie) {
+      const rapid = countAugment(b, 'rapid');
+      if (rapid > 0) reloadMult *= 1 + 0.22 * rapid;
+    }
     if (b.ammo < b.maxAmmo) {
       b.ammo = Math.min(b.maxAmmo, b.ammo + (dt * reloadMult) / def.reloadSec);
       const frac = b.ammo - Math.floor(b.ammo);
@@ -1628,6 +1735,12 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     if (b.overchargeTimer > 0) {
       speedMult *= OVERCHARGE_SPEED_MULT;
     }
+    if (this.state.config.mode === 'horde' && !b.isZombie) {
+      const ovc = countAugment(b, 'overclock');
+      const kin = countAugment(b, 'kinetics');
+      if (ovc > 0) speedMult *= 1 + 0.1 * ovc;
+      if (kin > 0) speedMult *= 1 + 0.15 * kin;
+    }
     if (b.isZombie) {
       if (b.zombieArchetype === 'runner') speedMult *= 1.08;
       else if (b.zombieArchetype === 'spitter') speedMult *= 0.92;
@@ -1676,7 +1789,8 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       this.spawnParticles(b.x, b.y, 10, '#22e6ff', 'ring', 160, 7, 0.28);
       b.x = dest.x;
       b.y = dest.y;
-      b.flashCooldown = FLASH_COOLDOWN_SEC;
+      const kin = this.state.config.mode === 'horde' ? countAugment(b, 'kinetics') : 0;
+      b.flashCooldown = kin > 0 ? FLASH_COOLDOWN_SEC * Math.pow(0.75, kin) : FLASH_COOLDOWN_SEC;
       this.spawnParticles(b.x, b.y, 12, '#22e6ff', 'spark', 200, 7, 0.3);
       this.emitEvent({
         type: 'flash',
@@ -1720,10 +1834,13 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       b.ammo = Math.max(0, b.ammo - 1.0);
       const frac = b.ammo - Math.floor(b.ammo);
       b.reloadTimer = ((1 - frac) * def.reloadSec) / reloadMult;
-      // Adrenal Surge: +30% attack speed while active.
+      // Adrenal Surge: +30% attack speed while active; Horde Rapid augment: +18%/stack cadence
       const adrenaline =
         b.gadgetId === 'brawler_adrenaline' && b.gadget.active ? 0.7 : 1;
-      b.fireCooldown = def.attackCooldownSec * adrenaline;
+      const rapid =
+        this.state.config.mode === 'horde' && !b.isZombie ? countAugment(b, 'rapid') : 0;
+      const rapidDiv = rapid > 0 ? 1 + 0.18 * rapid : 1;
+      b.fireCooldown = (def.attackCooldownSec * adrenaline) / rapidDiv;
       b.attackAnimAngle = castAngle;
       b.attackAnimTimer = Math.max(
         0.24,
@@ -2132,7 +2249,14 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       }
     }
 
-    // Intermission between waves
+    // Tick Between-Wave Cyber-Augment Draft concurrently so 3.5s intermission pacing stays crisp
+    if (horde.augmentDraftActive) {
+      horde.augmentTimer = Math.max(0, horde.augmentTimer - dt);
+      if (horde.augmentTimer <= 0 && horde.augmentChoices.length > 0) {
+        this.selectHordeAugment(horde.augmentChoices[0]);
+      }
+    }
+
     if (horde.intermissionTimer > 0) {
       horde.intermissionTimer = Math.max(0, horde.intermissionTimer - dt);
       if (horde.intermissionTimer <= 0) {
@@ -2141,10 +2265,29 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         this.emitEvent({
           type: 'waveStart',
           value: nextWave,
-          label: `WAVE ${nextWave}`,
+          label: horde.stageTitle,
         });
       }
       return;
+    }
+
+    // Mech Bastion Protocol: pulse +350 HP squad shield every 6s to nearby Blue allies
+    this.mechBastionTimer -= dt;
+    if (this.mechBastionTimer <= 0) {
+      this.mechBastionTimer = 6.0;
+      for (let i = 0; i < brawlers.length; i++) {
+        const m = brawlers[i];
+        if (!m.alive || m.isZombie || m.team !== 'blue' || m.classId !== 'mech') continue;
+        const near = this.spatialGrid.queryRadius(m.x, m.y, 5.5 * TILE_SIZE);
+        for (let j = 0; j < near.length; j++) {
+          const ally = near[j];
+          if (!ally.alive || ally.team !== 'blue' || ally.isZombie) continue;
+          ally.shieldHp = Math.min(2200, ally.shieldHp + 350);
+          ally.shieldTimer = Math.max(ally.shieldTimer, 3.5);
+          this.spawnPopup(ally.x, ally.y - 24, '+350 SHIELD', 350, 'shield', '#38bdf8');
+        }
+        this.spawnParticles(m.x, m.y, 12, '#38bdf8', 'ring', 170, 9, 0.35);
+      }
     }
 
     // Count live zombies & update boss HP telemetry
@@ -2263,12 +2406,19 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     }
 
     horde.zombiesRemaining = liveZombies + this.hordeSpawnQueue.length;
+    const totalW = Math.max(1, horde.totalWaveZombies);
+    const waveFrac = Math.max(0, Math.min(1, 1 - horde.zombiesRemaining / totalW));
+    horde.sectorProgress = Math.min(
+      100,
+      Math.round((((horde.wave - 1) + waveFrac) / horde.maxWaves) * 100)
+    );
     this.state.blueScore = horde.score;
     this.state.redScore = horde.wave;
 
     // Check wave completion
     if (horde.zombiesRemaining <= 0) {
       if (horde.wave >= horde.maxWaves) {
+        horde.sectorProgress = 100;
         this.finishMatch('blue', `Cleared all ${horde.maxWaves} Cyber-Zombie Waves!`);
         return;
       }
@@ -2296,7 +2446,31 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         node.active = true;
         node.respawnTimer = 0;
       }
+
+      // Between-Wave Cyber-Augment Draft (Waves 1..4)
+      const choices = this.pickHordeAugmentChoices();
+      horde.augmentChoices = choices;
+      const hasHumanPlayer = brawlers.some((b) => b.isPlayer && b.team === 'blue');
+      if (hasHumanPlayer) {
+        horde.augmentDraftActive = true;
+        horde.augmentTimer = HORDE_AUGMENT_DRAFT_SEC;
+      } else {
+        // Headless / bot-only runs auto-pick immediately with zero stall
+        horde.augmentDraftActive = true;
+        this.selectHordeAugment(choices[0]);
+      }
     }
+  }
+
+  private pickHordeAugmentChoices(): HordeAugmentId[] {
+    const pool = [...HORDE_AUGMENT_ORDER];
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = pool[i];
+      pool[i] = pool[j];
+      pool[j] = tmp;
+    }
+    return pool.slice(0, 3);
   }
 
   private updateProjectiles(dt: number): void {
@@ -2551,6 +2725,26 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           p.hitIds.push(target.id);
           if (owner) {
             this.applyHeal(target, p.healAmount, owner, true);
+            // Medic Nanite Uplink: healing bolts chain +30% splash heal to nearest wounded ally in Horde
+            if (this.state.config.mode === 'horde') {
+              const nearAllies = this.spatialGrid.queryRadius(target.x, target.y, 4.5 * TILE_SIZE);
+              let bestAlly: BrawlerState | null = null;
+              let bestRatio = 0.999;
+              for (let a = 0; a < nearAllies.length; a++) {
+                const ally = nearAllies[a];
+                if (!ally.alive || ally.team !== p.team || ally.id === target.id || ally.isZombie) continue;
+                const ratio = ally.hp / Math.max(1, ally.maxHp);
+                if (ratio < bestRatio) {
+                  bestRatio = ratio;
+                  bestAlly = ally;
+                }
+              }
+              if (bestAlly) {
+                const splashAmt = Math.round(p.healAmount * 0.3);
+                this.applyHeal(bestAlly, splashAmt, owner, false);
+                this.spawnParticles(bestAlly.x, bestAlly.y, 5, '#22f59a', 'circle', 90, 5, 0.25);
+              }
+            }
           }
           this.spawnParticles(target.x, target.y, 7, p.colorHex, 'circle', 100, 6, 0.28);
           this.emitEvent({
@@ -2604,6 +2798,18 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           hitDmg = Math.round(p.damage * mult);
         }
 
+        // Hunter Hyper-Pierce Rail: in Horde PvE, railgun pierces up to 3 zombies (100% -> 80% -> 65%)
+        const isHordeRailPierce =
+          p.kind === 'railgun' &&
+          p.pierceTargets &&
+          this.state.config.mode === 'horde' &&
+          target.isZombie;
+        if (isHordeRailPierce) {
+          const hitIndex = p.hitIds.length; // already pushed target.id above, so >=1
+          const pierceScale = hitIndex <= 1 ? 1.0 : hitIndex === 2 ? 0.8 : 0.65;
+          hitDmg = Math.round(hitDmg * pierceScale);
+        }
+
         const res = this.applyDamage(target, hitDmg, owner, isSuper);
         if (isSuper && p.kind === 'laser_pierce' && res.dealt > 0) {
           this.triggerHitStop(0.036);
@@ -2622,6 +2828,11 @@ export class Simulation implements ISimulationEngine, AbilityContext {
             this.applyBurn(target, owner, 90, 3.0);
             this.spawnParticles(target.x, target.y, 12, '#facc15', 'circle', 170, 8, 0.35);
           }
+        }
+
+        if (isHordeRailPierce && p.hitIds.length >= 3) {
+          p.alive = false;
+          return;
         }
       }
 
@@ -2674,6 +2885,31 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           this.applyBurn(target, owner, 90, 3.0);
         }
       }
+    }
+
+    // Hazard Cryo-Napalm Mix (Horde PvE): bombs leave a 2.5s slowing burn tar puddle (-30% zombie speed)
+    if (
+      this.state.config.mode === 'horde' &&
+      owner &&
+      !owner.isZombie &&
+      owner.classId === 'hazard' &&
+      (p.kind === 'lob_bomb' || p.kind === 'cluster_bomblet')
+    ) {
+      this.spawnZone({
+        ownerId: p.ownerId,
+        team: p.team,
+        type: 'cryo_napalm',
+        x: cx,
+        y: cy,
+        radius: Math.max(p.aoeRadius, 2.1 * TILE_SIZE),
+        duration: 2.5,
+        tickInterval: 0.5,
+        tickTimer: 0.4,
+        damagePerTick: 85,
+        slowFactor: 0.3,
+        colorHex: '#38bdf8',
+        telegraphLabel: 'CRYO-NAPALM',
+      });
     }
 
     if (p.kind === 'shock_mine_throw') {
@@ -3396,14 +3632,28 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     if (attacker.overchargeTimer > 0) {
       amount *= OVERCHARGE_DMG_MULT;
     }
-    // Horde zombie damage scaling so swarm fights feel intense but fair
+    // Horde PvE Augments & Jester Jackpot Rig
+    let jackpotCrit = false;
+    if (this.state.config.mode === 'horde' && !attacker.isZombie && target.isZombie) {
+      const ovc = countAugment(attacker, 'overclock');
+      if (ovc > 0) amount *= 1 + 0.18 * ovc;
+      if (isSuper) {
+        const cap = countAugment(attacker, 'capacitor');
+        if (cap > 0) amount *= 1 + 0.2 * cap;
+      }
+      if (attacker.classId === 'jester' && Math.random() < 0.25) {
+        amount *= 1.45;
+        jackpotCrit = true;
+      }
+    }
+    // Horde zombie damage scaling so Easy/Normal/Hard feel meaningfully distinct
     if (attacker.isZombie) {
       const diffScale =
         this.state.config.difficulty === 'easy'
-          ? 0.8
+          ? 0.78
           : this.state.config.difficulty === 'hard'
-            ? 1.2
-            : 1.0;
+            ? 1.56
+            : 1.22;
       const archMult =
         attacker.zombieArchetype === 'boss'
           ? 0.82
@@ -3431,7 +3681,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       if (beneficiary) {
         this.applyHeal(beneficiary, amount, attacker, false);
         this.spawnParticles(target.x, target.y, 7, '#ef4444', 'spark', 150, 6, 0.25);
-        amount = Math.round(amount * 0.5);
+        amount = Math.round(amount * 0.6);
       }
     }
 
@@ -3492,23 +3742,55 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       const superCost = CLASSES[attacker.classId].superCostDmg;
       const modeMult = this.state.config.mode === 'bounty' ? 1.15 : 1.0;
       const zombieMult = attacker.zombieArchetype === 'boss' ? 1.45 : 1.0;
+      const cap =
+        this.state.config.mode === 'horde' && !attacker.isZombie
+          ? countAugment(attacker, 'capacitor')
+          : 0;
+      const capMult = cap > 0 ? 1 + 0.25 * cap : 1.0;
       attacker.superCharge = Math.min(
         1,
-        attacker.superCharge + (totalDealt * modeMult * zombieMult) / superCost
+        attacker.superCharge + (totalDealt * modeMult * zombieMult * capMult) / superCost
       );
     }
 
     if (hpDamage > 0) {
       const isSniperCrit = attacker.classId === 'hunter' && hpDamage >= 1350;
-      const kind: PopupKind = hpDamage >= 1350 ? 'crit' : 'damage';
+      const kind: PopupKind = hpDamage >= 1350 || jackpotCrit ? 'crit' : 'damage';
       const color =
         popupColorOverride ?? (kind === 'crit' ? '#fde047' : '#ff4d6d');
-      this.spawnPopup(target.x, target.y, `-${Math.round(hpDamage)}`, hpDamage, kind, color);
+      const label = jackpotCrit
+        ? `JACKPOT -${Math.round(hpDamage)}`
+        : `-${Math.round(hpDamage)}`;
+      this.spawnPopup(target.x, target.y, label, hpDamage, kind, color);
       if (isSniperCrit) {
         this.triggerHitStop(0.028);
       }
     } else if (absorbed > 0) {
       this.spawnPopup(target.x, target.y, `SHIELD -${Math.round(absorbed)}`, absorbed, 'shield', '#93c5fd');
+    }
+
+    // Horde PvE Lifesteal (Brawler Siphon Fists 14% melee + Nano-Vampiric 10%/stack)
+    if (
+      this.state.config.mode === 'horde' &&
+      !attacker.isZombie &&
+      target.isZombie &&
+      totalDealt > 0 &&
+      attacker.alive
+    ) {
+      let stealPct = 0;
+      if (attacker.classId === 'brawler' && !isSuper) {
+        stealPct += 0.14;
+      }
+      const vamp = countAugment(attacker, 'vampiric');
+      if (vamp > 0) {
+        stealPct += 0.1 * vamp;
+      }
+      if (stealPct > 0 && attacker.hp < attacker.maxHp) {
+        const healAmt = Math.round(totalDealt * stealPct);
+        if (healAmt > 0) {
+          this.applyHeal(attacker, healAmt, attacker, false);
+        }
+      }
     }
 
     this.emitEvent({
@@ -3520,6 +3802,69 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       value: totalDealt,
       brawlerId: target.id,
     });
+
+    // Horde PvE reactive Cyber-Mods (guarded against recursive triggers)
+    if (this.state.config.mode === 'horde' && !this.applyingThornsOrArc) {
+      // Mech Bastion Protocol: reflect 25% melee damage back to close-range zombies
+      if (
+        target.classId === 'mech' &&
+        !target.isZombie &&
+        attacker.isZombie &&
+        attacker.alive
+      ) {
+        const dist = Math.hypot(attacker.x - target.x, attacker.y - target.y);
+        if (dist <= 3.2 * TILE_SIZE || attacker.zombieArchetype !== 'spitter') {
+          const reflectDmg = Math.max(40, Math.round(rawAmount * 0.25));
+          this.applyingThornsOrArc = true;
+          this.applyDamage(attacker, reflectDmg, target, true, '#38bdf8');
+          this.applyingThornsOrArc = false;
+          this.spawnPopup(target.x, target.y - 26, 'THORNS', reflectDmg, 'shield', '#38bdf8');
+          this.emitEvent({
+            type: 'thorns',
+            x: target.x,
+            y: target.y,
+            team: 'blue',
+            classId: 'mech',
+            brawlerId: target.id,
+          });
+        }
+      }
+
+      // Glitcher Arc Cascade: chain EMP lightning (35% dmg + brief stun/slow) to up to 2 nearby zombies
+      if (
+        attacker.classId === 'glitcher' &&
+        !attacker.isZombie &&
+        target.isZombie &&
+        totalDealt > 0
+      ) {
+        const cap = countAugment(attacker, 'capacitor');
+        const arcScale = 0.35 * (1 + 0.2 * cap);
+        const arcDmg = Math.max(60, Math.round(totalDealt * arcScale));
+        const nearbyZ = this.spatialGrid.queryRadius(target.x, target.y, 3.0 * TILE_SIZE);
+        let bounced = 0;
+        this.applyingThornsOrArc = true;
+        for (let k = 0; k < nearbyZ.length && bounced < 2; k++) {
+          const arcTarget = nearbyZ[k];
+          if (!arcTarget.alive || !arcTarget.isZombie || arcTarget.id === target.id) continue;
+          bounced++;
+          this.applyDamage(arcTarget, arcDmg, attacker, true, '#a3e635');
+          if (arcTarget.alive) {
+            arcTarget.stunTimer = Math.max(arcTarget.stunTimer, 0.25);
+          }
+          this.emitEvent({
+            type: 'chainLightning',
+            x: target.x,
+            y: target.y,
+            targetX: arcTarget.x,
+            targetY: arcTarget.y,
+            team: 'blue',
+            classId: 'glitcher',
+            brawlerId: attacker.id,
+          });
+        }
+        this.applyingThornsOrArc = false;
+      }
+    }
 
     if (target.hp <= 0) {
       this.handleBrawlerDeath(target, attacker);
@@ -3674,7 +4019,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       }
     }
 
-    // Horde PvE scoring & supply drops (dead zombies are safely pruned in updateHorde outside iteration)
+    // Horde PvE scoring, Cyber-Mod kill triggers & supply drops
     if (this.state.config.mode === 'horde' && victim.isZombie) {
       const pts =
         victim.zombieArchetype === 'boss'
@@ -3692,11 +4037,14 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           this.state.horde.bossHp = 0;
           this.state.horde.bossEnraged = false;
         }
-        // Brutes & Bosses drop glowing Supply Drops (or 15% chance from Spitters)
+        // Brutes & Bosses drop glowing Supply Drops (Jester Jackpot Rig doubles drop chance!)
+        const isJackpot = !killer.isZombie && killer.classId === 'jester';
+        const dropMult = isJackpot ? 2 : 1;
         const shouldDrop =
           victim.zombieArchetype === 'boss' ||
           victim.zombieArchetype === 'brute' ||
-          (victim.zombieArchetype === 'spitter' && Math.random() < 0.2);
+          (victim.zombieArchetype === 'spitter' && Math.random() < 0.2 * dropMult) ||
+          (isJackpot && victim.zombieArchetype === 'runner' && Math.random() < 0.12);
         if (shouldDrop && this.state.horde.supplyDrops.length < 6) {
           const kind: SupplyDropKind =
             victim.zombieArchetype === 'boss' || Math.random() < 0.4
@@ -3713,6 +4061,20 @@ export class Simulation implements ISimulationEngine, AbilityContext {
             ttl: 20,
           };
           this.state.horde.supplyDrops.push(drop);
+        }
+      }
+      if (!killer.isZombie && killer.alive) {
+        // Assassin Phantom Reset: refund +1.5 ammo, trim Flash CD 25%, +1.5s speed buff
+        if (killer.classId === 'assassin') {
+          killer.ammo = Math.min(killer.maxAmmo, killer.ammo + 1.5);
+          killer.flashCooldown *= 0.75;
+          killer.speedBuffTimer = Math.max(killer.speedBuffTimer, 1.5);
+          this.spawnPopup(killer.x, killer.y - 30, 'PHANTOM RESET', 0, 'status', '#c084fc');
+        }
+        // Nano-Vampiric Augment: +350 HP per stack on zombie kill
+        const vamp = countAugment(killer, 'vampiric');
+        if (vamp > 0 && killer.hp < killer.maxHp) {
+          this.applyHeal(killer, 350 * vamp, killer, false);
         }
       }
       killer.objectiveScore += Math.round(pts * 0.15);

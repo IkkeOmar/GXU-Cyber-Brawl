@@ -287,9 +287,9 @@ const FOUNDRY_GRID: TileType[][] = buildSymmetricGrid((set) => {
   set(6, 7, 1);
   set(4, 8, 2);
 
-  // Mid-upper slag chokepoint (breakable crates + central flank cover blocking spawn-sniping)
-  set(6, 10, 1);
-  set(7, 10, 1);
+  // Mid-upper slag chokepoint (breakable crates + central flank cover blocking spawn-sniping, wide 2-tile diagonal clearance)
+  set(6, 9, 1);
+  set(7, 9, 1);
   set(9, 8, 2);
   set(10, 8, 2);
   set(4, 11, 1);

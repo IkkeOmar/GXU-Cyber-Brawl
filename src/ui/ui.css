@@ -2456,18 +2456,18 @@
   }
 
   .hud-minimap-wrap {
-    top: calc(max(8px, env(safe-area-inset-top)) + 118px);
+    top: calc(max(8px, env(safe-area-inset-top)) + 158px);
     left: max(8px, env(safe-area-inset-left));
     padding: 4px;
   }
 
   .hud-minimap-canvas {
-    width: 58px;
-    height: 90px;
+    width: 54px;
+    height: 84px;
   }
 
   .hud-callout-banner {
-    top: calc(max(8px, env(safe-area-inset-top)) + 128px);
+    top: calc(max(8px, env(safe-area-inset-top)) + 162px);
   }
 }
 
@@ -2647,4 +2647,347 @@
   font-family: var(--font-display);
   font-size: 0.66rem;
   color: var(--neon-cyan);
+}
+
+/* ===================== SPRINT 2: PVE CYBER-MODS, MASTERY & AUGMENT DRAFT ===================== */
+.class-card__clear-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(7, 13, 22, 0.9);
+  border: 1px solid rgba(34, 245, 154, 0.72);
+  color: #6ee7b7;
+  font-family: var(--font-display);
+  font-size: 0.56rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  pointer-events: none;
+}
+
+.class-card__clear-badge.is-hard {
+  border-color: rgba(251, 191, 36, 0.85);
+  color: #fde047;
+  box-shadow: 0 0 10px rgba(251, 191, 36, 0.35);
+}
+
+.pve-mastery-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.14), rgba(34, 230, 255, 0.1));
+  border: 1px solid rgba(34, 245, 154, 0.4);
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #d1fae5;
+}
+
+.pve-mastery-tier {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(34, 245, 154, 0.2);
+  border: 1px solid rgba(34, 245, 154, 0.65);
+  font-family: var(--font-display);
+  font-size: 0.62rem;
+  font-weight: 900;
+  letter-spacing: 0.1em;
+  color: #6ee7b7;
+}
+
+.pve-cybermod-card {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: linear-gradient(120deg, rgba(12, 34, 38, 0.92), rgba(14, 22, 42, 0.92));
+  border: 1px solid rgba(34, 245, 154, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.pve-cybermod-card__tag {
+  font-family: var(--font-display);
+  font-size: 0.58rem;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: #22f59a;
+}
+
+.pve-cybermod-card__title {
+  font-size: 0.84rem;
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.pve-cybermod-card__desc {
+  font-size: 0.73rem;
+  line-height: 1.28;
+  color: var(--text-secondary);
+}
+
+/* HUD Sector Stabilization & Active Augments */
+.horde-sector-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 12px;
+  border-radius: 12px;
+  background: rgba(8, 16, 22, 0.94);
+  border: 1px solid rgba(34, 245, 154, 0.36);
+  min-width: 230px;
+}
+
+.horde-stage-title {
+  font-family: var(--font-display);
+  font-size: 0.58rem;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: #6ee7b7;
+  text-transform: uppercase;
+}
+
+.horde-sector-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.horde-sector-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.horde-sector-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #10b981, #22e6ff);
+  transition: width 140ms ease;
+}
+
+.horde-sector-pct {
+  font-family: var(--font-display);
+  font-size: 0.6rem;
+  font-weight: 800;
+  color: #a7f3d0;
+  font-variant-numeric: tabular-nums;
+}
+
+.horde-augments-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  max-width: 340px;
+}
+
+.horde-aug-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(9, 15, 28, 0.92);
+  border: 1px solid var(--aug-color, #22e6ff);
+  color: var(--aug-color, #22e6ff);
+  font-family: var(--font-display);
+  font-size: 0.54rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* CYBER-AUGMENT DRAFT OVERLAY */
+.augment-draft-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 26;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  background: rgba(4, 8, 16, 0.72);
+  pointer-events: auto;
+}
+
+.augment-draft-card {
+  width: min(720px, 100%);
+  padding: 18px 20px;
+  border-radius: 18px;
+  background: linear-gradient(160deg, rgba(13, 24, 38, 0.98), rgba(7, 12, 22, 0.99));
+  border: 1.5px solid rgba(34, 245, 154, 0.55);
+  box-shadow:
+    0 20px 56px rgba(0, 0, 0, 0.8),
+    0 0 32px rgba(34, 245, 154, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.augment-draft-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.augment-draft-title {
+  font-family: var(--font-display);
+  font-size: clamp(0.95rem, 2.2vw, 1.25rem);
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  color: #6ee7b7;
+}
+
+.augment-draft-timer {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(34, 230, 255, 0.14);
+  border: 1px solid rgba(34, 230, 255, 0.45);
+  font-family: var(--font-display);
+  font-size: 0.74rem;
+  font-weight: 800;
+  color: var(--neon-cyan);
+  font-variant-numeric: tabular-nums;
+}
+
+.augment-draft-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.augment-choice-btn {
+  --aug-color: #22e6ff;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 14px 12px;
+  border-radius: 14px;
+  border: 1.5px solid color-mix(in srgb, var(--aug-color) 65%, transparent);
+  background: linear-gradient(180deg, rgba(16, 28, 44, 0.96), rgba(9, 15, 26, 0.98));
+  color: #f8fafc;
+  text-align: left;
+  cursor: pointer;
+  transition: transform 120ms ease, box-shadow 140ms ease, border-color 140ms ease;
+}
+
+.augment-choice-btn:hover {
+  transform: translateY(-2px);
+  border-color: var(--aug-color);
+  box-shadow: 0 0 20px color-mix(in srgb, var(--aug-color) 35%, transparent);
+}
+
+.augment-choice-btn:active {
+  transform: scale(0.98);
+}
+
+.augment-choice-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.augment-choice-tag {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--aug-color) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--aug-color) 55%, transparent);
+  color: var(--aug-color);
+  font-family: var(--font-display);
+  font-size: 0.58rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.augment-choice-key {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  font-family: var(--font-display);
+  font-size: 0.62rem;
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.augment-choice-name {
+  font-family: var(--font-display);
+  font-size: 0.92rem;
+  font-weight: 900;
+  color: #ffffff;
+}
+
+.augment-choice-desc {
+  font-size: 0.78rem;
+  line-height: 1.32;
+  color: var(--text-secondary);
+}
+
+.augment-draft-sub {
+  text-align: center;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+/* Post-Match Mastery Unlock Banner */
+.mastery-unlock-banner {
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(34, 245, 154, 0.16), rgba(251, 191, 36, 0.16));
+  border: 1.5px solid rgba(34, 245, 154, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mastery-unlock-banner__title {
+  font-family: var(--font-display);
+  font-size: 0.78rem;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  color: #6ee7b7;
+}
+
+.mastery-unlock-banner__sub {
+  font-size: 0.76rem;
+  color: #f8fafc;
+}
+
+@media (max-width: 640px) {
+  .augment-draft-card {
+    padding: 12px;
+    gap: 10px;
+  }
+
+  .augment-draft-grid {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .augment-choice-btn {
+    padding: 10px 12px;
+    gap: 4px;
+  }
+
+  .horde-sector-wrap {
+    min-width: 175px;
+    padding: 4px 8px;
+  }
+
+  .horde-augments-row {
+    justify-content: flex-start;
+    max-width: 200px;
+  }
 }

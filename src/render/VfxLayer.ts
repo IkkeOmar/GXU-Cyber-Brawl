@@ -14,9 +14,21 @@ import type { LightPoolEmitter } from './EntityLayer';
 
 interface TransientEffect {
   active: boolean;
-  kind: 'ring' | 'burst' | 'flash' | 'slam' | 'slash' | 'launch' | 'shard_burst';
+  kind:
+    | 'ring'
+    | 'burst'
+    | 'flash'
+    | 'slam'
+    | 'slash'
+    | 'launch'
+    | 'shard_burst'
+    | 'chain_lightning'
+    | 'thorns'
+    | 'augment_pick';
   x: number;
   y: number;
+  targetX: number;
+  targetY: number;
   color: number;
   maxRadius: number;
   elapsed: number;
@@ -83,6 +95,8 @@ export class VfxLayer {
         kind: 'ring',
         x: 0,
         y: 0,
+        targetX: 0,
+        targetY: 0,
         color: 0x22e6ff,
         maxRadius: 32,
         elapsed: 0,
@@ -103,7 +117,9 @@ export class VfxLayer {
     color: number,
     maxRadius: number,
     duration: number,
-    angle = 0
+    angle = 0,
+    targetX = x,
+    targetY = y
   ): void {
     const slot = this.transientPool[this.transientCursor];
     this.transientCursor = (this.transientCursor + 1) % MAX_TRANSIENTS;
@@ -111,6 +127,8 @@ export class VfxLayer {
     slot.kind = kind;
     slot.x = x;
     slot.y = y;
+    slot.targetX = targetX;
+    slot.targetY = targetY;
     slot.color = color;
     slot.maxRadius = maxRadius;
     slot.elapsed = 0;
@@ -180,6 +198,25 @@ export class VfxLayer {
           break;
         case 'bountyClaimed':
           this.spawnTransient('shard_burst', x, y, 0xfacc15, 118, 0.52);
+          break;
+        case 'augmentPick':
+          this.spawnTransient('augment_pick', x, y, 0xfacc15, 116, 0.52);
+          break;
+        case 'chainLightning':
+          this.spawnTransient(
+            'chain_lightning',
+            x,
+            y,
+            0x22e6ff,
+            32,
+            0.26,
+            0,
+            ev.targetX ?? x + 36,
+            ev.targetY ?? y
+          );
+          break;
+        case 'thorns':
+          this.spawnTransient('thorns', x, y, 0xfacc15, 54, 0.32);
           break;
         case 'gadget':
           this.spawnTransient('ring', x, y, 0x38bdf8, 44, 0.28);
@@ -432,6 +469,34 @@ export class VfxLayer {
 
           if (emitLightPool && this.quality !== 'low') {
             emitLightPool(z.x, z.y, r * 0.95, 0xff2b4a, execFlash ? 0.42 : 0.2 + progress * 0.16);
+          }
+          break;
+        }
+
+        case 'cryo_napalm': {
+          // Hazard PvE Cryo-Napalm Mix: frosty cyan slow rim + burning molten napalm fissures
+          const r = z.radius;
+          const pulse = 0.5 + 0.5 * Math.sin(elapsed * 7 + z.x * 0.05);
+          g.circle(z.x, z.y, r)
+            .fill({ color: 0x0ea5e9, alpha: 0.14 * fade })
+            .circle(z.x, z.y, r * 0.78)
+            .fill({ color: 0xf97316, alpha: (0.14 + pulse * 0.06) * fade })
+            .circle(z.x, z.y, r)
+            .stroke({ color: 0x38bdf8, width: 2.5, alpha: 0.85 * fade })
+            .circle(z.x, z.y, r * 0.65)
+            .stroke({ color: 0xfb923c, width: 1.6, alpha: 0.65 * fade });
+
+          for (let k = 0; k < 6; k++) {
+            const a = elapsed * 1.4 + (k * Math.PI) / 3;
+            const d = r * (0.35 + 0.3 * Math.sin(elapsed * 3.5 + k));
+            g.circle(z.x + Math.cos(a) * d, z.y + Math.sin(a) * d, 4.2).fill({
+              color: k % 2 === 0 ? 0x7dd3fc : 0xfde047,
+              alpha: 0.65 * fade,
+            });
+          }
+
+          if (emitLightPool && this.quality === 'high') {
+            emitLightPool(z.x, z.y, r * 0.9, 0x38bdf8, 0.18 * fade);
           }
           break;
         }
@@ -998,6 +1063,71 @@ export class VfxLayer {
           g.moveTo(fx.x + Math.cos(a) * r * 0.58, fx.y + Math.sin(a) * r * 0.58)
             .lineTo(fx.x + Math.cos(a) * (r + 12), fx.y + Math.sin(a) * (r + 12))
             .stroke({ color: 0xffffff, width: 2, alpha: 0.78 * inv, cap: 'round' });
+        }
+      } else if (fx.kind === 'chain_lightning') {
+        // Jagged cyan-lime EMP arc between (fx.x, fx.y) and (fx.targetX, fx.targetY)
+        const dx = fx.targetX - fx.x;
+        const dy = fx.targetY - fx.y;
+        const dist = Math.max(1, Math.hypot(dx, dy));
+        const nx = -dy / dist;
+        const ny = dx / dist;
+        const segs = 5;
+        const jitterAmp = Math.min(18, dist * 0.16) * inv;
+
+        // Outer cyan-lime electric glow bolt
+        g.moveTo(fx.x, fx.y);
+        for (let s = 1; s < segs; s++) {
+          const frac = s / segs;
+          const jag = Math.sin(fx.elapsed * 75 + s * 2.7 + fx.x * 0.1) * jitterAmp;
+          g.lineTo(fx.x + dx * frac + nx * jag, fx.y + dy * frac + ny * jag);
+        }
+        g.lineTo(fx.targetX, fx.targetY).stroke({
+          color: 0x4ade80,
+          width: 6.2 * inv + 1.2,
+          alpha: 0.85 * inv,
+          cap: 'round',
+        });
+
+        // White-cyan core filament
+        g.moveTo(fx.x, fx.y);
+        for (let s = 1; s < segs; s++) {
+          const frac = s / segs;
+          const jag = Math.sin(fx.elapsed * 75 + s * 2.7 + fx.x * 0.1) * jitterAmp * 0.85;
+          g.lineTo(fx.x + dx * frac + nx * jag, fx.y + dy * frac + ny * jag);
+        }
+        g.lineTo(fx.targetX, fx.targetY).stroke({
+          color: 0xe0f2fe,
+          width: 2.4 * inv + 0.6,
+          alpha: 0.98 * inv,
+          cap: 'round',
+        });
+
+        g.circle(fx.targetX, fx.targetY, 12 * inv + 4)
+          .stroke({ color: 0x22e6ff, width: 2.2 * inv, alpha: 0.9 * inv });
+      } else if (fx.kind === 'thorns') {
+        // Bastion Protocol spiked golden-cyan counter-shock pulse ring
+        g.circle(fx.x, fx.y, r).stroke({ color: 0x38bdf8, width: 3.2 * inv + 1, alpha: 0.88 * inv });
+        const spikes = 8;
+        for (let k = 0; k < spikes; k++) {
+          const a = (k * Math.PI * 2) / spikes + t * 0.5;
+          g.moveTo(fx.x + Math.cos(a) * (r * 0.72), fx.y + Math.sin(a) * (r * 0.72))
+            .lineTo(fx.x + Math.cos(a) * (r + 10), fx.y + Math.sin(a) * (r + 10))
+            .stroke({ color: 0xfacc15, width: 2.4 * inv + 0.6, alpha: 0.95 * inv, cap: 'round' });
+        }
+      } else if (fx.kind === 'augment_pick') {
+        // Golden-cyan Cyber-Augment burst ring + inner hex flare
+        g.circle(fx.x, fx.y, r)
+          .fill({ color: 0xfacc15, alpha: 0.18 * inv })
+          .circle(fx.x, fx.y, r)
+          .stroke({ color: 0xfacc15, width: 4.5 * inv + 1, alpha: 0.95 * inv })
+          .circle(fx.x, fx.y, r * 0.72)
+          .stroke({ color: 0x22e6ff, width: 3 * inv + 0.8, alpha: 0.9 * inv });
+        for (let k = 0; k < 6; k++) {
+          const a = t * 2 + (k * Math.PI) / 3;
+          g.circle(fx.x + Math.cos(a) * r * 0.85, fx.y + Math.sin(a) * r * 0.85, 3.6 * inv + 1).fill({
+            color: k % 2 === 0 ? 0xfef08a : 0x38bdf8,
+            alpha: 0.95 * inv,
+          });
         }
       } else if (fx.kind === 'launch') {
         // Jump Pad expanding dual cyber rings + upward wind streaks

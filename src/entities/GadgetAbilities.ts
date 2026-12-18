@@ -169,7 +169,7 @@ export function executeGadget(
     case 'brawler_adrenaline':
       caster.speedBuffTimer = Math.max(caster.speedBuffTimer, 4);
       caster.shieldTimer = Math.max(caster.shieldTimer, 4);
-      caster.shieldHp = Math.max(caster.shieldHp, 750);
+      caster.shieldHp = Math.max(caster.shieldHp, 1050);
       g.active = true;
       g.activeTimer = 4;
       ctx.spawnParticles(caster.x, caster.y, 16, def.colorHex, 'ring', 220, 9, 0.35);
@@ -223,7 +223,7 @@ export function executeGadget(
       break;
     case 'hunter_scope':
       caster.gadget.active = true;
-      caster.gadget.activeTimer = 4;
+      caster.gadget.activeTimer = 3.5;
       ctx.spawnParticles(caster.x, caster.y, 20, def.colorHex, 'ring', 260, 11, 0.45);
       break;
     case 'hunter_spotter':
@@ -341,7 +341,7 @@ function fireWaveBreaker(
     vy: Math.sin(angle) * speed,
     angle,
     radius: 22,
-    damage: 1250,
+    damage: 1120,
     speed,
     maxRange: range,
     flightDuration: range / speed,
@@ -457,7 +457,7 @@ function fireGlobalHeal(ctx: GadgetContext, caster: BrawlerState): void {
   for (let i = 0; i < ctx.brawlers.length; i++) {
     const a = ctx.brawlers[i];
     if (!a.alive || a.team !== caster.team) continue;
-    const amount = Math.round(a.maxHp * 0.30);
+    const amount = Math.round(a.maxHp * 0.27);
     ctx.applyHeal(a, amount, caster, false);
     ctx.spawnParticles(a.x, a.y, 10, def.colorHex, 'circle', 90, 7, 0.4);
   }
@@ -833,8 +833,8 @@ function fireSystemCrash(ctx: GadgetContext, caster: BrawlerState): void {
   const radius = 6 * TILE_SIZE;
 
   for (const t of enemiesInRadius(ctx, caster, radius)) {
-    ctx.applyDamage(t, 400, caster, false);
-    t.stunTimer = Math.max(t.stunTimer, 1.2);
+    ctx.applyDamage(t, 560, caster, false);
+    t.stunTimer = Math.max(t.stunTimer, 1.4);
     t.revealedTimer = Math.max(t.revealedTimer ?? 0, 1.5);
     ctx.spawnParticles(t.x, t.y, 8, def.colorHex, 'square', 140, 6, 0.3);
   }

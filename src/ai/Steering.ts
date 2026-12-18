@@ -305,22 +305,9 @@ export class SteeringSystem {
     const outX = this.tempSmooth.x;
     const outY = this.tempSmooth.y;
     const mag = Math.hypot(outX, outY);
-    if (mag < 4) {
-      this.moveOut.x = 0;
-      this.moveOut.y = 0;
-      return this.moveOut;
-    }
 
-    // Convert to normalized [-1, 1] movement input; scale down smoothly when arriving close
-    let scale = 1.0;
-    if (req.mode === 'arrive' && req.targetPos) {
-      const distToGoal = Math.hypot(req.targetPos.x - bot.x, req.targetPos.y - bot.y);
-      if (distToGoal < 44) {
-        scale = Math.max(0.28, distToGoal / 44);
-      }
-    }
-
-    // Stuck & oscillation detection when actively navigating
+    // Stuck & oscillation detection when actively navigating (runs BEFORE mag < 4
+    // so balanced opposing forces near a wall corner still trigger unstuck recovery!)
     if (req.mode !== 'hold') {
       agent.stuckTimer += dt;
       if (agent.stuckTimer >= STUCK_WINDOW_SEC) {
@@ -353,6 +340,32 @@ export class SteeringSystem {
             agent.needsRepath = true;
           }
         }
+      }
+    }
+
+    if (mag < 4) {
+      // If trying to reach a distant waypoint and forces cancelled out, nudge toward waypoint
+      if (req.mode !== 'hold' && waypoint) {
+        const wdx = waypoint.x - bot.x;
+        const wdy = waypoint.y - bot.y;
+        const wDist = Math.hypot(wdx, wdy);
+        if (wDist > 20) {
+          this.moveOut.x = wdx / wDist;
+          this.moveOut.y = wdy / wDist;
+          return this.moveOut;
+        }
+      }
+      this.moveOut.x = 0;
+      this.moveOut.y = 0;
+      return this.moveOut;
+    }
+
+    // Convert to normalized [-1, 1] movement input; scale down smoothly when arriving close
+    let scale = 1.0;
+    if (req.mode === 'arrive' && req.targetPos) {
+      const distToGoal = Math.hypot(req.targetPos.x - bot.x, req.targetPos.y - bot.y);
+      if (distToGoal < 44) {
+        scale = Math.max(0.28, distToGoal / 44);
       }
     }
 

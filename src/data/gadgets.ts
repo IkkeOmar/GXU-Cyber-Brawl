@@ -91,9 +91,9 @@ export const GADGETS: Record<GadgetId, GadgetDef> = {
     id: 'medic_globalheal',
     classId: 'medic',
     name: 'Global Pulse',
-    shortDesc: 'Heal every ally for 30% of max HP.',
+    shortDesc: 'Heal every ally for 27% of max HP.',
     desc:
-      'A support pulse that instantly restores 30% of max HP to every ally on the field, including you.',
+      'A support pulse that instantly restores 27% of max HP to every ally on the field, including you.',
     icon: 'medic_globalheal.svg',
     cooldownSec: 12,
     colorHex: '#4ade80',
@@ -174,9 +174,9 @@ export const GADGETS: Record<GadgetId, GadgetDef> = {
     name: 'Cyber Scope',
     shortDesc: 'Zoom out, shoot through walls.',
     desc:
-      'For 4s your scope zooms out to reveal more of the arena and your shots punch through walls. Enemies can see the bullet direction and it leaves a fading trail.',
+      'For 3.5s your scope zooms out to reveal more of the arena and your shots punch through walls. Enemies can see the bullet direction and it leaves a fading trail.',
     icon: 'hunter_scope.svg',
-    cooldownSec: 12,
+    cooldownSec: 13,
     colorHex: '#38bdf8',
   },
   hunter_spotter: {
@@ -268,7 +268,7 @@ export const GADGETS: Record<GadgetId, GadgetDef> = {
     name: 'System Crash',
     shortDesc: 'Glitch-stun every enemy nearby.',
     desc:
-      'Floods the area with corrupted code: every enemy within 6 tiles is glitch-stunned for 1.2s and takes 400 damage. Enemies hit by it cannot act or shoot.',
+      'Floods the area with corrupted code: every enemy within 6 tiles is glitch-stunned for 1.4s and takes 560 damage. Enemies hit by it cannot act or shoot.',
     icon: 'glitcher_systemcrash.svg',
     cooldownSec: 10,
     colorHex: '#bef264',

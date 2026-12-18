@@ -26,6 +26,9 @@ export type SynthSoundId =
   | 'supplyPickup'
   | 'hyperSurge'
   | 'bountyClaimed'
+  | 'augmentPick'
+  | 'chainLightning'
+  | 'thorns'
   | 'victory'
   | 'defeat';
 
@@ -721,6 +724,24 @@ class CyberSynthAudio {
       case 'bountyClaimed': {
         this.playTone('triangle', 659.25, 987.77, 0.12, 0.22 * g, 0, pan);
         this.playTone('sine', 987.77, 1567.98, 0.2, 0.24 * g, 0.07, pan);
+        break;
+      }
+      case 'augmentPick': {
+        this.playTone('triangle', 523.25, 783.99, 0.12, 0.22, 0);
+        this.playTone('sine', 783.99, 1046.5, 0.14, 0.2, 0.05);
+        this.playTone('sine', 1046.5, 1567.98, 0.22, 0.22, 0.11);
+        this.playNoise(0.14, 'highpass', 2400, 6200, 0.12, 0.04);
+        break;
+      }
+      case 'chainLightning': {
+        this.playNoise(0.11, 'bandpass', 3600 * jitter, 1100, 0.24 * g, 0, 3.0, pan);
+        this.playTone('sawtooth', 1680 * jitter, 420, 0.09, 0.15 * g, 0, pan);
+        this.playTone('square', 960 * jitter, 280, 0.08, 0.11 * g, 0.02, pan);
+        break;
+      }
+      case 'thorns': {
+        this.playTone('triangle', 320 * jitter, 640, 0.08, 0.16 * g, 0, pan);
+        this.playNoise(0.07, 'highpass', 1800, 4200, 0.14 * g, 0, 1.5, pan);
         break;
       }
       case 'kill': {

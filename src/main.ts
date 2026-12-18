@@ -6,6 +6,7 @@ import { GameRenderer } from './render/Renderer';
 import {
   DEFAULT_SETTINGS,
   SETTINGS_STORAGE_KEY,
+  type HordeAugmentId,
   type InputState,
   type MatchConfig,
   type SettingsState,
@@ -183,6 +184,9 @@ function dispatchSimulationEvents(
       case 'supplyPickup':
       case 'hyperSurge':
       case 'bountyClaimed':
+      case 'augmentPick':
+      case 'chainLightning':
+      case 'thorns':
         if (extSynth.playAt && typeof ev.x === 'number' && typeof ev.y === 'number') {
           extSynth.playAt(ev.type, ev.x, ev.y);
         } else {
@@ -485,15 +489,39 @@ async function bootstrap(): Promise<void> {
   };
   window.addEventListener('gxu:settings-changed', handleSettingsChanged);
 
-  // Quick-restart shortcut (R or Space on post-match screen)
-  const handleQuickRestart = (e: KeyboardEvent): void => {
-    if (!inMatch || !matchEnded || e.repeat || !activeConfig) return;
-    if (e.code === 'KeyR' || e.code === 'Space') {
+  // Quick-restart shortcut (R or Space on post-match screen) & Horde Augment Draft keys (1/2/3)
+  const handleMatchShortcuts = (e: KeyboardEvent): void => {
+    if (!inMatch || e.repeat) return;
+
+    if (matchEnded && activeConfig && (e.code === 'KeyR' || e.code === 'Space')) {
       e.preventDefault();
       void startMatch(activeConfig);
+      return;
+    }
+
+    if (!paused && !matchEnded && sim.state.horde?.augmentDraftActive) {
+      const choices = sim.state.horde.augmentChoices;
+      let idx = -1;
+      if (e.code === 'Digit1' || e.code === 'Numpad1') idx = 0;
+      else if (e.code === 'Digit2' || e.code === 'Numpad2') idx = 1;
+      else if (e.code === 'Digit3' || e.code === 'Numpad3') idx = 2;
+      if (idx >= 0 && idx < choices.length) {
+        e.preventDefault();
+        sim.selectHordeAugment(choices[idx]);
+      }
     }
   };
-  window.addEventListener('keydown', handleQuickRestart);
+  window.addEventListener('keydown', handleMatchShortcuts);
+
+  const handlePickAugmentEvent = (ev: Event): void => {
+    const custom = ev as CustomEvent<{ id?: HordeAugmentId } | HordeAugmentId | undefined>;
+    const detail = custom.detail;
+    const id = typeof detail === 'string' ? detail : detail?.id;
+    if (id && inMatch && !matchEnded) {
+      sim.selectHordeAugment(id);
+    }
+  };
+  window.addEventListener('gxu:pick-augment', handlePickAugmentEvent);
 
   const handleResize = (): void => {
     if (renderer.isReady) {

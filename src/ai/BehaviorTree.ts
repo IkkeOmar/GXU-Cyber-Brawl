@@ -1287,11 +1287,14 @@ export class BotBehaviorAgent {
     switch (bot.classId) {
       case 'brawler':
       case 'mech':
-      case 'assassin':
+      case 'assassin': {
+        const hordeReachMult =
+          this.currentMatch.config.mode === 'horde' && bot.classId === 'brawler' ? 1.18 : 1.0;
         minPreferredPx = 0;
-        maxPreferredPx = maxRangePx * 0.78;
+        maxPreferredPx = maxRangePx * 0.78 * hordeReachMult;
         strafeWeight = bot.classId === 'assassin' ? 0.3 : 0.2;
         break;
+      }
       case 'hunter':
         minPreferredPx = (targetIsMelee ? 6.2 : 5.2) * TILE_SIZE;
         maxPreferredPx = Math.min(classDef.rangeTiles, 9.5) * TILE_SIZE * 0.92;
@@ -1470,7 +1473,9 @@ export class BotBehaviorAgent {
       classDef.aimType === 'cleave' ||
       classDef.aimType === 'dash'
     ) {
-      effectiveRange = maxRangePx * 0.96;
+      const hordeReachMult =
+        this.currentMatch.config.mode === 'horde' && bot.classId === 'brawler' ? 1.18 : 1.0;
+      effectiveRange = maxRangePx * 0.96 * hordeReachMult;
     } else {
       effectiveRange = maxRangePx;
     }
@@ -2156,7 +2161,7 @@ export class BotBehaviorAgent {
         isCriticalZone = true;
       } else if (z.type === 'shock_mine' || z.type === 'gadget_mine') {
         weight = 0.88;
-      } else if (z.type === 'gadget_burn_field' || z.type === 'gadget_toxic_flask') {
+      } else if (z.type === 'gadget_burn_field' || z.type === 'gadget_toxic_flask' || z.type === 'cryo_napalm') {
         weight = 0.85;
         isCriticalZone = dist < z.radius * 0.7;
       } else if (z.type === 'whirlwind') {
@@ -2320,6 +2325,19 @@ export class BotBehaviorAgent {
         if (other.zombieArchetype === 'boss') score += 260;
         else if (other.zombieArchetype === 'spitter') score += 180;
         else if (other.zombieArchetype === 'runner' && dist < 4.5 * TILE_SIZE) score += 200;
+
+        // Hunter (Hyper-Pierce Rail) & Glitcher (Arc Cascade) gain bonus value targeting clustered zombies
+        if (bot.classId === 'hunter' || bot.classId === 'glitcher') {
+          let clusterCount = 0;
+          for (let j = 0; j < match.brawlers.length; j++) {
+            const z2 = match.brawlers[j];
+            if (!z2.alive || z2.team === bot.team || z2.id === other.id) continue;
+            if (Math.hypot(z2.x - other.x, z2.y - other.y) <= 3.0 * TILE_SIZE) {
+              clusterCount++;
+            }
+          }
+          score += Math.min(3, clusterCount) * 85;
+        }
       }
 
       // Role-authentic targeting: Assassins dive Sniper/Medic/Bomber; Tanks peel for wounded allies

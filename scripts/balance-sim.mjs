@@ -52,7 +52,9 @@ function parseArgs(argv) {
       opts.maps = next.split(',').map((s) => s.trim()).filter(Boolean);
       i++;
     } else if (arg === '--team-size' && next) {
-      opts.teamSize = Math.min(3, Math.max(1, Number.parseInt(next, 10) || 3));
+      opts.teamSize = next === 'mixed'
+        ? 'mixed'
+        : Math.min(3, Math.max(1, Number.parseInt(next, 10) || 3));
       i++;
     } else if (arg === '--difficulty' && next) {
       opts.difficulty = next;
@@ -281,6 +283,7 @@ async function runSingleMatch(mod, job) {
   return {
     mode: job.mode,
     mapId: job.mapId,
+    teamSize: job.teamSize,
     difficulty: job.difficulty,
     winner: sim.state.winner ?? 'draw',
     endReason: sim.state.endReason || (ticks >= (job.mode === 'horde' ? 24000 : 18000) ? 'tick_cap' : 'unknown'),
@@ -292,6 +295,7 @@ async function runSingleMatch(mod, job) {
     timedOut: ticks >= (job.mode === 'horde' ? 24000 : 18000) && sim.state.phase !== 'gameover',
     hordeWave: sim.state.horde?.wave ?? 0,
     hordeScore: sim.state.horde?.score ?? 0,
+    sectorProgress: sim.state.horde?.sectorProgress ?? 0,
     brawlers,
     nanErrors,
     stuckEvents,
@@ -360,6 +364,7 @@ if (!isMainThread) {
 
     const difficulties =
       opts.difficulty === 'mixed' ? ['easy', 'normal', 'hard'] : [opts.difficulty];
+    const teamSizes = opts.teamSize === 'mixed' ? [1, 2, 3] : [opts.teamSize];
     const comps = opts.comp === 'mixed' ? ['random', 'balanced'] : [opts.comp];
 
     const jobs = [];
@@ -373,7 +378,7 @@ if (!isMainThread) {
       jobs.push({
         playerClassId: combo.classId,
         playerGadgetId: combo.gadgetId,
-        teamSize: opts.teamSize,
+        teamSize: teamSizes[Math.floor(i / difficulties.length) % teamSizes.length],
         mapId,
         mode,
         difficulty: difficulties[i % difficulties.length],
@@ -550,7 +555,7 @@ if (!isMainThread) {
       `\n=== GXU CYBER-BRAWL BALANCE SIM (${results.length} matches in ${elapsedSec}s, ${numWorkers} workers) ===`
     );
     console.log(
-      `TeamSize: ${opts.teamSize}v${opts.teamSize} | Modes: ${opts.modes.join(',')} | Maps: ${opts.maps.join(',')} | Diff: ${opts.difficulty} | Comp: ${opts.comp}`
+      `TeamSize: ${opts.teamSize === 'mixed' ? 'mixed(1..3)' : `${opts.teamSize}v${opts.teamSize}`} | Modes: ${opts.modes.join(',')} | Maps: ${opts.maps.join(',')} | Diff: ${opts.difficulty} | Comp: ${opts.comp}`
     );
     const avgSimMsPerTick = totalTicks > 0 ? (totalSimMs / totalTicks).toFixed(4) : '0';
     const avgAiMsPerTick = totalTicks > 0 ? (totalAiMs / totalTicks).toFixed(4) : '0';
@@ -605,9 +610,28 @@ if (!isMainThread) {
         const avgWave = (
           hordeRows.reduce((s, r) => s + r.hordeWave, 0) / Math.max(1, hordeRows.length)
         ).toFixed(2);
+        const avgSec = (
+          hordeRows.reduce((s, r) => s + (r.sectorProgress ?? 0), 0) / Math.max(1, hordeRows.length)
+        ).toFixed(0);
         console.log(
-          `Mode ${ms.mode.padEnd(10)}: n=${ms.matches} | Clear=${ms.blueWins} Wipe=${ms.redWins} Cap=${ms.draws} | AvgWave=${avgWave}/5 | AvgDur=${avgDur}s`
+          `Mode ${ms.mode.padEnd(10)}: n=${ms.matches} | Clear=${ms.blueWins} Wipe=${ms.redWins} Cap=${ms.draws} | AvgWave=${avgWave}/5 | AvgSector=${avgSec}% | AvgDur=${avgDur}s`
         );
+        for (const d of ['easy', 'normal', 'hard']) {
+          const sub = hordeRows.filter((r) => r.difficulty === d);
+          if (sub.length === 0) continue;
+          const cl = sub.filter((r) => r.winner === 'blue').length;
+          console.log(
+            `  Horde diff=${d.padEnd(6)}: n=${sub.length} | Clear=${cl}/${sub.length} (${((cl / sub.length) * 100).toFixed(1)}%)`
+          );
+        }
+        for (const ts of [1, 2, 3]) {
+          const sub = hordeRows.filter((r) => r.teamSize === ts);
+          if (sub.length === 0) continue;
+          const cl = sub.filter((r) => r.winner === 'blue').length;
+          console.log(
+            `  Horde size=${ts}v${ts}   : n=${sub.length} | Clear=${cl}/${sub.length} (${((cl / sub.length) * 100).toFixed(1)}%)`
+          );
+        }
       } else {
         console.log(
           `Mode ${ms.mode.padEnd(10)}: n=${ms.matches} | Blue=${ms.blueWins} Red=${ms.redWins} Draw=${ms.draws} | AvgDur=${avgDur}s`

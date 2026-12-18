@@ -111,6 +111,28 @@ export interface ClassStatRatings {
   range: number; // 1..5
 }
 
+export interface HordeClassPerkDef {
+  title: string;
+  summary: string;
+  colorHex: string;
+}
+
+export type HordeAugmentId =
+  | 'overclock'
+  | 'aegis'
+  | 'vampiric'
+  | 'rapid'
+  | 'kinetics'
+  | 'capacitor';
+
+export interface HordeAugmentDef {
+  id: HordeAugmentId;
+  name: string;
+  desc: string;
+  colorHex: string;
+  tag: string;
+}
+
 export interface ClassDef {
   id: ClassId;
   name: string;
@@ -130,6 +152,7 @@ export interface ClassDef {
   autoDesc: string;
   superTitle: string;
   superDesc: string;
+  hordePerk: HordeClassPerkDef;
   stats: ClassStatRatings;
   /** Optional class-specific combat tuning constants */
   projectileSpeed?: number;
@@ -211,6 +234,8 @@ export interface BrawlerState {
   isZombie: boolean;
   /** Archetype for Cyber-Zombies in 'horde' mode, or null for normal brawlers. */
   zombieArchetype: ZombieArchetype | null;
+  /** Stacked PvE Cyber-Augments acquired during a 'horde' run (empty in PvP). */
+  hordeAugments: HordeAugmentId[];
   jesterCycle: 0 | 1 | 2;
   jesterMode: JesterMode;
   jesterBoxState: JesterBoxState;
@@ -326,6 +351,7 @@ export type ZoneType =
   | 'cluster_telegraph'
   | 'cyber_box'
   | 'boss_slam_telegraph'
+  | 'cryo_napalm'
   | 'gadget_burn_field'
   | 'gadget_mine'
   | 'gadget_toxic_flask'
@@ -538,6 +564,12 @@ export interface HordeState {
   bossEnraged: boolean;
   score: number;
   supplyDrops: SupplyDropState[];
+  stageTitle: string;
+  sectorProgress: number;
+  augmentDraftActive: boolean;
+  augmentChoices: HordeAugmentId[];
+  augmentTimer: number;
+  selectedAugments: HordeAugmentId[];
 }
 
 export interface BrawlerMatchStats {
@@ -693,10 +725,15 @@ export interface SimulationEvent {
     | 'supplyPickup'
     | 'hyperSurge'
     | 'bountyClaimed'
+    | 'augmentPick'
+    | 'chainLightning'
+    | 'thorns'
     | 'victory'
     | 'defeat';
   x?: number;
   y?: number;
+  targetX?: number;
+  targetY?: number;
   classId?: ClassId;
   team?: TeamId;
   value?: number;
@@ -710,6 +747,7 @@ export interface ISimulationEngine {
   step(dt: number, playerInput: InputState): SimulationEvent[];
   getSnapshot(): SimulationSnapshot;
   resetToLobby(): void;
+  selectHordeAugment?(id: HordeAugmentId): boolean;
 }
 
 export interface MapThemeColors {

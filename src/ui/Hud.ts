@@ -1,5 +1,5 @@
 import { synth } from '../audio/synth';
-import { CLASSES } from '../data/classes';
+import { CLASSES, HORDE_AUGMENTS } from '../data/classes';
 import { GADGETS } from '../data/gadgets';
 import type { AbilityPadElements } from '../input/InputManager';
 import type {
@@ -7,6 +7,7 @@ import type {
   BrawlerState,
   ClassId,
   GadgetId,
+  HordeAugmentId,
   KillFeedEntry,
   SettingsState,
   SimulationSnapshot,
@@ -16,6 +17,8 @@ import { TacticalMinimap } from './Minimap';
 import { SettingsModal } from './SettingsModal';
 import { hideTooltip, initCyberTooltips } from './tooltip';
 import {
+  getHordeMasterySummary,
+  getLastMatchDifficulty,
   loadCareerStats,
   loadSettings,
   onGamepadStateChange,
@@ -114,10 +117,18 @@ export class Hud {
   private hordeWaveEl!: HTMLSpanElement;
   private hordeRemainingEl!: HTMLSpanElement;
   private hordeIntermissionEl!: HTMLSpanElement;
+  private hordeSectorWrapEl!: HTMLDivElement;
+  private hordeStageTitleEl!: HTMLDivElement;
+  private hordeSectorFillEl!: HTMLDivElement;
+  private hordeSectorPctEl!: HTMLSpanElement;
+  private hordeAugmentsRowEl!: HTMLDivElement;
   private bossHpWrapEl!: HTMLDivElement;
   private bossNameEl!: HTMLSpanElement;
   private bossHpValEl!: HTMLSpanElement;
   private bossHpFillEl!: HTMLDivElement;
+  private augmentDraftOverlayEl!: HTMLDivElement;
+  private augmentDraftTimerEl!: HTMLSpanElement;
+  private augmentDraftGridEl!: HTMLDivElement;
   private calloutBannerEl!: HTMLDivElement;
   private countdownEl!: HTMLDivElement;
   private muteChipBtn!: HTMLButtonElement;
@@ -145,6 +156,7 @@ export class Hud {
   private matchEndOverlayEl!: HTMLDivElement;
   private matchEndResultEl!: HTMLHeadingElement;
   private matchEndReasonEl!: HTMLParagraphElement;
+  private masteryUnlockBannerEl!: HTMLDivElement;
   private mvpSpotlightEl!: HTMLDivElement;
   private matchEndTableBodyEl!: HTMLTableSectionElement;
   private careerSummaryEl!: HTMLDivElement;
@@ -159,6 +171,10 @@ export class Hud {
   private lastBannerKey = '';
   private lastControlKey = '';
   private lastHordeKey = '';
+  private lastSectorKey = '';
+  private lastAugmentsKey = '';
+  private lastDraftChoicesKey = '';
+  private lastDraftTimerText = '';
   private lastBossKey = '';
   private lastCountdownText = '';
   private lastKillFeedKey = '';
@@ -220,7 +236,12 @@ export class Hud {
 
     this.handlePostMatchKeyDown = (e: KeyboardEvent): void => {
       if (!this.gameOverRendered || this.root.classList.contains('hidden')) return;
-      if (this.settingsModal.isOpen()) return;
+      if (this.settingsModal.isOpen()) {
+        if (e.code === 'KeyR' || e.code === 'Space') {
+          e.stopImmediatePropagation();
+        }
+        return;
+      }
       if (e.code === 'KeyR' || e.code === 'Space') {
         e.preventDefault();
         synth.unlock();
@@ -242,6 +263,8 @@ export class Hud {
     this.gameOverRendered = false;
     this.matchEndOverlayEl.classList.add('hidden');
     this.pauseOverlayEl.classList.add('hidden');
+    this.augmentDraftOverlayEl.classList.add('hidden');
+    this.lastDraftChoicesKey = '';
     this.settingsModal.close();
     this.minimap.reset();
     this.minimap.setEnabled(loadSettings().showMinimap);
@@ -255,6 +278,7 @@ export class Hud {
     this.root.classList.add('hidden');
     this.matchEndOverlayEl.classList.add('hidden');
     this.pauseOverlayEl.classList.add('hidden');
+    this.augmentDraftOverlayEl.classList.add('hidden');
     this.gameOverRendered = false;
   }
 
@@ -562,11 +586,104 @@ export class Hud {
         this.lastHordeKey = 'hidden';
         this.hordeBarEl.classList.add('hidden');
       }
+      if (this.lastSectorKey !== 'hidden') {
+        this.lastSectorKey = 'hidden';
+        this.hordeSectorWrapEl.classList.add('hidden');
+      }
+      if (this.lastAugmentsKey !== 'hidden') {
+        this.lastAugmentsKey = 'hidden';
+        this.hordeAugmentsRowEl.classList.add('hidden');
+      }
+      if (this.lastDraftChoicesKey !== 'hidden') {
+        this.lastDraftChoicesKey = 'hidden';
+        this.augmentDraftOverlayEl.classList.add('hidden');
+      }
       if (this.lastBossKey !== 'hidden') {
         this.lastBossKey = 'hidden';
         this.bossHpWrapEl.classList.add('hidden');
       }
       return;
+    }
+
+    const sectorPct = Math.max(0, Math.min(100, Math.round(h.sectorProgress)));
+    const sectorKey = `${h.stageTitle}|${sectorPct}`;
+    if (sectorKey !== this.lastSectorKey) {
+      this.lastSectorKey = sectorKey;
+      this.hordeSectorWrapEl.classList.remove('hidden');
+      this.hordeStageTitleEl.textContent = h.stageTitle;
+      this.hordeSectorFillEl.style.width = `${sectorPct}%`;
+      this.hordeSectorPctEl.textContent = `${sectorPct}%`;
+    }
+
+    const augs = snapshot.player?.hordeAugments ?? h.selectedAugments ?? [];
+    const augKey = augs.join(',');
+    if (augKey !== this.lastAugmentsKey) {
+      this.lastAugmentsKey = augKey;
+      if (augs.length === 0) {
+        this.hordeAugmentsRowEl.classList.add('hidden');
+        this.hordeAugmentsRowEl.innerHTML = '';
+      } else {
+        this.hordeAugmentsRowEl.classList.remove('hidden');
+        this.hordeAugmentsRowEl.innerHTML = '';
+        for (let i = 0; i < augs.length; i++) {
+          const id = augs[i] as HordeAugmentId;
+          const def = HORDE_AUGMENTS[id];
+          if (!def) continue;
+          const chip = document.createElement('span');
+          chip.className = 'horde-aug-chip';
+          chip.style.setProperty('--aug-color', def.colorHex);
+          chip.textContent = def.name;
+          this.hordeAugmentsRowEl.appendChild(chip);
+        }
+      }
+    }
+
+    const showDraft =
+      snapshot.phase === 'playing' &&
+      h.augmentDraftActive &&
+      h.augmentChoices.length > 0;
+    if (!showDraft) {
+      if (this.lastDraftChoicesKey !== 'hidden') {
+        this.lastDraftChoicesKey = 'hidden';
+        this.augmentDraftOverlayEl.classList.add('hidden');
+      }
+    } else {
+      const choicesKey = h.augmentChoices.join('|');
+      if (choicesKey !== this.lastDraftChoicesKey) {
+        this.lastDraftChoicesKey = choicesKey;
+        this.augmentDraftOverlayEl.classList.remove('hidden');
+        this.augmentDraftGridEl.innerHTML = '';
+        h.augmentChoices.forEach((augId, idx) => {
+          const def = HORDE_AUGMENTS[augId];
+          if (!def) return;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'augment-choice-btn';
+          btn.style.setProperty('--aug-color', def.colorHex);
+          btn.setAttribute('data-hud-interactive', 'true');
+          btn.innerHTML = `
+            <div class="augment-choice-top">
+              <span class="augment-choice-tag">${def.tag}</span>
+              <span class="augment-choice-key">[${idx + 1}]</span>
+            </div>
+            <div class="augment-choice-name">${def.name}</div>
+            <div class="augment-choice-desc">${def.desc}</div>
+          `;
+          btn.addEventListener('click', () => {
+            synth.unlock();
+            synth.play('augmentPick');
+            window.dispatchEvent(
+              new CustomEvent('gxu:pick-augment', { detail: { id: augId } })
+            );
+          });
+          this.augmentDraftGridEl.appendChild(btn);
+        });
+      }
+      const timerTxt = `${Math.max(0, h.augmentTimer).toFixed(1)}s`;
+      if (timerTxt !== this.lastDraftTimerText) {
+        this.lastDraftTimerText = timerTxt;
+        this.augmentDraftTimerEl.textContent = timerTxt;
+      }
     }
 
     const interText =
@@ -1021,9 +1138,15 @@ export class Hud {
       this.matchEndTableBodyEl.appendChild(tr);
     }
 
-    // Record persistent career stats
+    // Record persistent career stats & PvE Mastery unlock
     const pStats = statsList.find((s) => s.isPlayer);
     const playerState = snapshot.player;
+    const prevCareer = loadCareerStats();
+    const prevMastery = getHordeMasterySummary(prevCareer);
+    const difficulty = getLastMatchDifficulty();
+    const hordeCleared = snapshot.mode === 'horde' && outcome === 'win';
+    const prevClassRec = pStats ? prevCareer.hordeClears[pStats.classId] : undefined;
+
     const career = pStats
       ? recordCareerMatch({
           outcome,
@@ -1037,8 +1160,33 @@ export class Hud {
           bestStreak: playerState?.killStreak ?? 0,
           hordeWave: snapshot.mode === 'horde' ? snapshot.horde?.wave : undefined,
           hordeScore: snapshot.mode === 'horde' ? snapshot.horde?.score : undefined,
+          hordeCleared,
+          difficulty,
         })
-      : loadCareerStats();
+      : prevCareer;
+
+    const nextMastery = getHordeMasterySummary(career);
+    if (hordeCleared && pStats) {
+      const rankUp = nextMastery.tier !== prevMastery.tier;
+      const newlyCleared = !prevClassRec?.cleared;
+      const newlyHard = difficulty === 'hard' && !prevClassRec?.hardCleared;
+      const classLabel = CLASSES[pStats.classId].name;
+      const headline = rankUp
+        ? `★ RANK UP: ${nextMastery.tier}!`
+        : newlyHard
+          ? `★ HARD MASTERY UNLOCKED: ${classLabel.toUpperCase()}`
+          : newlyCleared
+            ? `✓ CLASS CLEARED: ${classLabel.toUpperCase()}`
+            : `✓ HORDE SECTOR STABILIZED`;
+      this.masteryUnlockBannerEl.innerHTML = `
+        <span class="mastery-unlock-banner__title">${headline}</span>
+        <span class="mastery-unlock-banner__sub">${nextMastery.clearedCount}/${nextMastery.totalClasses} Classes • ${nextMastery.tier}</span>
+      `;
+      this.masteryUnlockBannerEl.classList.remove('hidden');
+    } else {
+      this.masteryUnlockBannerEl.classList.add('hidden');
+      this.masteryUnlockBannerEl.innerHTML = '';
+    }
 
     const winPct =
       career.matchesPlayed > 0
@@ -1134,6 +1282,25 @@ export class Hud {
       this.hordeIntermissionEl
     );
 
+    this.hordeSectorWrapEl = document.createElement('div');
+    this.hordeSectorWrapEl.className = 'horde-sector-wrap hidden';
+    this.hordeStageTitleEl = document.createElement('div');
+    this.hordeStageTitleEl.className = 'horde-stage-title';
+    const sectorRow = document.createElement('div');
+    sectorRow.className = 'horde-sector-row';
+    const sectorTrack = document.createElement('div');
+    sectorTrack.className = 'horde-sector-track';
+    this.hordeSectorFillEl = document.createElement('div');
+    this.hordeSectorFillEl.className = 'horde-sector-fill';
+    sectorTrack.appendChild(this.hordeSectorFillEl);
+    this.hordeSectorPctEl = document.createElement('span');
+    this.hordeSectorPctEl.className = 'horde-sector-pct';
+    sectorRow.append(sectorTrack, this.hordeSectorPctEl);
+    this.hordeSectorWrapEl.append(this.hordeStageTitleEl, sectorRow);
+
+    this.hordeAugmentsRowEl = document.createElement('div');
+    this.hordeAugmentsRowEl.className = 'horde-augments-row hidden';
+
     this.bossHpWrapEl = document.createElement('div');
     this.bossHpWrapEl.className = 'boss-hp-wrap hidden';
     const bossHead = document.createElement('div');
@@ -1155,10 +1322,39 @@ export class Hud {
       pill,
       this.modeTagEl,
       this.controlBarEl,
+      this.hordeSectorWrapEl,
       this.hordeBarEl,
+      this.hordeAugmentsRowEl,
       this.bossHpWrapEl,
       this.winBannerEl
     );
+
+    // ================= CYBER-AUGMENT DRAFT OVERLAY =================
+    this.augmentDraftOverlayEl = document.createElement('div');
+    this.augmentDraftOverlayEl.className = 'augment-draft-overlay hidden';
+    this.augmentDraftOverlayEl.setAttribute('data-hud-interactive', 'true');
+
+    const draftCard = document.createElement('div');
+    draftCard.className = 'augment-draft-card';
+
+    const draftHead = document.createElement('div');
+    draftHead.className = 'augment-draft-head';
+    const draftTitle = document.createElement('div');
+    draftTitle.className = 'augment-draft-title';
+    draftTitle.textContent = '⚡ CYBER-AUGMENT DRAFT';
+    this.augmentDraftTimerEl = document.createElement('span');
+    this.augmentDraftTimerEl.className = 'augment-draft-timer';
+    draftHead.append(draftTitle, this.augmentDraftTimerEl);
+
+    this.augmentDraftGridEl = document.createElement('div');
+    this.augmentDraftGridEl.className = 'augment-draft-grid';
+
+    const draftSub = document.createElement('div');
+    draftSub.className = 'augment-draft-sub';
+    draftSub.textContent = 'Pick 1 of 3 tactical Cyber-Augments (Press 1, 2, 3 or Click/Tap)';
+
+    draftCard.append(draftHead, this.augmentDraftGridEl, draftSub);
+    this.augmentDraftOverlayEl.appendChild(draftCard);
 
     // ================= CALLOUT BANNER =================
     this.calloutBannerEl = document.createElement('div');
@@ -1422,6 +1618,9 @@ export class Hud {
     this.matchEndReasonEl.className = 'match-end-reason';
     endHeader.append(this.matchEndResultEl, this.matchEndReasonEl);
 
+    this.masteryUnlockBannerEl = document.createElement('div');
+    this.masteryUnlockBannerEl.className = 'mastery-unlock-banner hidden';
+
     this.mvpSpotlightEl = document.createElement('div');
     this.mvpSpotlightEl.className = 'mvp-spotlight';
 
@@ -1478,6 +1677,7 @@ export class Hud {
     shortcutHint.innerHTML = 'Press <b>R</b> or <b>SPACE</b> to Play Again';
     card.append(
       endHeader,
+      this.masteryUnlockBannerEl,
       this.mvpSpotlightEl,
       tableWrap,
       this.careerSummaryEl,
@@ -1492,6 +1692,7 @@ export class Hud {
       topRight,
       this.countdownEl,
       cluster,
+      this.augmentDraftOverlayEl,
       this.pauseOverlayEl,
       this.matchEndOverlayEl
     );

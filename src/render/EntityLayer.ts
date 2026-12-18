@@ -1,5 +1,5 @@
 import { Container, Graphics, Sprite, Text, Texture } from 'pixi.js';
-import { CLASSES } from '../data/classes';
+import { CLASSES, HORDE_AUGMENTS } from '../data/classes';
 import { GADGETS } from '../data/gadgets';
 import { TILE_SIZE, WORLD_HEIGHT } from '../data/maps';
 import type {
@@ -1394,6 +1394,21 @@ export class EntityLayer {
     if (b.gadgetId === 'hunter_mines' && b.gadget.charges > 0) {
       for (let k = 0; k < b.gadget.charges; k++) {
         g.circle(-10 + k * 10, cy - 42, 3.4).fill({ color: 0xfb923c, alpha: 0.9 * alpha });
+      }
+    }
+
+    // Orbital Horde Cyber-Augment pips (1–4 subtle glowing nodes orbiting the hero)
+    if (b.hordeAugments && b.hordeAugments.length > 0) {
+      const pipCount = Math.min(4, b.hordeAugments.length);
+      const orbitR = 32 * scaleMult;
+      for (let k = 0; k < pipCount; k++) {
+        const augDef = HORDE_AUGMENTS[b.hordeAugments[k]];
+        const pipColor = augDef ? parseHex(augDef.colorHex) : 0x22e6ff;
+        const a = elapsed * 2.1 + (k * Math.PI * 2) / pipCount + hoverPhase;
+        const px = Math.cos(a) * orbitR;
+        const py = cy + Math.sin(a) * 11;
+        g.circle(px, py, 4.8).fill({ color: pipColor, alpha: 0.42 * alpha });
+        g.circle(px, py, 2.5).fill({ color: 0xffffff, alpha: 0.92 * alpha });
       }
     }
 

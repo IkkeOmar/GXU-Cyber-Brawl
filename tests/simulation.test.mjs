@@ -594,3 +594,290 @@ describe('Invariants: 1000-tick Zero-NaN & Match Reset Memory Cleanup', () => {
     }
   });
 });
+
+describe('Sprint 2: PvE Cyber-Mods, Augment Draft, Sector Progress & Foundry Regression', () => {
+  it('all 8 classes have hordePerk metadata and PvE Cyber-Mods stay isolated from PvP', () => {
+    for (const classId of mod.CLASS_ORDER) {
+      const def = mod.CLASSES[classId];
+      assert.ok(def.hordePerk && def.hordePerk.title && def.hordePerk.summary, `${classId} must define hordePerk`);
+    }
+
+    // PvP isolation check: hordeAugments must be empty and hazard bombs must NOT spawn cryo_napalm
+    const pvpSim = startActiveMatch({ mode: 'core_grab', playerClassId: 'hazard', playerGadgetId: 'hazard_concussion' });
+    const pvpPlayer = pvpSim.state.brawlers.find((b) => b.isPlayer);
+    const pvpEnemy = pvpSim.state.brawlers.find((b) => b.team === 'red');
+    assert.deepEqual(pvpPlayer.hordeAugments, []);
+    const angle = placeCombatPair(pvpSim, pvpPlayer, pvpEnemy, 120);
+    pvpSim.step(
+      mod.FIXED_DT,
+      neutralInput({
+        aimAngle: angle,
+        aimX: Math.cos(angle) * 120,
+        aimY: Math.sin(angle) * 120,
+        isAiming: true,
+        attackPressed: true,
+        attackJustPressed: true,
+      })
+    );
+    for (let t = 0; t < 60; t++) {
+      pvpSim.step(mod.FIXED_DT, neutralInput({ aimAngle: angle }));
+    }
+    assert.equal(
+      pvpSim.state.zones.some((z) => z.type === 'cryo_napalm'),
+      false,
+      'cryo_napalm must NOT spawn in PvP core_grab mode'
+    );
+  });
+
+  it('exercises all 8 Horde PvE Cyber-Mods cleanly', () => {
+    // 1. Brawler Siphon Fists (14% melee lifesteal vs zombie)
+    {
+      const sim = startActiveMatch({ mode: 'horde', playerClassId: 'brawler', playerGadgetId: 'brawler_grapple', teamSize: 1 });
+      const player = sim.state.brawlers.find((b) => b.isPlayer);
+      const zombie = sim.state.brawlers.find((b) => b.isZombie);
+      zombie.spawnProtectTimer = 0;
+      player.hp = Math.round(player.maxHp * 0.5);
+      const hpBefore = player.hp;
+      sim.applyDamage(zombie, 1000, player, false);
+      assert.ok(player.hp > hpBefore, 'Brawler Siphon Fists must heal on melee hit in horde');
+    }
+
+    // 2. Mech Bastion Protocol (25% thorns reflection vs zombie)
+    {
+      const sim = startActiveMatch({ mode: 'horde', playerClassId: 'mech', playerGadgetId: 'mech_bulwark', teamSize: 1 });
+      const player = sim.state.brawlers.find((b) => b.isPlayer);
+      const zombie = sim.state.brawlers.find((b) => b.isZombie);
+      zombie.spawnProtectTimer = 0;
+      placeCombatPair(sim, player, zombie, 64);
+      const zHpBefore = zombie.hp;
+      const evs = [];
+      sim.applyDamage(player, 400, zombie, false);
+      // Step 1 tick to observe state & thorns damage
+      assert.ok(zombie.hp < zHpBefore, 'Mech Bastion Protocol must reflect thorns damage to zombie');
+      assert.equal(evs.length, 0);
+    }
+
+    // 3. Medic Nanite Uplink (halves ally revive timer + splash heal)
+    {
+      const sim = startActiveMatch({ mode: 'horde', playerClassId: 'medic', playerGadgetId: 'medic_globalheal', teamSize: 3 });
+      const player = sim.state.brawlers.find((b) => b.isPlayer);
+      const allies = sim.state.brawlers.filter((b) => b.team === 'blue' && !b.isPlayer);
+      assert.equal(allies.length, 2);
+      const [ally1, ally2] = allies;
+      const zombie = sim.state.brawlers.find((b) => b.isZombie);
+      zombie.spawnProtectTimer = 0;
+      // Down ally1 -> ticks down at 2x speed (~3.5s) while Medic alive
+      sim.applyDamage(ally1, 99999, zombie, false);
+      assert.equal(ally1.alive, false);
+      for (let t = 0; t < 220; t++) {
+        sim.step(mod.FIXED_DT, neutralInput());
+        if (ally1.alive) break;
+      }
+      assert.equal(ally1.alive, true, `Medic Nanite Uplink must revive ally within ~3.5s while Medic is alive`);
+      // Test splash heal on ally2
+      ally1.alive = true;
+      ally1.hp = Math.round(ally1.maxHp * 0.4);
+      ally2.hp = Math.round(ally2.maxHp * 0.4);
+      const a2Before = ally2.hp;
+      const ang = placeCombatPair(sim, player, ally1, 96);
+      ally2.x = ally1.x + 48;
+      ally2.y = ally1.y;
+      sim.step(
+        mod.FIXED_DT,
+        neutralInput({ aimAngle: ang, aimX: Math.cos(ang) * 96, aimY: Math.sin(ang) * 96, isAiming: true, attackPressed: true, attackJustPressed: true })
+      );
+      for (let t = 0; t < 25; t++) sim.step(mod.FIXED_DT, neutralInput({ aimAngle: ang }));
+      assert.ok(ally2.hp > a2Before, 'Medic Nanite Uplink must splash heal nearby wounded ally');
+    }
+
+    // 4. Assassin Phantom Reset (kill refunds ammo, cuts flash CD, grants speed)
+    {
+      const sim = startActiveMatch({ mode: 'horde', playerClassId: 'assassin', playerGadgetId: 'assassin_dashfrenzy', teamSize: 1 });
+      const player = sim.state.brawlers.find((b) => b.isPlayer);
+      const zombie = sim.state.brawlers.find((b) => b.isZombie);
+      zombie.spawnProtectTimer = 0;
+      player.ammo = 1;
+      player.flashCooldown = 8;
+      player.speedBuffTimer = 0;
+      sim.applyDamage(zombie, 99999, player, false);
+      assert.ok(player.ammo > 1, 'Assassin Phantom Reset must refund ammo on zombie kill');
+      assert.ok(player.flashCooldown < 8, 'Assassin Phantom Reset must reduce flashCooldown on zombie kill');
+      assert.ok(player.speedBuffTimer > 0, 'Assassin Phantom Reset must grant speedBuffTimer on zombie kill');
+    }
+
+    // 5. Hunter Hyper-Pierce Rail (pierces zombies in a line)
+    {
+      const sim = startActiveMatch({ mode: 'horde', playerClassId: 'hunter', playerGadgetId: 'hunter_spotter', teamSize: 1 });
+      const player = sim.state.brawlers.find((b) => b.isPlayer);
+      const zombies = sim.state.brawlers.filter((b) => b.isZombie);
+      assert.ok(zombies.length >= 2);
+      const [z1, z2] = zombies;
+      z1.spawnProtectTimer = 0;
+      z2.spawnProtectTimer = 0;
+      const ang = placeCombatPair(sim, player, z1, 96);
+      z2.x = z1.x + Math.cos(ang) * 48;
+      z2.y = z1.y + Math.sin(ang) * 48;
+      const z1Hp = z1.hp;
+      const z2Hp = z2.hp;
+      sim.step(
+        mod.FIXED_DT,
+        neutralInput({ aimAngle: ang, aimX: Math.cos(ang) * 144, aimY: Math.sin(ang) * 144, isAiming: true, attackPressed: true, attackJustPressed: true })
+      );
+      for (let t = 0; t < 20; t++) sim.step(mod.FIXED_DT, neutralInput({ aimAngle: ang }));
+      assert.ok(z1.hp < z1Hp && z2.hp < z2Hp, 'Hunter Hyper-Pierce Rail must pierce through multiple zombies');
+    }
+
+    // 6. Hazard Cryo-Napalm Mix (spawns cryo_napalm zone on bomb impact)
+    {
+      const sim = startActiveMatch({ mode: 'horde', playerClassId: 'hazard', playerGadgetId: 'hazard_burnmode', teamSize: 1 });
+      const player = sim.state.brawlers.find((b) => b.isPlayer);
+      const zombie = sim.state.brawlers.find((b) => b.isZombie);
+      const ang = placeCombatPair(sim, player, zombie, 120);
+      sim.step(
+        mod.FIXED_DT,
+        neutralInput({ aimAngle: ang, aimX: Math.cos(ang) * 120, aimY: Math.sin(ang) * 120, isAiming: true, attackPressed: true, attackJustPressed: true })
+      );
+      for (let t = 0; t < 60; t++) sim.step(mod.FIXED_DT, neutralInput({ aimAngle: ang }));
+      assert.ok(sim.state.zones.some((z) => z.type === 'cryo_napalm'), 'Hazard bomb must leave cryo_napalm tar zone in horde');
+    }
+
+    // 7. Jester Jackpot Rig (+25% crit / 2x drop chance without NaNs)
+    {
+      const sim = startActiveMatch({ mode: 'horde', playerClassId: 'jester', playerGadgetId: 'jester_twinchaos', teamSize: 1 });
+      const player = sim.state.brawlers.find((b) => b.isPlayer);
+      const zombie = sim.state.brawlers.find((b) => b.isZombie);
+      zombie.spawnProtectTimer = 0;
+      for (let i = 0; i < 8 && zombie.alive; i++) {
+        sim.applyDamage(zombie, 120, player, false);
+      }
+      assertAllFinite(sim, 'jester_jackpot_rig');
+    }
+
+    // 8. Glitcher Arc Cascade (emits chainLightning and damages nearby zombie)
+    {
+      const sim = startActiveMatch({ mode: 'horde', playerClassId: 'glitcher', playerGadgetId: 'glitcher_systemcrash', teamSize: 1 });
+      const player = sim.state.brawlers.find((b) => b.isPlayer);
+      const zombies = sim.state.brawlers.filter((b) => b.isZombie);
+      const [z1, z2] = zombies;
+      z1.spawnProtectTimer = 0;
+      z2.spawnProtectTimer = 0;
+      z2.x = z1.x + 60;
+      z2.y = z1.y;
+      sim.step(mod.FIXED_DT, neutralInput());
+      const z2Before = z2.hp;
+      sim.applyDamage(z1, 500, player, false);
+      assert.ok(z2.hp < z2Before, 'Glitcher Arc Cascade must chain damage to adjacent zombie');
+    }
+  });
+
+  it('Between-Wave Augment Draft opens 3 choices, stacks selected augments, and sectorProgress reaches 100%', () => {
+    const sim = startActiveMatch({ mode: 'horde', teamSize: 2, mapId: 'cavern' });
+    const player = sim.state.brawlers.find((b) => b.isPlayer);
+    assert.ok(sim.state.horde);
+    assert.equal(sim.state.horde.sectorProgress, 0);
+
+    const clearCurrentWave = () => {
+      for (let safety = 0; safety < 250; safety++) {
+        const aliveZ = sim.state.brawlers.filter((b) => b.team === 'red' && b.alive);
+        if (aliveZ.length === 0 && sim.state.horde.zombiesRemaining === 0) break;
+        for (const z of aliveZ) {
+          z.spawnProtectTimer = 0;
+          sim.applyDamage(z, 99999, player, false);
+        }
+        sim.step(mod.FIXED_DT, neutralInput());
+      }
+    };
+
+    // Clear Wave 1 -> Augment Draft opens
+    clearCurrentWave();
+    assert.equal(sim.state.horde.augmentDraftActive, true, 'Wave 1 clear with human player must open augment draft');
+    assert.equal(sim.state.horde.augmentChoices.length, 3, 'Augment draft must offer 3 choices');
+    assert.ok(sim.state.horde.sectorProgress >= 20, `sectorProgress should advance after wave 1, got ${sim.state.horde.sectorProgress}`);
+
+    const pick1 = sim.state.horde.augmentChoices[0];
+    assert.equal(sim.selectHordeAugment(pick1), true);
+    assert.equal(sim.state.horde.augmentDraftActive, false);
+    assert.equal(sim.selectHordeAugment(pick1), false, 'Second pick while draft closed must return false');
+    assert.deepEqual(player.hordeAugments, [pick1]);
+    assert.deepEqual(sim.state.horde.selectedAugments, [pick1]);
+
+    // Wait intermission -> Wave 2, clear Wave 2 -> pick 2nd augment (stacking)
+    for (let t = 0; t < 260; t++) {
+      sim.step(mod.FIXED_DT, neutralInput());
+      if (sim.state.horde.wave === 2) break;
+    }
+    assert.equal(sim.state.horde.wave, 2);
+    clearCurrentWave();
+    assert.equal(sim.state.horde.augmentDraftActive, true);
+    const pick2 = sim.state.horde.augmentChoices[0];
+    assert.equal(sim.selectHordeAugment(pick2), true);
+    assert.equal(player.hordeAugments.length, 2, 'Selected augments must stack across waves');
+
+    // Clear Waves 3..5 -> verify sectorProgress reaches 100% and Blue wins
+    for (let w = 3; w <= 5; w++) {
+      for (let t = 0; t < 260; t++) {
+        sim.step(mod.FIXED_DT, neutralInput());
+        if (sim.state.horde.wave === w) break;
+      }
+      assert.equal(sim.state.horde.wave, w);
+      clearCurrentWave();
+      if (w < 5 && sim.state.horde.augmentDraftActive) {
+        sim.selectHordeAugment(sim.state.horde.augmentChoices[0]);
+      }
+    }
+    assert.equal(sim.state.horde.sectorProgress, 100);
+    assert.equal(sim.state.phase, 'gameover');
+    assert.equal(sim.state.winner, 'blue');
+  });
+
+  it('foundry control mode runs 2000 ticks with zero stuck bots near (15,11)', () => {
+    const sim = startActiveMatch({ mode: 'control', mapId: 'foundry', teamSize: 3, botComp: 'random' });
+    for (const b of sim.state.brawlers) b.isPlayer = false;
+    const bm = new mod.BotManager();
+    bm.reset(sim);
+
+    const track = new Map();
+    for (const b of sim.state.brawlers) {
+      track.set(b.id, { ax: b.x, ay: b.y, wish: 0 });
+    }
+    const stuckEvents = [];
+
+    for (let t = 0; t < 2000; t++) {
+      const inputs = bm.update(sim, mod.FIXED_DT);
+      sim.step(mod.FIXED_DT, inputs.get('player') ?? neutralInput(), inputs);
+      if (sim.state.phase === 'gameover') break;
+
+      for (const b of sim.state.brawlers) {
+        const tr = track.get(b.id);
+        if (!b.alive || b.stunTimer > 0 || (b.jumpAirTimer ?? 0) > 0) {
+          tr.ax = b.x;
+          tr.ay = b.y;
+          tr.wish = 0;
+          continue;
+        }
+        const inp = inputs.get(b.id);
+        if (inp && Math.hypot(inp.moveX, inp.moveY) > 0.25) {
+          tr.wish++;
+          if (Math.hypot(b.x - tr.ax, b.y - tr.ay) >= 14) {
+            tr.ax = b.x;
+            tr.ay = b.y;
+            tr.wish = 0;
+          } else if (tr.wish >= 120) {
+            stuckEvents.push({
+              id: b.id,
+              col: Math.floor(b.x / mod.TILE_SIZE),
+              row: Math.floor(b.y / mod.TILE_SIZE),
+            });
+            tr.wish = 0;
+          }
+        } else {
+          tr.ax = b.x;
+          tr.ay = b.y;
+          tr.wish = 0;
+        }
+      }
+    }
+    assert.equal(stuckEvents.length, 0, `Unexpected stuck events on foundry: ${JSON.stringify(stuckEvents)}`);
+    assertAllFinite(sim, 'foundry_regression');
+  });
+});

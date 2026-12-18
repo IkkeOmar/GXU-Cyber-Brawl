@@ -568,6 +568,15 @@ export class GameRenderer {
         case 'bountyClaimed':
           this.addTrauma(0.26, ev.x, ev.y);
           break;
+        case 'augmentPick':
+          this.addTrauma(0.22, ev.x, ev.y);
+          break;
+        case 'chainLightning':
+          this.addTrauma(0.08, ev.x, ev.y);
+          break;
+        case 'thorns':
+          this.addTrauma(0.09, ev.x, ev.y);
+          break;
         case 'supplyPickup':
           this.addTrauma(0.12, ev.x, ev.y);
           break;
