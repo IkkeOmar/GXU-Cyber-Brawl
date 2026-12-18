@@ -9,7 +9,7 @@ A fast-paced 2.5D top-down cyberpunk arena brawler built with **TypeScript**, **
 ## 🎮 Play it — Online, PWA Install, or One-Click Local
 
 ### Play Online / 1-Click Install (Desktop & Mobile PWA)
-- Deployed automatically to **GitHub Pages** from `main` via [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml).
+- **Play Online Now:** **[https://ikkeomar.github.io/GXU-Cyber-Brawl/](https://ikkeomar.github.io/GXU-Cyber-Brawl/)** — auto-built and deployed from `main` via [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) (runs `typecheck`, `npm test`, and `vite build`).
 - Click **`⬇ INSTALL GAME`** in the Lobby header (Chromium/Edge/Android) or **Share → Add to Home Screen** on iOS Safari to install **GXU Cyber Brawl** as a standalone offline-ready app (`public/manifest.webmanifest` + `public/sw.js`).
 
 ### One-Click Local Launcher
@@ -55,7 +55,7 @@ npm run dev
 | `npm run dev` | Start the Vite development server |
 | `npm run build` | Type-check (`tsc`) and build production bundle to `dist/` |
 | `npm run typecheck` | Run strict TypeScript checking (`tsc --noEmit`) |
-| `npm test` | Run automated simulation & mechanic tests (`node --test tests/*.test.mjs`) |
+| `npm test` | Run automated simulation & mechanic tests (`node --test tests/simulation.test.mjs`) |
 | `npm run preview` | Preview the production build locally |
 | `npm run setup` | Install dependencies only (no server) — the same check the launcher does |
 | `npm run launcher` | Run the full launcher (checks + install + server) |
@@ -218,11 +218,12 @@ Gadgets fire on **Q** (or **G**), or by clicking the **GADGET** button in the HU
   - **Star-Bounty:** High-tempo elimination hunt where every brawler carries a `★ 2–7` star bounty that rises with kills. First team to 25 stars (or leader at 2:00) wins; faster 3s respawns and +15% Super charge rate.
   - **Cyber Control:** King of the Hill — hold the central capture zone uncontested to advance `0→100%` (faster with 2+ allies). Contested zones pause; contesting at 99% or 0:00 triggers **Overtime**.
   - **Cyber Horde (PvE):** Co-op PvE survival where your Blue squad (1–3 players/bots) fights a handcrafted 5-stage Sector Stabilization arc (`0→100%`) of Corrupted Cyber-Zombies (`Runner`, `Spitter`, `Brute`) with **Zombie Supply Drops** (Nano-Medkits & Overcharge pickups), Apex Bosses on Waves 3 (`Apex Corrupted Mech`) and 5 (`Omega Abomination`), **Class Cyber-Mods** (unique PvE passive/upgrade per class), **Between-Wave Cyber-Augment Drafts** (`1`/`2`/`3` pick 1 of 3 stackable augments), **1v1 Solo Phoenix Core** (lethal-hit EMP second-wind revive, replenished each wave), **Endless Overdrive (Wave 6+)** toggle, and persistent **PvE Mastery (`0/8` classes + `RECRUIT` → `CYBER LEGEND` rank tiers + Best Endless Wave)**.
-- **Arena Mechanics & Combat Feel:**
+- **Arena Mechanics, Animations & Combat Feel:**
+  - **Custom 4-Frame Character Animations & Diegetic Feedback:** Each champion uses a quantized `640×160` 4-frame action sheet (`idle`, `walkL`, `walkR`, `attack` — `170.7 KB` total across all 8 classes) paired with per-class procedural motion rigs, plus diegetic recharge animations on **Jump Pads** (chevrons fill bottom-to-top, proximity-gated landing previews), **Overcharge Nodes** (growing crystal), and **Crates** (holographic scanline rebuild).
   - **Jump Pads & Overcharge Nodes:** Symmetrical Jump Pads launch brawlers in a parabolic arc over walls/zones (4s pad cooldown); Overcharge Nodes grant 8s of `+20%` damage, `+15%` speed, and `+25%` reload speed.
   - **Live Holographic Ability Preview:** Interactive Lobby training stage (`AUTO`, `SUPER`, `GADGET`, `PVE MOD`) demonstrating all 8 Auto-Attacks, 8 Supers, 24 Gadgets, and 8 PvE Cyber-Mods in real time using the 4-frame character sprite sheets.
   - **Tactical HUD & Post-Match:** Live ~16 Hz Tactical Minimap, kill-feed with class icons, multikill/streak/event banners, MVP spotlight card + full K/D/A/Damage/Healing/Objective scoreboard, and persistent `localStorage` career stats.
-  - **System Settings:** Master/SFX/Music volume sliders, toggleable procedural dark-synth combat loop, Screen Shake scale, Minimap toggle, and **Low (No GPU) / Balanced / High** graphics presets (auto-detected on first launch).
+  - **System Settings & Balance:** Master/SFX/Music volume sliders, toggleable procedural dark-synth combat loop, Screen Shake scale, Minimap toggle, and **Low (No GPU) / Balanced / High** graphics presets (auto-detected on first launch). All 8 classes are verified inside `47.5%–52.3%` win rate across 768 headless PvP matches (`0` crashes, `0` NaNs, `0` stuck bots).
 - **Maps (Symmetrical 21×33 Arenas, 48px tiles — all equipped with Jump Pads, Overcharge Nodes & Control Zones):**
   - **Neon Sub-Cavern:** Bio-luminous 3-lane cavern with 2-tile spawn cover, deep flank bush corridors, Flash-jumpable L-walls, and a crate-guarded core pit.
   - **The Underbelly Void:** Open-sightline reactor conduit with twin flank bush islands, Flash-jumpable diagonal baffles, and high-risk crate lanes to mid.

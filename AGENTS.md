@@ -14,7 +14,7 @@ A 2.5D top-down cyberpunk arena brawler. TypeScript, PixiJS v8, Vite. Browser ga
 - **AI:** Mistreevous behaviour trees, EasyStarJS A*, Yuka steering
 - **Audio:** procedural Web Audio synth (`src/audio/synth.ts`) — **zero audio asset files**, Master/SFX/Music buses + toggleable combat loop
 - **PWA & Deploy:** `public/manifest.webmanifest`, `public/sw.js` (relative `./` paths), `.github/workflows/deploy-pages.yml`
-- **Assets:** HD PNGs in `public/assets/` (`256x256` sprites/portraits, `128x128` tiles, `192`/`512` PWA icons) + SVG icons
+- **Assets:** HD PNGs in `public/assets/` (`640x160` 4-frame quantized action sheets `sprites/*_sheet.png`, `256x256` sprites/portraits, `128x128` tiles, `192`/`512` PWA icons) + SVG icons
 
 ---
 
@@ -24,7 +24,7 @@ A 2.5D top-down cyberpunk arena brawler. TypeScript, PixiJS v8, Vite. Browser ga
 npm install                   # first time only (or use the launcher)
 npm run dev                   # Vite dev server, hot reload
 npm run typecheck             # tsc --noEmit  — RUN THIS BEFORE YOU CLAIM DONE
-npm test                      # node --test tests/*.test.mjs (simulation & mechanics suite)
+npm test                      # node --test tests/simulation.test.mjs (simulation & mechanics suite)
 npm run build                 # tsc && vite build -> dist/
 npm run setup                 # launcher dependency check + install, no server
 npm run launcher              # full launcher: checks + install + dev server
@@ -193,10 +193,11 @@ on the class definition.
 - `screenToWorld(sx, sy)` (`Renderer.ts:387`) — used by input to convert mouse to world.
 - `setMap(mapId, grid?)` (`Renderer.ts:290`) — swaps tiles and theme.
 - `addTrauma(amount)` (`Renderer.ts:341`) — screen-shake trauma accumulator.
+- **PixiJS v8 `Graphics.arc()` rule:** Always call `g.moveTo(cx + Math.cos(start) * r, cy + Math.sin(start) * r)` (or use `strokeArc(...)`) before `.arc(...)` so Pixi never draws stray lines from the previous subpath endpoint.
 
-### UI — `src/ui/` (`Lobby.ts`, `Hud.ts`, `SettingsModal.ts`, `Minimap.ts`, `uiState.ts`, `tooltip.ts`)
+### UI — `src/ui/` (`Lobby.ts`, `AbilityPreview.ts`, `Hud.ts`, `SettingsModal.ts`, `Minimap.ts`, `uiState.ts`, `tooltip.ts`)
 
-- `Lobby` takes `initialConfig?: Partial<MatchConfig>` and `onPlay: (config: MatchConfig) => void`. Supports 4 modes, `STANDARD (5 WAVES)` / `ENDLESS (WAVE 6+)` Horde toggle, map feature badges, 1-click PWA install (`beforeinstallprompt` + iOS hint), career pill, PvE Cyber-Mod card & Mastery progress (`0/8`, `RECRUIT`–`CYBER LEGEND`, Best Endless Wave), and `SettingsModal`.
+- `Lobby` takes `initialConfig?: Partial<MatchConfig>` and `onPlay: (config: MatchConfig) => void`. Supports 4 modes, `STANDARD (5 WAVES)` / `ENDLESS (WAVE 6+)` Horde toggle, map feature badges, 1-click PWA install (`beforeinstallprompt` + iOS hint), career pill, PvE Cyber-Mod card & Mastery progress (`0/8`, `RECRUIT`–`CYBER LEGEND`, Best Endless Wave), embedded Canvas 2D `AbilityPreview` (48 scenarios, paused on match start), and `SettingsModal`.
 - `Hud` receives `onPauseToggle`, `onResume`, `onPlayAgain`, `onBackToLobby` callbacks. Renders mode-aware scoreboard (Core Grab, Star-Bounty, Cyber Control %, Cyber Horde Stage/Sector Stabilization/Phoenix Core pill/Cyber-Mod badge/Augments/Draft/Boss HP bar), ~16 Hz `TacticalMinimap`, kill-feed icons, multikill/event/Phoenix Reboot callouts, Pause + Settings, and MVP/Career/Mastery post-match screen. Avoid `backdrop-filter` on active in-match HUD overlays and dirty-check DOM writes for 60 FPS on software/integrated GPUs.
 - Both `Lobby` and `Hud` expose `applySettings(settings: SettingsState)` and emit `gxu:settings-changed` via `uiState.ts` so `main.ts` keeps synth, renderer, and UI synchronized.
 - `main.ts` owns the match lifecycle: `startMatch(config)` awaits asset load, then `sim.startMatch(config)` + `botManager.reset(sim)`.
@@ -359,8 +360,7 @@ interface GadgetState {
 
 ## Rules for agents working on this repo
 
-1. **Run `npm run typecheck` before you say you are done.** It is the only automated gate.
-2. **Run `npm run build`** if you touched anything the build touches.
+1. **Run `npm run typecheck`, `npm test`, and `npm run build` before you say you are done.** GitHub Actions runs all three on push to `main`.
 3. **Do not change the launcher contract.** `scripts/launch.mjs` and `scripts/serve-dist.mjs`
    are what students actually double-click. If you add a dependency, keep `package-lock.json`
    in sync so the install step stays deterministic.
