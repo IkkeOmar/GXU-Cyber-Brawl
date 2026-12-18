@@ -147,6 +147,9 @@ export class Lobby {
   private mapSubtitleEl!: HTMLDivElement;
   private mapDescEl!: HTMLDivElement;
   private modeButtons = new Map<GameMode, HTMLButtonElement>();
+  private hordeVariantRowEl!: HTMLDivElement;
+  private hordeStdBtn!: HTMLButtonElement;
+  private hordeEndlessBtn!: HTMLButtonElement;
   private difficultyButtons = new Map<BotDifficulty, HTMLButtonElement>();
   private compButtons = new Map<BotComp, HTMLButtonElement>();
 
@@ -176,6 +179,7 @@ export class Lobby {
       difficulty: options.initialConfig?.difficulty ?? 'normal',
       botComp: options.initialConfig?.botComp ?? 'balanced',
       playerName: options.initialConfig?.playerName ?? 'YOU',
+      hordeEndless: options.initialConfig?.hordeEndless ?? false,
     };
 
     this.root = document.createElement('div');
@@ -718,7 +722,40 @@ export class Lobby {
       this.modeButtons.set(m.id, btn);
       modePills.appendChild(btn);
     }
-    modeCard.appendChild(modePills);
+
+    this.hordeVariantRowEl = document.createElement('div');
+    this.hordeVariantRowEl.className = 'horde-variant-row hidden';
+
+    this.hordeStdBtn = document.createElement('button');
+    this.hordeStdBtn.type = 'button';
+    this.hordeStdBtn.className = 'horde-variant-btn';
+    this.hordeStdBtn.textContent = 'STANDARD (5 WAVES)';
+    this.hordeStdBtn.dataset.tooltipTitle = 'Standard Sector Run';
+    this.hordeStdBtn.dataset.tooltip =
+      'Clear 5 handcrafted stages culminating in Wave 5 Omega Abomination for PvE Mastery.';
+    this.hordeStdBtn.addEventListener('click', () => {
+      synth.unlock();
+      synth.play('uiClick');
+      this.config.hordeEndless = false;
+      this.syncMatchOptions();
+    });
+
+    this.hordeEndlessBtn = document.createElement('button');
+    this.hordeEndlessBtn.type = 'button';
+    this.hordeEndlessBtn.className = 'horde-variant-btn is-endless';
+    this.hordeEndlessBtn.textContent = 'ENDLESS (WAVE 6+)';
+    this.hordeEndlessBtn.dataset.tooltipTitle = 'Endless Overdrive';
+    this.hordeEndlessBtn.dataset.tooltip =
+      'Continue infinitely past Wave 5 into Wave 6+ Overdrive Swarms with Apex Bosses every 3 waves!';
+    this.hordeEndlessBtn.addEventListener('click', () => {
+      synth.unlock();
+      synth.play('uiClick');
+      this.config.hordeEndless = true;
+      this.syncMatchOptions();
+    });
+
+    this.hordeVariantRowEl.append(this.hordeStdBtn, this.hordeEndlessBtn);
+    modeCard.append(modePills, this.hordeVariantRowEl);
 
     // 4. Bot Difficulty & Bot Comp Card
     const botCard = this.createConfigCard(
@@ -901,7 +938,9 @@ export class Lobby {
     const mastery = getHordeMasterySummary(stats);
     const hardNote =
       mastery.hardClearedCount > 0 ? ` (${mastery.hardClearedCount} ★ HARD)` : '';
-    this.pveMasteryTextEl.textContent = `PVE MASTERY: ${mastery.clearedCount}/${mastery.totalClasses} CLASSES${hardNote}`;
+    const endlessNote =
+      stats.bestEndlessWave > 0 ? ` • ENDLESS BEST: W${stats.bestEndlessWave}` : '';
+    this.pveMasteryTextEl.textContent = `PVE MASTERY: ${mastery.clearedCount}/${mastery.totalClasses} CLASSES${hardNote}${endlessNote}`;
     this.pveMasteryTierEl.textContent = mastery.tier;
 
     for (const classId of CLASS_ORDER) {
@@ -938,10 +977,14 @@ export class Lobby {
         'Play your first match to track Wins, K/D/A, Horde Best Wave, Damage, Healing, and MVP awards.';
     } else {
       const hordeNote =
-        stats.bestHordeWave > 0 ? ` • W${stats.bestHordeWave}` : '';
+        stats.bestEndlessWave > 0
+          ? ` • ENDLESS W${stats.bestEndlessWave}`
+          : stats.bestHordeWave > 0
+            ? ` • W${stats.bestHordeWave}`
+            : '';
       this.careerPillEl.innerHTML = `<span class="career-pill__tag">CAREER</span><span class="career-pill__stat">${stats.wins}W-${stats.losses}L (${winPct}%) • ${stats.mvpCount} MVP${hordeNote}</span>`;
       this.careerPillEl.dataset.tooltipTitle = `Career Stats (${stats.matchesPlayed} Matches)`;
-      this.careerPillEl.dataset.tooltip = `K/D/A: ${stats.kills}/${stats.deaths}/${stats.assists} • Best Streak: ${stats.bestStreak} • Main: ${favName} • Horde Best: Wave ${stats.bestHordeWave} (${stats.bestHordeScore} pts) • DMG: ${stats.totalDamage.toLocaleString()}`;
+      this.careerPillEl.dataset.tooltip = `K/D/A: ${stats.kills}/${stats.deaths}/${stats.assists} • Best Streak: ${stats.bestStreak} • Main: ${favName} • Horde Best: Wave ${stats.bestHordeWave} (${stats.bestHordeScore} pts) • Endless Best: W${stats.bestEndlessWave} • DMG: ${stats.totalDamage.toLocaleString()}`;
     }
   }
 
@@ -1069,6 +1112,11 @@ export class Lobby {
     for (const [mode, btn] of this.modeButtons.entries()) {
       btn.classList.toggle('is-active--cyan', mode === this.config.mode);
     }
+
+    const isHorde = this.config.mode === 'horde';
+    this.hordeVariantRowEl.classList.toggle('hidden', !isHorde);
+    this.hordeStdBtn.classList.toggle('is-active', !this.config.hordeEndless);
+    this.hordeEndlessBtn.classList.toggle('is-active', Boolean(this.config.hordeEndless));
 
     for (const [diff, btn] of this.difficultyButtons.entries()) {
       btn.classList.toggle('is-active--gold', diff === this.config.difficulty);

@@ -320,6 +320,17 @@ export class SteeringSystem {
         agent.stuckTimer = 0;
 
         if (movedDist < STUCK_MIN_MOVE_PX) {
+          // If already close to an arrive destination without fleeing, settle cleanly
+          // instead of fighting teammate separation in a micro-equilibrium.
+          if (req.mode === 'arrive' && !req.fleePos && req.targetPos) {
+            const dGoal = Math.hypot(req.targetPos.x - bot.x, req.targetPos.y - bot.y);
+            if (dGoal <= Math.max(40, (req.arriveTolerance ?? 20) + 18)) {
+              agent.stuckTimer = 0;
+              this.moveOut.x = 0;
+              this.moveOut.y = 0;
+              return this.moveOut;
+            }
+          }
           const escapeTileCenter = this.findBestUnstuckNeighbor(bot, grid, req.targetPos);
           // Reset smoother history so stale oscillating vectors don't fight the escape
           agent.smoother = new Smoother(3);

@@ -55,7 +55,7 @@ Students use these — keep them working when you change dependencies.
 | `include` | `["src"]` | **`scripts/` is NOT type-checked** |
 
 `vite.config.ts`: `base: './'`, dev port 5173 (`strictPort: false` — it falls back to 5174+),
-build `target: 'es2022'`, `outDir: 'dist'`, `assetsInlineLimit: 0`.
+build `target: 'es2022'`, `outDir: 'dist'`, `assetsInlineLimit: 0`, with `manualChunks` splitting `vendor-pixi` and `vendor-ai`.
 
 ---
 
@@ -96,7 +96,9 @@ Key exports and their line numbers:
 | `JumpPadDef` / `JumpPadState` | interface | Arena jump pad definitions & runtime state |
 | `OverchargeNodeDef` / `OverchargeNodeState` | interface | Overcharge powerup nodes |
 | `ControlZoneDef` / `ControlZoneState` | interface | Cyber Control KOTH capture state |
-| `HordeState` | interface | Cyber Horde PvE wave/boss/sector/augment-draft state |
+| `HordeState` | interface | Cyber Horde PvE wave/boss/sector/augment-draft/`endless` state |
+| `BrawlerState.phoenixCharges` | number | `1` in `1v1` Horde (replenished per wave); triggers lethal-hit Phoenix Core revive |
+| `MatchConfig.hordeEndless` | boolean? | Enables Endless Overdrive Wave 6+ past Wave 5 |
 | `HordeAugmentId` / `HordeAugmentDef` | union/interface | 6 stackable PvE augments (`overclock`, `aegis`, `vampiric`, `rapid`, `kinetics`, `capacitor`) |
 | `HordeClassPerkDef` | interface | Per-class PvE Cyber-Mod metadata (`ClassDef.hordePerk`) |
 | `BrawlerMatchStats` | interface | End-of-match K/D/A/DMG/HEAL/OBJ & MVP score |
@@ -122,7 +124,7 @@ Key exports and their line numbers:
 ```
 
 `SimulationEvent` (`src/types.ts`) — `type` includes:
-`'melee' | 'laser' | 'bomb' | 'hit' | 'heal' | 'flash' | 'super' | 'corePickup' | 'countdown' | 'kill' | 'crateBreak' | 'crate_respawn' | 'gadget' | 'jumpPad' | 'overcharge' | 'controlCapture' | 'multikill' | 'hitstop' | 'waveStart' | 'waveClear' | 'bossSpawn' | 'bossSlam' | 'supplyPickup' | 'hyperSurge' | 'bountyClaimed' | 'augmentPick' | 'chainLightning' | 'thorns' | 'victory' | 'defeat'`
+`'melee' | 'laser' | 'bomb' | 'hit' | 'heal' | 'flash' | 'super' | 'corePickup' | 'countdown' | 'kill' | 'crateBreak' | 'crate_respawn' | 'gadget' | 'jumpPad' | 'overcharge' | 'controlCapture' | 'multikill' | 'hitstop' | 'waveStart' | 'waveClear' | 'bossSpawn' | 'bossSlam' | 'supplyPickup' | 'hyperSurge' | 'bountyClaimed' | 'augmentPick' | 'chainLightning' | 'thorns' | 'phoenixRevive' | 'victory' | 'defeat'`
 plus optional `x`, `y`, `targetX`, `targetY`, `classId`, `team`, `value`, `label`, `brawlerId`.
 
 ### Maps — `src/data/maps.ts`
@@ -194,8 +196,8 @@ on the class definition.
 
 ### UI — `src/ui/` (`Lobby.ts`, `Hud.ts`, `SettingsModal.ts`, `Minimap.ts`, `uiState.ts`, `tooltip.ts`)
 
-- `Lobby` takes `initialConfig?: Partial<MatchConfig>` and `onPlay: (config: MatchConfig) => void`. Supports 4 modes, map feature badges, 1-click PWA install (`beforeinstallprompt` + iOS hint), career pill, PvE Cyber-Mod card & Mastery progress (`0/8`, `RECRUIT`–`CYBER LEGEND`), and `SettingsModal`.
-- `Hud` receives `onPauseToggle`, `onResume`, `onPlayAgain`, `onBackToLobby` callbacks. Renders mode-aware scoreboard (Core Grab, Star-Bounty, Cyber Control %, Cyber Horde Stage/Sector Stabilization/Augments/Draft/Boss HP bar), ~16 Hz `TacticalMinimap`, kill-feed icons, multikill/event callouts, Pause + Settings, and MVP/Career/Mastery post-match screen. Avoid `backdrop-filter` on active in-match HUD overlays and dirty-check DOM writes for 60 FPS on software/integrated GPUs.
+- `Lobby` takes `initialConfig?: Partial<MatchConfig>` and `onPlay: (config: MatchConfig) => void`. Supports 4 modes, `STANDARD (5 WAVES)` / `ENDLESS (WAVE 6+)` Horde toggle, map feature badges, 1-click PWA install (`beforeinstallprompt` + iOS hint), career pill, PvE Cyber-Mod card & Mastery progress (`0/8`, `RECRUIT`–`CYBER LEGEND`, Best Endless Wave), and `SettingsModal`.
+- `Hud` receives `onPauseToggle`, `onResume`, `onPlayAgain`, `onBackToLobby` callbacks. Renders mode-aware scoreboard (Core Grab, Star-Bounty, Cyber Control %, Cyber Horde Stage/Sector Stabilization/Phoenix Core pill/Cyber-Mod badge/Augments/Draft/Boss HP bar), ~16 Hz `TacticalMinimap`, kill-feed icons, multikill/event/Phoenix Reboot callouts, Pause + Settings, and MVP/Career/Mastery post-match screen. Avoid `backdrop-filter` on active in-match HUD overlays and dirty-check DOM writes for 60 FPS on software/integrated GPUs.
 - Both `Lobby` and `Hud` expose `applySettings(settings: SettingsState)` and emit `gxu:settings-changed` via `uiState.ts` so `main.ts` keeps synth, renderer, and UI synchronized.
 - `main.ts` owns the match lifecycle: `startMatch(config)` awaits asset load, then `sim.startMatch(config)` + `botManager.reset(sim)`.
 
@@ -214,7 +216,7 @@ on the class definition.
 ### Audio — `src/audio/synth.ts`
 
 - `export const synth = new CyberSynthAudio()` — module-level singleton with Master/SFX/Music gain buses + `DynamicsCompressorNode`, `StereoPannerNode` positional panning (`playAt`), combo pitch escalation, and `onended` disconnect cleanup on all audio nodes.
-- `play(sound: SynthSoundId, pan?, gainScale?)` / `playAt(sound, worldX?, worldY?)` — plays layered procedural SFX (`melee`, `laser`, `bomb`, `hit`, `heal`, `flash`, `super`, `corePickup`, `jumpPad`, `overcharge`, `controlCapture`, `multikill`, `waveStart`, `waveClear`, `bossSpawn`, `bossSlam`, `supplyPickup`, `hyperSurge`, `bountyClaimed`, `augmentPick`, `chainLightning`, `thorns`, `kill`, `crateBreak`, `gadget`, `uiClick`, `uiHover`, `countdown`, `victory`, `defeat`).
+- `play(sound: SynthSoundId, pan?, gainScale?)` / `playAt(sound, worldX?, worldY?)` — plays layered procedural SFX (`melee`, `laser`, `bomb`, `hit`, `heal`, `flash`, `super`, `corePickup`, `jumpPad`, `overcharge`, `controlCapture`, `multikill`, `waveStart`, `waveClear`, `bossSpawn`, `bossSlam`, `supplyPickup`, `hyperSurge`, `bountyClaimed`, `augmentPick`, `chainLightning`, `thorns`, `phoenixRevive`, `kill`, `crateBreak`, `gadget`, `uiClick`, `uiHover`, `countdown`, `victory`, `defeat`).
 - `applySettings(settings)`, `setListenerPos(x, y)`, `setMusicTension(highTension)`, and `setMusicPlaying(playing)` control volume/mute and the adaptive procedural dark-synth combat music loop.
 - `unlock()` must be called from a user gesture (browser autoplay policy).
 

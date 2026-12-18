@@ -24,7 +24,8 @@ interface TransientEffect {
     | 'shard_burst'
     | 'chain_lightning'
     | 'thorns'
-    | 'augment_pick';
+    | 'augment_pick'
+    | 'phoenix_revive';
   x: number;
   y: number;
   targetX: number;
@@ -217,6 +218,9 @@ export class VfxLayer {
           break;
         case 'thorns':
           this.spawnTransient('thorns', x, y, 0xfacc15, 54, 0.32);
+          break;
+        case 'phoenixRevive':
+          this.spawnTransient('phoenix_revive', x, y, 0xfacc15, 196, 0.64);
           break;
         case 'gadget':
           this.spawnTransient('ring', x, y, 0x38bdf8, 44, 0.28);
@@ -1128,6 +1132,33 @@ export class VfxLayer {
             color: k % 2 === 0 ? 0xfef08a : 0x38bdf8,
             alpha: 0.95 * inv,
           });
+        }
+      } else if (fx.kind === 'phoenix_revive') {
+        // Dramatic golden-crimson EMP rebirth shockwave + rising phoenix ring
+        g.circle(fx.x, fx.y, r)
+          .fill({ color: 0xff3b5c, alpha: 0.18 * inv })
+          .circle(fx.x, fx.y, r)
+          .stroke({ color: 0xfacc15, width: 5.5 * inv + 1.2, alpha: 0.96 * inv })
+          .circle(fx.x, fx.y, r * 0.72)
+          .stroke({ color: 0xff3b5c, width: 3.4 * inv + 0.8, alpha: 0.9 * inv });
+        // Rising golden-white phoenix halo ring
+        const riseY = fx.y - t * 48;
+        g.ellipse(fx.x, riseY, r * 0.42 + 12, r * 0.18 + 6).stroke({
+          color: 0xfef08a,
+          width: 3.2 * inv + 0.8,
+          alpha: 0.95 * inv,
+        });
+        const rays = this.quality === 'low' ? 6 : 10;
+        for (let k = 0; k < rays; k++) {
+          const a = (k * Math.PI * 2) / rays + t * 0.8;
+          g.moveTo(fx.x + Math.cos(a) * (r * 0.45), fx.y + Math.sin(a) * (r * 0.45))
+            .lineTo(fx.x + Math.cos(a) * (r + 14), fx.y + Math.sin(a) * (r + 14))
+            .stroke({
+              color: k % 2 === 0 ? 0xfef08a : 0xff3b5c,
+              width: 2.6 * inv + 0.6,
+              alpha: 0.92 * inv,
+              cap: 'round',
+            });
         }
       } else if (fx.kind === 'launch') {
         // Jump Pad expanding dual cyber rings + upward wind streaks

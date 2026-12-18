@@ -459,7 +459,10 @@ export class BotBehaviorAgent {
     }
 
     if (this.currentDanger.score >= 0.45) {
-      if (this.dodgeRollCooldown <= 0) {
+      if (this.currentDanger.critical && this.profile.difficulty !== 'easy') {
+        // Reliably react to critical telegraphs (Boss Slams, Cluster Bombs, Gravity Wells)
+        this.dodgeCommitted = true;
+      } else if (this.dodgeRollCooldown <= 0) {
         this.dodgeCommitted = Math.random() < this.profile.dodgeChance;
         this.dodgeRollCooldown = 0.4;
       }
@@ -1105,14 +1108,15 @@ export class BotBehaviorAgent {
     }
 
     const insideZone = Math.hypot(bot.x - cz.x, bot.y - cz.y) <= cz.radius * 0.96;
+    const settledInZone = insideZone && distToSlot < 34 && !fleePos && !this.currentTarget;
     this.decision.steering = {
-      mode: fleePos ? 'flee' : insideZone && distToSlot < 32 ? 'arrive' : 'seek',
+      mode: fleePos ? 'flee' : settledInZone ? 'hold' : insideZone && distToSlot < 36 ? 'arrive' : 'seek',
       path,
       targetPos: navGoal,
       fleePos,
       strafeSign: insideZone && this.currentTarget ? this.strafeSign : 0,
-      strafeWeight: insideZone && this.currentTarget ? 0.34 : 0,
-      arriveTolerance: 22,
+      strafeWeight: insideZone && this.currentTarget ? 0.38 : 0,
+      arriveTolerance: 30,
     };
     this.decision.targetPos = slotPos;
     this.decision.targetId = this.currentTarget?.id ?? null;
@@ -1328,11 +1332,23 @@ export class BotBehaviorAgent {
         break;
     }
 
-    // In Horde mode, Blue bots kite harder when multiple zombies swarm close!
+    // In Horde mode, Blue bots kite harder when multiple zombies swarm close,
+    // and Solo/Duo (teamSize <= 2) bots weave out between reloads against Brutes/Bosses!
     if (this.currentMatch.config.mode === 'horde' && !bot.isZombie) {
       const nearbyZombies = this.countEnemiesWithin(this.currentMatch, bot, 3.6 * TILE_SIZE);
       if (nearbyZombies >= 2 && bot.classId !== 'mech') {
-        minPreferredPx = Math.max(minPreferredPx, 4.2 * TILE_SIZE);
+        minPreferredPx = Math.max(minPreferredPx, 4.4 * TILE_SIZE);
+      }
+      if (
+        this.currentMatch.config.teamSize <= 2 &&
+        (target.zombieArchetype === 'boss' || target.zombieArchetype === 'brute')
+      ) {
+        if (bot.classId === 'hunter' || bot.classId === 'medic' || bot.classId === 'hazard' || bot.classId === 'glitcher') {
+          minPreferredPx = Math.max(minPreferredPx, 5.4 * TILE_SIZE);
+        } else if (bot.ammo < 1) {
+          // Melee/assassin momentarily backs out while reloading instead of face-tanking Boss slams
+          minPreferredPx = Math.max(minPreferredPx, 2.8 * TILE_SIZE);
+        }
       }
     }
 
@@ -2100,7 +2116,8 @@ export class BotBehaviorAgent {
     if (!drops || drops.length === 0) return null;
 
     const hpRatio = bot.hp / Math.max(1, bot.maxHp);
-    const maxDistPx = (hpRatio < 0.65 ? 9.5 : 6.5) * TILE_SIZE;
+    const smallSquadBonus = match.config.teamSize <= 2 ? 3.0 : 0;
+    const maxDistPx = ((hpRatio < 0.72 ? 10.5 : 7.0) + smallSquadBonus) * TILE_SIZE;
     let best: SupplyDropState | null = null;
     let bestScore = -Infinity;
 
@@ -2113,8 +2130,10 @@ export class BotBehaviorAgent {
       const dist = Math.hypot(drop.x - bot.x, drop.y - bot.y);
       if (dist > maxDistPx) continue;
 
-      const needBonus = drop.kind === 'medkit' ? (1 - hpRatio) * 520 : 280;
-      const score = 600 + needBonus - dist;
+      const urgencyBonus = drop.ttl < 4.5 ? 180 : 0;
+      const needBonus =
+        (drop.kind === 'medkit' ? (1 - hpRatio) * 680 : 340) + urgencyBonus;
+      const score = 700 + needBonus - dist;
       if (score > bestScore) {
         bestScore = score;
         best = drop;
@@ -2141,7 +2160,13 @@ export class BotBehaviorAgent {
       if (z.type === 'gadget_mine' && bot.classId !== 'assassin') continue;
 
       const margin =
-        z.type === 'gravity_well' ? 30 : z.type === 'cluster_telegraph' ? 28 : 22;
+        z.type === 'boss_slam_telegraph'
+          ? 36
+          : z.type === 'gravity_well'
+            ? 30
+            : z.type === 'cluster_telegraph'
+              ? 28
+              : 22;
       const dangerRadius = z.radius + margin;
       const dx = bot.x - z.x;
       const dy = bot.y - z.y;

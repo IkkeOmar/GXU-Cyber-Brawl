@@ -881,3 +881,161 @@ describe('Sprint 2: PvE Cyber-Mods, Augment Draft, Sector Progress & Foundry Reg
     assertAllFinite(sim, 'foundry_regression');
   });
 });
+
+describe('Sprint 3: Phoenix Core Solo Revive, Endless Horde Wave 6+, and Nexus Regression', () => {
+  it('Phoenix Core saves solo 1v1 Horde player from lethal hit, stuns zombies, replenishes on wave clear, and allows wipe at 0 charges', () => {
+    const sim3 = startActiveMatch({ mode: 'horde', teamSize: 3 });
+    assert.equal(sim3.state.brawlers.find((b) => b.isPlayer).phoenixCharges, 0, '3v3 horde must have 0 phoenixCharges');
+    const simPvp = startActiveMatch({ mode: 'core_grab', teamSize: 1 });
+    assert.equal(simPvp.state.brawlers.find((b) => b.isPlayer).phoenixCharges, 0, 'PvP 1v1 must have 0 phoenixCharges');
+
+    const sim = startActiveMatch({ mode: 'horde', teamSize: 1, mapId: 'cavern' });
+    const player = sim.state.brawlers.find((b) => b.isPlayer);
+    const zombie = sim.state.brawlers.find((b) => b.isZombie);
+    assert.equal(player.phoenixCharges, 1, '1v1 Horde player must start with 1 phoenixCharge');
+
+    placeCombatPair(sim, player, zombie, 72);
+    sim.step(mod.FIXED_DT, neutralInput());
+
+    // Clear events then deal lethal damage -> Phoenix Reboot!
+    sim.events.length = 0;
+    const zDistBefore = Math.hypot(zombie.x - player.x, zombie.y - player.y);
+    sim.applyDamage(player, 99999, zombie, false);
+    assert.equal(player.alive, true, 'Phoenix Core must prevent lethal death');
+    assert.equal(player.phoenixCharges, 0, 'Phoenix Core must consume 1 charge');
+    assert.equal(player.hp, Math.round(player.maxHp * 0.65), 'Phoenix Core must restore 65% max HP');
+    assert.ok(player.spawnProtectTimer >= 2.4, 'Phoenix Core must grant 2.5s invuln shield');
+    assert.ok(zombie.stunTimer >= 1.0, 'Phoenix Core must EMP stun nearby zombies');
+    assert.ok(Math.hypot(zombie.x - player.x, zombie.y - player.y) > zDistBefore, 'Phoenix Core must knock back nearby zombies');
+    assert.ok(sim.events.some((e) => e.type === 'phoenixRevive'), 'Phoenix Core must emit phoenixRevive event');
+
+    // Clear Wave 1 -> replenishes phoenixCharges back to 1
+    for (let safety = 0; safety < 250; safety++) {
+      const aliveZ = sim.state.brawlers.filter((b) => b.team === 'red' && b.alive);
+      if (aliveZ.length === 0 && sim.state.horde.zombiesRemaining === 0) break;
+      for (const z of aliveZ) {
+        z.spawnProtectTimer = 0;
+        sim.applyDamage(z, 99999, player, false);
+      }
+      sim.step(mod.FIXED_DT, neutralInput());
+    }
+    if (sim.state.horde.augmentDraftActive) {
+      sim.selectHordeAugment(sim.state.horde.augmentChoices[0]);
+    }
+    assert.equal(player.phoenixCharges, 1, 'Wave clear in 1v1 Horde must replenish phoenixCharges to 1');
+
+    // Step into Wave 2, spend charge, clear shield, then verify 2nd lethal hit wipes
+    for (let t = 0; t < 260; t++) {
+      sim.step(mod.FIXED_DT, neutralInput());
+      if (sim.state.horde.wave === 2) break;
+    }
+    const z2 = sim.state.brawlers.find((b) => b.isZombie && b.alive);
+    player.spawnProtectTimer = 0;
+    player.spawnShieldTimer = 0;
+    player.shieldTimer = 0;
+    player.shieldHp = 0;
+    sim.applyDamage(player, 99999, z2, false);
+    assert.equal(player.alive, true);
+    assert.equal(player.phoenixCharges, 0);
+
+    player.spawnProtectTimer = 0;
+    player.spawnShieldTimer = 0;
+    player.shieldTimer = 0;
+    player.shieldHp = 0;
+    sim.applyDamage(player, 99999, z2, false);
+    sim.step(mod.FIXED_DT, neutralInput());
+    assert.equal(player.alive, false);
+    assert.equal(sim.state.phase, 'gameover');
+    assert.equal(sim.state.winner, 'red');
+  });
+
+  it('Endless Horde continues cleanly past Wave 5 into Wave 6 and Wave 7 with augments', () => {
+    const sim = startActiveMatch({ mode: 'horde', teamSize: 2, mapId: 'cavern', hordeEndless: true });
+    const player = sim.state.brawlers.find((b) => b.isPlayer);
+    assert.ok(sim.state.horde);
+    assert.equal(sim.state.horde.endless, true);
+
+    const clearWave = () => {
+      for (let safety = 0; safety < 250; safety++) {
+        const aliveZ = sim.state.brawlers.filter((b) => b.team === 'red' && b.alive);
+        if (aliveZ.length === 0 && sim.state.horde.zombiesRemaining === 0) break;
+        for (const z of aliveZ) {
+          z.spawnProtectTimer = 0;
+          sim.applyDamage(z, 99999, player, false);
+        }
+        sim.step(mod.FIXED_DT, neutralInput());
+      }
+    };
+
+    for (let w = 1; w <= 6; w++) {
+      for (let t = 0; t < 260 && sim.state.horde.wave < w; t++) {
+        sim.step(mod.FIXED_DT, neutralInput());
+      }
+      assert.equal(sim.state.horde.wave, w, `Expected wave ${w}`);
+      clearWave();
+      assert.equal(sim.state.phase, 'playing', `Endless mode must keep playing after wave ${w}`);
+      assert.equal(sim.state.horde.augmentDraftActive, true, `Endless mode must offer augment draft after wave ${w}`);
+      sim.selectHordeAugment(sim.state.horde.augmentChoices[0]);
+    }
+
+    // Advance into Wave 7
+    for (let t = 0; t < 260; t++) {
+      sim.step(mod.FIXED_DT, neutralInput());
+      if (sim.state.horde.wave === 7) break;
+    }
+    assert.equal(sim.state.horde.wave, 7, 'Endless Horde must reach Wave 7');
+    assert.ok(sim.state.horde.stageTitle.includes('ENDLESS'), `Expected ENDLESS stageTitle, got ${sim.state.horde.stageTitle}`);
+    assertAllFinite(sim, 'endless_wave7');
+  });
+
+  it('nexus control mode runs 2000 ticks with zero stuck bots near (11,18)', () => {
+    const sim = startActiveMatch({ mode: 'control', mapId: 'nexus', teamSize: 3, botComp: 'random' });
+    for (const b of sim.state.brawlers) b.isPlayer = false;
+    const bm = new mod.BotManager();
+    bm.reset(sim);
+
+    const track = new Map();
+    for (const b of sim.state.brawlers) {
+      track.set(b.id, { ax: b.x, ay: b.y, wish: 0 });
+    }
+    const stuckEvents = [];
+
+    for (let t = 0; t < 2000; t++) {
+      const inputs = bm.update(sim, mod.FIXED_DT);
+      sim.step(mod.FIXED_DT, inputs.get('player') ?? neutralInput(), inputs);
+      if (sim.state.phase === 'gameover') break;
+
+      for (const b of sim.state.brawlers) {
+        const tr = track.get(b.id);
+        if (!b.alive || b.stunTimer > 0 || (b.jumpAirTimer ?? 0) > 0) {
+          tr.ax = b.x;
+          tr.ay = b.y;
+          tr.wish = 0;
+          continue;
+        }
+        const inp = inputs.get(b.id);
+        if (inp && Math.hypot(inp.moveX, inp.moveY) > 0.25) {
+          tr.wish++;
+          if (Math.hypot(b.x - tr.ax, b.y - tr.ay) >= 14) {
+            tr.ax = b.x;
+            tr.ay = b.y;
+            tr.wish = 0;
+          } else if (tr.wish >= 120) {
+            stuckEvents.push({
+              id: b.id,
+              col: Math.floor(b.x / mod.TILE_SIZE),
+              row: Math.floor(b.y / mod.TILE_SIZE),
+            });
+            tr.wish = 0;
+          }
+        } else {
+          tr.ax = b.x;
+          tr.ay = b.y;
+          tr.wish = 0;
+        }
+      }
+    }
+    assert.equal(stuckEvents.length, 0, `Unexpected stuck events on nexus: ${JSON.stringify(stuckEvents)}`);
+    assertAllFinite(sim, 'nexus_regression');
+  });
+});

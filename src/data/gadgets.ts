@@ -91,9 +91,9 @@ export const GADGETS: Record<GadgetId, GadgetDef> = {
     id: 'medic_globalheal',
     classId: 'medic',
     name: 'Global Pulse',
-    shortDesc: 'Heal every ally for 27% of max HP.',
+    shortDesc: 'Heal every ally for 29% of max HP.',
     desc:
-      'A support pulse that instantly restores 27% of max HP to every ally on the field, including you.',
+      'A support pulse that instantly restores 29% of max HP to every ally on the field, including you.',
     icon: 'medic_globalheal.svg',
     cooldownSec: 12,
     colorHex: '#4ade80',

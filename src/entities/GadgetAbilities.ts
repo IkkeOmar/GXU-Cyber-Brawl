@@ -169,7 +169,7 @@ export function executeGadget(
     case 'brawler_adrenaline':
       caster.speedBuffTimer = Math.max(caster.speedBuffTimer, 4);
       caster.shieldTimer = Math.max(caster.shieldTimer, 4);
-      caster.shieldHp = Math.max(caster.shieldHp, 1050);
+      caster.shieldHp = Math.max(caster.shieldHp, 650);
       g.active = true;
       g.activeTimer = 4;
       ctx.spawnParticles(caster.x, caster.y, 16, def.colorHex, 'ring', 220, 9, 0.35);
@@ -389,7 +389,7 @@ function fireDamageBank(
     caster.gadget.active = false;
     caster.gadget.activeTimer = 0;
     caster.gadget.charge = 0;
-    const boltDamage = Math.max(500, Math.min(3500, stored));
+    const boltDamage = Math.max(650, Math.min(3500, stored));
     ctx.spawnProjectile({
       ownerId: caster.id,
       team: caster.team,
@@ -410,7 +410,7 @@ function fireDamageBank(
     ctx.spawnPopup(
       caster.x,
       caster.y,
-      stored > 0 ? `RELEASE ${boltDamage}` : 'PULSE 500',
+      stored > 0 ? `RELEASE ${boltDamage}` : 'PULSE 650',
       boltDamage,
       'status',
       def.colorHex
@@ -420,7 +420,7 @@ function fireDamageBank(
   }
 
   caster.gadget.active = true;
-  caster.gadget.activeTimer = 4;
+  caster.gadget.activeTimer = 5;
   caster.gadget.charge = 0;
   ctx.spawnPopup(caster.x, caster.y - 26, 'BANKING', 0, 'status', def.colorHex);
   ctx.spawnParticles(caster.x, caster.y, 14, def.colorHex, 'ring', 170, 9, 0.35);
@@ -457,7 +457,7 @@ function fireGlobalHeal(ctx: GadgetContext, caster: BrawlerState): void {
   for (let i = 0; i < ctx.brawlers.length; i++) {
     const a = ctx.brawlers[i];
     if (!a.alive || a.team !== caster.team) continue;
-    const amount = Math.round(a.maxHp * 0.27);
+    const amount = Math.round(a.maxHp * 0.29);
     ctx.applyHeal(a, amount, caster, false);
     ctx.spawnParticles(a.x, a.y, 10, def.colorHex, 'circle', 90, 7, 0.4);
   }
@@ -852,10 +852,10 @@ function fireDataWipe(ctx: GadgetContext, caster: BrawlerState): void {
   let stolen = 0;
 
   for (const t of enemiesInRadius(ctx, caster, radius)) {
-    const taken = t.superCharge * 0.35;
+    const taken = t.superCharge * 0.42;
     t.superCharge = Math.max(0, t.superCharge - taken);
     stolen += taken;
-    ctx.applyDamage(t, 450, caster, false);
+    ctx.applyDamage(t, 580, caster, false);
     ctx.spawnParticles(t.x, t.y, 6, def.colorHex, 'spark', 130, 6, 0.35);
   }
 

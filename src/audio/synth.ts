@@ -29,6 +29,7 @@ export type SynthSoundId =
   | 'augmentPick'
   | 'chainLightning'
   | 'thorns'
+  | 'phoenixRevive'
   | 'victory'
   | 'defeat';
 
@@ -742,6 +743,14 @@ class CyberSynthAudio {
       case 'thorns': {
         this.playTone('triangle', 320 * jitter, 640, 0.08, 0.16 * g, 0, pan);
         this.playNoise(0.07, 'highpass', 1800, 4200, 0.14 * g, 0, 1.5, pan);
+        break;
+      }
+      case 'phoenixRevive': {
+        this.playTone('sine', 165, 48, 0.36, 0.34 * g, 0, pan);
+        this.playNoise(0.28, 'bandpass', 600, 4600, 0.28 * g, 0.02, 1.8, pan);
+        this.playTone('sawtooth', 293.66, 587.33, 0.26, 0.22 * g, 0.04, pan);
+        this.playTone('triangle', 440, 880, 0.28, 0.22 * g, 0.1, pan);
+        this.playTone('sine', 587.33, 1174.66, 0.36, 0.24 * g, 0.16, pan);
         break;
       }
       case 'kill': {

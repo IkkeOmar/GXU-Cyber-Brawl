@@ -44,6 +44,7 @@ export interface CareerStats {
   bestStreak: number;
   bestHordeWave: number;
   bestHordeScore: number;
+  bestEndlessWave: number;
   classPlays: Partial<Record<ClassId, number>>;
   hordeClears: Partial<Record<ClassId, HordeClassClearRecord>>;
 }
@@ -258,6 +259,7 @@ export function getDefaultCareerStats(): CareerStats {
     bestStreak: 0,
     bestHordeWave: 0,
     bestHordeScore: 0,
+    bestEndlessWave: 0,
     classPlays: {},
     hordeClears: {},
   };
@@ -283,6 +285,7 @@ export function loadCareerStats(): CareerStats {
       bestStreak: Math.max(0, Number(parsed.bestStreak) || 0),
       bestHordeWave: Math.max(0, Number(parsed.bestHordeWave) || 0),
       bestHordeScore: Math.max(0, Number(parsed.bestHordeScore) || 0),
+      bestEndlessWave: Math.max(0, Number(parsed.bestEndlessWave) || 0),
       classPlays:
         parsed.classPlays && typeof parsed.classPlays === 'object'
           ? { ...parsed.classPlays }
@@ -309,6 +312,7 @@ export function recordCareerMatch(entry: {
   bestStreak?: number;
   hordeWave?: number;
   hordeScore?: number;
+  hordeEndless?: boolean;
   hordeCleared?: boolean;
   difficulty?: BotDifficulty;
 }): CareerStats {
@@ -331,6 +335,9 @@ export function recordCareerMatch(entry: {
   }
   if (entry.hordeScore && entry.hordeScore > stats.bestHordeScore) {
     stats.bestHordeScore = entry.hordeScore;
+  }
+  if (entry.hordeEndless && entry.hordeWave && entry.hordeWave > stats.bestEndlessWave) {
+    stats.bestEndlessWave = entry.hordeWave;
   }
   if (entry.hordeCleared) {
     const prev = stats.hordeClears[entry.classId] ?? {

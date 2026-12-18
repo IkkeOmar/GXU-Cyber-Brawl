@@ -121,6 +121,9 @@ export class Hud {
   private hordeStageTitleEl!: HTMLDivElement;
   private hordeSectorFillEl!: HTMLDivElement;
   private hordeSectorPctEl!: HTMLSpanElement;
+  private hordeStatusChipsEl!: HTMLDivElement;
+  private phoenixCorePillEl!: HTMLSpanElement;
+  private hordePerkBadgeEl!: HTMLSpanElement;
   private hordeAugmentsRowEl!: HTMLDivElement;
   private bossHpWrapEl!: HTMLDivElement;
   private bossNameEl!: HTMLSpanElement;
@@ -172,6 +175,7 @@ export class Hud {
   private lastControlKey = '';
   private lastHordeKey = '';
   private lastSectorKey = '';
+  private lastHordeChipsKey = '';
   private lastAugmentsKey = '';
   private lastDraftChoicesKey = '';
   private lastDraftTimerText = '';
@@ -204,6 +208,7 @@ export class Hud {
   private lastHordeBossEnraged = false;
   private lastHordeIntermission = false;
   private lastHyperSurge = false;
+  private lastPhoenixCharges = -1;
   private calloutExpiresAt = 0;
   private lastCalloutVisible = false;
 
@@ -366,7 +371,9 @@ export class Hud {
           ? 'BOUNTY • STAR HUNT'
           : snapshot.mode === 'control'
             ? 'CYBER CONTROL • KOTH'
-            : 'CYBER HORDE • CO-OP PVE';
+            : snapshot.horde?.endless
+              ? 'CYBER HORDE • ENDLESS'
+              : 'CYBER HORDE • CO-OP PVE';
     if (modeTagText !== this.lastModeTagText) {
       this.lastModeTagText = modeTagText;
       this.modeTagEl.textContent = modeTagText;
@@ -478,6 +485,7 @@ export class Hud {
     this.lastHordeBossEnraged = false;
     this.lastHordeIntermission = false;
     this.lastHyperSurge = false;
+    this.lastPhoenixCharges = -1;
     this.calloutExpiresAt = 0;
     this.lastCalloutVisible = false;
     this.calloutBannerEl.classList.add('hidden');
@@ -485,7 +493,7 @@ export class Hud {
 
   private triggerCallout(
     text: string,
-    variant: 'default' | 'overcharge' | 'control' = 'default'
+    variant: 'default' | 'overcharge' | 'control' | 'phoenix' = 'default'
   ): void {
     this.calloutBannerEl.textContent = text;
     this.calloutBannerEl.className =
@@ -493,7 +501,9 @@ export class Hud {
         ? 'hud-callout-banner hud-callout-banner--overcharge'
         : variant === 'control'
           ? 'hud-callout-banner hud-callout-banner--control'
-          : 'hud-callout-banner';
+          : variant === 'phoenix'
+            ? 'hud-callout-banner hud-callout-banner--phoenix'
+            : 'hud-callout-banner';
     this.calloutExpiresAt = performance.now() + 2200;
     this.lastCalloutVisible = true;
   }
@@ -534,6 +544,17 @@ export class Hud {
         this.triggerCallout('⚡ OVERCHARGE ACTIVE (+20% DMG / +15% SPD)', 'overcharge');
       }
       this.lastOvercharged = overcharged;
+
+      if (snapshot.mode === 'horde') {
+        if (
+          this.lastPhoenixCharges > 0 &&
+          player.phoenixCharges < this.lastPhoenixCharges &&
+          player.alive
+        ) {
+          this.triggerCallout('🔥 PHOENIX REBOOT!', 'phoenix');
+        }
+        this.lastPhoenixCharges = player.phoenixCharges;
+      }
     }
 
     if (snapshot.controlZone) {
@@ -558,12 +579,13 @@ export class Hud {
 
     if (snapshot.mode === 'horde' && snapshot.horde) {
       const h = snapshot.horde;
+      const waveTag = h.endless && h.wave > 5 ? `ENDLESS W${h.wave}` : `WAVE ${h.wave}/${h.maxWaves}`;
       if (h.bossActive && !this.lastHordeBoss) {
         this.triggerCallout(`⚠ BOSS INCOMING: ${h.bossName.toUpperCase()}!`);
       } else if (h.bossActive && h.bossEnraged && !this.lastHordeBossEnraged) {
         this.triggerCallout(`🔥 ${h.bossName.toUpperCase()} ENRAGED!`);
       } else if (h.wave > this.lastHordeWave && h.wave > 0) {
-        this.triggerCallout(`☠ WAVE ${h.wave}/${h.maxWaves} INCOMING!`, 'control');
+        this.triggerCallout(`☠ ${waveTag} INCOMING!`, 'control');
       } else if (h.intermissionTimer > 0 && !this.lastHordeIntermission && h.wave > 0) {
         this.triggerCallout(`✔ WAVE ${h.wave} CLEARED! (+45% HP)`, 'overcharge');
       }
@@ -590,6 +612,10 @@ export class Hud {
         this.lastSectorKey = 'hidden';
         this.hordeSectorWrapEl.classList.add('hidden');
       }
+      if (this.lastHordeChipsKey !== 'hidden') {
+        this.lastHordeChipsKey = 'hidden';
+        this.hordeStatusChipsEl.classList.add('hidden');
+      }
       if (this.lastAugmentsKey !== 'hidden') {
         this.lastAugmentsKey = 'hidden';
         this.hordeAugmentsRowEl.classList.add('hidden');
@@ -603,6 +629,38 @@ export class Hud {
         this.bossHpWrapEl.classList.add('hidden');
       }
       return;
+    }
+
+    const player = snapshot.player;
+    let blueCount = 0;
+    for (let i = 0; i < snapshot.brawlers.length; i++) {
+      if (snapshot.brawlers[i].team === 'blue') blueCount++;
+    }
+    const showPhoenix = Boolean(player && blueCount === 1);
+    const phoenixCharges = player?.phoenixCharges ?? 0;
+    const perkClass = player?.classId ?? 'brawler';
+    const chipsKey = `${showPhoenix ? phoenixCharges : -1}|${perkClass}`;
+    if (chipsKey !== this.lastHordeChipsKey) {
+      this.lastHordeChipsKey = chipsKey;
+      this.hordeStatusChipsEl.classList.remove('hidden');
+      if (showPhoenix) {
+        this.phoenixCorePillEl.classList.remove('hidden');
+        this.phoenixCorePillEl.classList.toggle('is-spent', phoenixCharges <= 0);
+        this.phoenixCorePillEl.textContent =
+          phoenixCharges > 0 ? '🔥 PHOENIX CORE: READY' : '🔥 PHOENIX: SPENT';
+      } else {
+        this.phoenixCorePillEl.classList.add('hidden');
+      }
+      const pDef = CLASSES[perkClass];
+      if (pDef?.hordePerk) {
+        this.hordePerkBadgeEl.classList.remove('hidden');
+        this.hordePerkBadgeEl.style.setProperty('--perk-color', pDef.hordePerk.colorHex);
+        this.hordePerkBadgeEl.textContent = `⚡ ${pDef.hordePerk.title.toUpperCase()}`;
+        this.hordePerkBadgeEl.dataset.tooltipTitle = `Cyber-Mod: ${pDef.hordePerk.title}`;
+        this.hordePerkBadgeEl.dataset.tooltip = pDef.hordePerk.summary;
+      } else {
+        this.hordePerkBadgeEl.classList.add('hidden');
+      }
     }
 
     const sectorPct = Math.max(0, Math.min(100, Math.round(h.sectorProgress)));
@@ -688,11 +746,13 @@ export class Hud {
 
     const interText =
       h.intermissionTimer > 0 ? `NEXT WAVE ${h.intermissionTimer.toFixed(1)}s` : '';
-    const hordeKey = `${h.wave}|${h.maxWaves}|${h.zombiesRemaining}|${h.totalWaveZombies}|${interText}`;
+    const waveDisplay =
+      h.endless && h.wave > 5 ? `ENDLESS W${h.wave}` : `WAVE ${h.wave}/${h.maxWaves}`;
+    const hordeKey = `${waveDisplay}|${h.zombiesRemaining}|${h.totalWaveZombies}|${interText}`;
     if (hordeKey !== this.lastHordeKey) {
       this.lastHordeKey = hordeKey;
       this.hordeBarEl.classList.remove('hidden');
-      this.hordeWaveEl.textContent = `WAVE ${h.wave}/${h.maxWaves}`;
+      this.hordeWaveEl.textContent = waveDisplay;
       this.hordeRemainingEl.textContent = `LEFT: ${h.zombiesRemaining}/${h.totalWaveZombies}`;
       this.hordeIntermissionEl.textContent = interText;
       this.hordeIntermissionEl.classList.toggle('hidden', interText.length === 0);
@@ -1160,6 +1220,7 @@ export class Hud {
           bestStreak: playerState?.killStreak ?? 0,
           hordeWave: snapshot.mode === 'horde' ? snapshot.horde?.wave : undefined,
           hordeScore: snapshot.mode === 'horde' ? snapshot.horde?.score : undefined,
+          hordeEndless: snapshot.mode === 'horde' ? Boolean(snapshot.horde?.endless) : false,
           hordeCleared,
           difficulty,
         })
@@ -1193,9 +1254,11 @@ export class Hud {
         ? Math.round((career.wins / career.matchesPlayed) * 100)
         : 0;
     const fourthCell =
-      snapshot.mode === 'horde' || career.bestHordeWave > 0
-        ? `<div class="career-summary-cell"><span class="career-summary-cell__val">W${career.bestHordeWave} (${career.bestHordeScore})</span><span class="career-summary-cell__lbl">Best Horde</span></div>`
-        : `<div class="career-summary-cell"><span class="career-summary-cell__val">${career.bestStreak}</span><span class="career-summary-cell__lbl">Best Streak</span></div>`;
+      snapshot.mode === 'horde' && (snapshot.horde?.endless || career.bestEndlessWave > 0)
+        ? `<div class="career-summary-cell"><span class="career-summary-cell__val">W${career.bestEndlessWave}</span><span class="career-summary-cell__lbl">Best Endless</span></div>`
+        : snapshot.mode === 'horde' || career.bestHordeWave > 0
+          ? `<div class="career-summary-cell"><span class="career-summary-cell__val">W${career.bestHordeWave} (${career.bestHordeScore})</span><span class="career-summary-cell__lbl">Best Horde</span></div>`
+          : `<div class="career-summary-cell"><span class="career-summary-cell__val">${career.bestStreak}</span><span class="career-summary-cell__lbl">Best Streak</span></div>`;
     this.careerSummaryEl.innerHTML = `
       <div class="career-summary-cell"><span class="career-summary-cell__val">${career.wins}W - ${career.losses}L</span><span class="career-summary-cell__lbl">Career (${winPct}%)</span></div>
       <div class="career-summary-cell"><span class="career-summary-cell__val">${career.kills}/${career.deaths}/${career.assists}</span><span class="career-summary-cell__lbl">Career K/D/A</span></div>
@@ -1298,6 +1361,15 @@ export class Hud {
     sectorRow.append(sectorTrack, this.hordeSectorPctEl);
     this.hordeSectorWrapEl.append(this.hordeStageTitleEl, sectorRow);
 
+    this.hordeStatusChipsEl = document.createElement('div');
+    this.hordeStatusChipsEl.className = 'horde-status-chips hidden';
+    this.phoenixCorePillEl = document.createElement('span');
+    this.phoenixCorePillEl.className = 'phoenix-core-pill hidden';
+    this.hordePerkBadgeEl = document.createElement('span');
+    this.hordePerkBadgeEl.className = 'horde-perk-badge hidden';
+    this.hordePerkBadgeEl.tabIndex = 0;
+    this.hordeStatusChipsEl.append(this.phoenixCorePillEl, this.hordePerkBadgeEl);
+
     this.hordeAugmentsRowEl = document.createElement('div');
     this.hordeAugmentsRowEl.className = 'horde-augments-row hidden';
 
@@ -1324,6 +1396,7 @@ export class Hud {
       this.controlBarEl,
       this.hordeSectorWrapEl,
       this.hordeBarEl,
+      this.hordeStatusChipsEl,
       this.hordeAugmentsRowEl,
       this.bossHpWrapEl,
       this.winBannerEl

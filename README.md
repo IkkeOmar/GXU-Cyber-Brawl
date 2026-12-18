@@ -100,7 +100,7 @@ All gadgets have a **10 second cooldown** (Proximity Mines uses a per-mine recha
 
 | Gadget | Effect |
 | :--- | :--- |
-| **Global Pulse** | Instantly restores 27% of max HP to **every** ally on the field, including you. |
+| **Global Pulse** | Instantly restores 29% of max HP to **every** ally on the field, including you. |
 | **Red Circuit** | For 7s your weapon turns red: every damage you deal to an enemy is redirected as healing to your most wounded ally (or the nearest one). With no ally close, you heal yourself instead. |
 | **Nano Barrier** | A 4-tile nanite barrier for 5s that grants every ally inside it a 1200 HP shield. |
 
@@ -201,13 +201,13 @@ Gadgets fire on **Q** (or **G**), or by clicking the **GADGET** button in the HU
 | Class | Role | HP | Damage | Range | Ammo | Reload | Primary Attack | Super Ability |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- | :--- |
 | **Cyber-Brawler** | Fighter | 5800 | 870 | 3.7t | 3 | 1.45s | **Cyber Combo** — wide melee cone | **Whirlwind Spin** — 1250 AOE dmg + 30% speed (2s) |
-| **Defender Mech** | Tank | 7050 | 955 | 2.6t | 3 | 1.40s | **Heavy Cleave** — heavy frontal arc | **Shockwave Slam** — 780 dmg + knockback + 3s team shield |
-| **Cyber-Medic** | Support | 3900 | 650 | 7.0t | 3 | 1.45s | **Bio-Pulse Bolt** — heals allies (710) / Bio-Poison (75/0.75s) | **Heal Drone** — 540 HP/s in 3.5t green ring (4s) |
+| **Defender Mech** | Tank | 6950 | 940 | 2.6t | 3 | 1.40s | **Heavy Cleave** — heavy frontal arc | **Shockwave Slam** — 780 dmg + knockback + 3s team shield |
+| **Cyber-Medic** | Support | 4000 | 650 | 7.0t | 3 | 1.45s | **Bio-Pulse Bolt** — heals allies (735) / Bio-Poison (75/0.75s) | **Heal Drone** — 540 HP/s in 3.5t green ring (4s) |
 | **Neon Assassin** | Rogue | 4200 | 900 | 3.2t | 4 | 1.08s | **Shadow Combo** — 1st/last dash (860) + middle slashes (940) + Venom Poison | **Shadow Smoke Nova** — 2.5s invis + speed + 8 piercing shurikens (760 + Poison) |
 | **Cyber-Hunter** | Sniper | 2900 | 1400 | 9.0t | 1 | 2.14s | **Railgun Shot** — high-velocity thin slug | **Laser Pierce** — 1850 dmg beam (11.0t) piercing walls & foes |
 | **Hazard** | AOE Bomber | 3900 | 875 | 6.6t | 2 | 1.62s | **Lobbed Bomb** — lobs over walls + Burn (90/0.75s) | **Cluster Barrage** — 1250 dmg cap + Burn + breaks crates |
-| **Jester** | Trickster | 4650 | 940 | 6.2t | 3 | 1.30s | **Chaos Arsenal** — random Shotgun / Collimated Gun (880) / Slash (980) | **Random Cyber-Box** — Smoke Invis, Stun Pulse, Speed+Heal, or Plasma Blast |
-| **Glitcher** | Disruptor | 4650 | 720 | 7.0t | 3 | 1.48s | **Shock Mine** — 2.5s persistent electric zone | **Gravity Well** — 4t escapable vortex (2s) + 650 dmg |
+| **Jester** | Trickster | 4750 | 965 | 6.2t | 3 | 1.30s | **Chaos Arsenal** — random Shotgun / Collimated Gun (880) / Slash (980) | **Random Cyber-Box** — Smoke Invis, Stun Pulse, Speed+Heal, or Plasma Blast |
+| **Glitcher** | Disruptor | 4300 | 625 | 7.0t | 3 | 1.48s | **Shock Mine** — 2.5s persistent electric zone | **Gravity Well** — 4t escapable vortex (2s) + 650 dmg |
 
 ---
 
@@ -217,7 +217,7 @@ Gadgets fire on **Q** (or **G**), or by clicking the **GADGET** button in the HU
   - **Core Grab:** Energy Cores spawn at the central core tile with late-game acceleration (`6.5s` → `5.2s` → `4.2s`). Hold 10+ team cores to start a 15s win countdown (or lead at timer zero). Eliminated carriers drop their held cores.
   - **Star-Bounty:** High-tempo elimination hunt where every brawler carries a `★ 2–7` star bounty that rises with kills. First team to 25 stars (or leader at 2:00) wins; faster 3s respawns and +15% Super charge rate.
   - **Cyber Control:** King of the Hill — hold the central capture zone uncontested to advance `0→100%` (faster with 2+ allies). Contested zones pause; contesting at 99% or 0:00 triggers **Overtime**.
-  - **Cyber Horde (PvE):** Co-op PvE survival where your Blue squad (1–3 players/bots) fights a handcrafted 5-stage Sector Stabilization arc (`0→100%`) of Corrupted Cyber-Zombies (`Runner`, `Spitter`, `Brute`) with **Zombie Supply Drops** (Nano-Medkits & Overcharge pickups), Apex Bosses on Waves 3 (`Apex Corrupted Mech`) and 5 (`Omega Abomination`), **Class Cyber-Mods** (unique PvE passive/upgrade per class), **Between-Wave Cyber-Augment Drafts** (`1`/`2`/`3` pick 1 of 3 stackable augments), and persistent **PvE Mastery (`0/8` classes + `RECRUIT` → `CYBER LEGEND` rank tiers)**.
+  - **Cyber Horde (PvE):** Co-op PvE survival where your Blue squad (1–3 players/bots) fights a handcrafted 5-stage Sector Stabilization arc (`0→100%`) of Corrupted Cyber-Zombies (`Runner`, `Spitter`, `Brute`) with **Zombie Supply Drops** (Nano-Medkits & Overcharge pickups), Apex Bosses on Waves 3 (`Apex Corrupted Mech`) and 5 (`Omega Abomination`), **Class Cyber-Mods** (unique PvE passive/upgrade per class), **Between-Wave Cyber-Augment Drafts** (`1`/`2`/`3` pick 1 of 3 stackable augments), **1v1 Solo Phoenix Core** (lethal-hit EMP second-wind revive, replenished each wave), **Endless Overdrive (Wave 6+)** toggle, and persistent **PvE Mastery (`0/8` classes + `RECRUIT` → `CYBER LEGEND` rank tiers + Best Endless Wave)**.
 - **Arena Mechanics & Combat Feel:**
   - **Jump Pads & Overcharge Nodes:** Symmetrical Jump Pads launch brawlers in a parabolic arc over walls/zones (4s pad cooldown); Overcharge Nodes grant 8s of `+20%` damage, `+15%` speed, and `+25%` reload speed.
   - **Tactical HUD & Post-Match:** Live ~16 Hz Tactical Minimap, kill-feed with class icons, multikill/streak/event banners, MVP spotlight card + full K/D/A/Damage/Healing/Objective scoreboard, and persistent `localStorage` career stats.

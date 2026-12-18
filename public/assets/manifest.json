@@ -1,41 +1,125 @@
 {
-  "version": "2.0.0",
+  "version": "2.1.0",
   "style": "dark-cyberpunk-comic-ink-hd",
   "spriteMeta": {
-    "size": [256, 256],
+    "size": [
+      256,
+      256
+    ],
     "facingAngle": "front-three-quarter",
     "facingNote": "HD 256x256 sprites face front-three-quarter toward camera (matching concept art); mirror horizontally (scale.x = -1) for left/right movement."
   },
   "portraitMeta": {
-    "size": [256, 256]
+    "size": [
+      256,
+      256
+    ]
   },
   "tileMeta": {
-    "size": [128, 128],
+    "size": [
+      128,
+      128
+    ],
     "worldTileSize": 48,
     "projection": "2.5d-top-down"
   },
   "mapPreviewMeta": {
-    "size": [320, 180]
+    "size": [
+      320,
+      180
+    ]
   },
   "sprites": {
-    "brawler": { "path": "./assets/sprites/brawler.png", "width": 256, "height": 256, "facingAngle": "front-three-quarter" },
-    "mech": { "path": "./assets/sprites/mech.png", "width": 256, "height": 256, "facingAngle": "front-three-quarter" },
-    "medic": { "path": "./assets/sprites/medic.png", "width": 256, "height": 256, "facingAngle": "front-three-quarter" },
-    "assassin": { "path": "./assets/sprites/assassin.png", "width": 256, "height": 256, "facingAngle": "front-three-quarter" },
-    "hunter": { "path": "./assets/sprites/hunter.png", "width": 256, "height": 256, "facingAngle": "front-three-quarter" },
-    "hazard": { "path": "./assets/sprites/hazard.png", "width": 256, "height": 256, "facingAngle": "front-three-quarter" },
-    "jester": { "path": "./assets/sprites/jester.png", "width": 256, "height": 256, "facingAngle": "front-three-quarter" },
-    "glitcher": { "path": "./assets/sprites/glitcher.png", "width": 256, "height": 256, "facingAngle": "front-three-quarter" }
+    "brawler": {
+      "path": "./assets/sprites/brawler.png",
+      "width": 256,
+      "height": 256,
+      "facingAngle": "front-three-quarter"
+    },
+    "mech": {
+      "path": "./assets/sprites/mech.png",
+      "width": 256,
+      "height": 256,
+      "facingAngle": "front-three-quarter"
+    },
+    "medic": {
+      "path": "./assets/sprites/medic.png",
+      "width": 256,
+      "height": 256,
+      "facingAngle": "front-three-quarter"
+    },
+    "assassin": {
+      "path": "./assets/sprites/assassin.png",
+      "width": 256,
+      "height": 256,
+      "facingAngle": "front-three-quarter"
+    },
+    "hunter": {
+      "path": "./assets/sprites/hunter.png",
+      "width": 256,
+      "height": 256,
+      "facingAngle": "front-three-quarter"
+    },
+    "hazard": {
+      "path": "./assets/sprites/hazard.png",
+      "width": 256,
+      "height": 256,
+      "facingAngle": "front-three-quarter"
+    },
+    "jester": {
+      "path": "./assets/sprites/jester.png",
+      "width": 256,
+      "height": 256,
+      "facingAngle": "front-three-quarter"
+    },
+    "glitcher": {
+      "path": "./assets/sprites/glitcher.png",
+      "width": 256,
+      "height": 256,
+      "facingAngle": "front-three-quarter"
+    }
   },
   "portraits": {
-    "brawler": { "path": "./assets/portraits/brawler.png", "width": 256, "height": 256 },
-    "mech": { "path": "./assets/portraits/mech.png", "width": 256, "height": 256 },
-    "medic": { "path": "./assets/portraits/medic.png", "width": 256, "height": 256 },
-    "assassin": { "path": "./assets/portraits/assassin.png", "width": 256, "height": 256 },
-    "hunter": { "path": "./assets/portraits/hunter.png", "width": 256, "height": 256 },
-    "hazard": { "path": "./assets/portraits/hazard.png", "width": 256, "height": 256 },
-    "jester": { "path": "./assets/portraits/jester.png", "width": 256, "height": 256 },
-    "glitcher": { "path": "./assets/portraits/glitcher.png", "width": 256, "height": 256 }
+    "brawler": {
+      "path": "./assets/portraits/brawler.png",
+      "width": 256,
+      "height": 256
+    },
+    "mech": {
+      "path": "./assets/portraits/mech.png",
+      "width": 256,
+      "height": 256
+    },
+    "medic": {
+      "path": "./assets/portraits/medic.png",
+      "width": 256,
+      "height": 256
+    },
+    "assassin": {
+      "path": "./assets/portraits/assassin.png",
+      "width": 256,
+      "height": 256
+    },
+    "hunter": {
+      "path": "./assets/portraits/hunter.png",
+      "width": 256,
+      "height": 256
+    },
+    "hazard": {
+      "path": "./assets/portraits/hazard.png",
+      "width": 256,
+      "height": 256
+    },
+    "jester": {
+      "path": "./assets/portraits/jester.png",
+      "width": 256,
+      "height": 256
+    },
+    "glitcher": {
+      "path": "./assets/portraits/glitcher.png",
+      "width": 256,
+      "height": 256
+    }
   },
   "tiles": {
     "cavern": {
@@ -71,10 +155,26 @@
     }
   },
   "maps": {
-    "cavern": { "path": "./assets/maps/cavern_preview.png", "width": 320, "height": 180 },
-    "void": { "path": "./assets/maps/void_preview.png", "width": 320, "height": 180 },
-    "foundry": { "path": "./assets/maps/foundry_preview.png", "width": 320, "height": 180 },
-    "nexus": { "path": "./assets/maps/nexus_preview.png", "width": 320, "height": 180 }
+    "cavern": {
+      "path": "./assets/maps/cavern_preview.png",
+      "width": 320,
+      "height": 180
+    },
+    "void": {
+      "path": "./assets/maps/void_preview.png",
+      "width": 320,
+      "height": 180
+    },
+    "foundry": {
+      "path": "./assets/maps/foundry_preview.png",
+      "width": 320,
+      "height": 180
+    },
+    "nexus": {
+      "path": "./assets/maps/nexus_preview.png",
+      "width": 320,
+      "height": 180
+    }
   },
   "icons": {
     "pwa": {
@@ -99,6 +199,127 @@
       "map": "./assets/icons/map.svg",
       "difficulty": "./assets/icons/difficulty.svg",
       "mode": "./assets/icons/mode.svg"
+    }
+  },
+  "spriteSheetMeta": {
+    "frameWidth": 160,
+    "frameHeight": 160,
+    "frameCount": 4,
+    "layout": [
+      "idle",
+      "walkL",
+      "walkR",
+      "attack"
+    ],
+    "sheetSize": [
+      640,
+      160
+    ]
+  },
+  "spriteSheets": {
+    "brawler": {
+      "path": "./assets/sprites/brawler_sheet.png",
+      "width": 640,
+      "height": 160,
+      "frameWidth": 160,
+      "frameHeight": 160,
+      "frames": [
+        "idle",
+        "walkL",
+        "walkR",
+        "attack"
+      ]
+    },
+    "mech": {
+      "path": "./assets/sprites/mech_sheet.png",
+      "width": 640,
+      "height": 160,
+      "frameWidth": 160,
+      "frameHeight": 160,
+      "frames": [
+        "idle",
+        "walkL",
+        "walkR",
+        "attack"
+      ]
+    },
+    "medic": {
+      "path": "./assets/sprites/medic_sheet.png",
+      "width": 640,
+      "height": 160,
+      "frameWidth": 160,
+      "frameHeight": 160,
+      "frames": [
+        "idle",
+        "walkL",
+        "walkR",
+        "attack"
+      ]
+    },
+    "assassin": {
+      "path": "./assets/sprites/assassin_sheet.png",
+      "width": 640,
+      "height": 160,
+      "frameWidth": 160,
+      "frameHeight": 160,
+      "frames": [
+        "idle",
+        "walkL",
+        "walkR",
+        "attack"
+      ]
+    },
+    "hunter": {
+      "path": "./assets/sprites/hunter_sheet.png",
+      "width": 640,
+      "height": 160,
+      "frameWidth": 160,
+      "frameHeight": 160,
+      "frames": [
+        "idle",
+        "walkL",
+        "walkR",
+        "attack"
+      ]
+    },
+    "hazard": {
+      "path": "./assets/sprites/hazard_sheet.png",
+      "width": 640,
+      "height": 160,
+      "frameWidth": 160,
+      "frameHeight": 160,
+      "frames": [
+        "idle",
+        "walkL",
+        "walkR",
+        "attack"
+      ]
+    },
+    "jester": {
+      "path": "./assets/sprites/jester_sheet.png",
+      "width": 640,
+      "height": 160,
+      "frameWidth": 160,
+      "frameHeight": 160,
+      "frames": [
+        "idle",
+        "walkL",
+        "walkR",
+        "attack"
+      ]
+    },
+    "glitcher": {
+      "path": "./assets/sprites/glitcher_sheet.png",
+      "width": 640,
+      "height": 160,
+      "frameWidth": 160,
+      "frameHeight": 160,
+      "frames": [
+        "idle",
+        "walkL",
+        "walkR",
+        "attack"
+      ]
     }
   }
 }

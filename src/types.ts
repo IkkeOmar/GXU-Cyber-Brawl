@@ -236,6 +236,8 @@ export interface BrawlerState {
   zombieArchetype: ZombieArchetype | null;
   /** Stacked PvE Cyber-Augments acquired during a 'horde' run (empty in PvP). */
   hordeAugments: HordeAugmentId[];
+  /** Solo Horde Phoenix Core revives remaining (1 in 1v1 Horde, 0 otherwise). */
+  phoenixCharges: number;
   jesterCycle: 0 | 1 | 2;
   jesterMode: JesterMode;
   jesterBoxState: JesterBoxState;
@@ -443,6 +445,8 @@ export interface MatchConfig {
   difficulty: BotDifficulty;
   botComp: BotComp;
   playerName?: string;
+  /** Endless Overdrive mode for Cyber Horde (continues infinitely into Wave 6+). */
+  hordeEndless?: boolean;
 }
 
 export type MatchPhase = 'lobby' | 'countdown' | 'playing' | 'gameover';
@@ -570,6 +574,7 @@ export interface HordeState {
   augmentChoices: HordeAugmentId[];
   augmentTimer: number;
   selectedAugments: HordeAugmentId[];
+  endless: boolean;
 }
 
 export interface BrawlerMatchStats {
@@ -728,6 +733,7 @@ export interface SimulationEvent {
     | 'augmentPick'
     | 'chainLightning'
     | 'thorns'
+    | 'phoenixRevive'
     | 'victory'
     | 'defeat';
   x?: number;

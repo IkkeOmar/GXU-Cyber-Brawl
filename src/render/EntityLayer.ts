@@ -13,6 +13,13 @@ import type {
 } from '../types';
 
 export type SpriteTextureMap = Partial<Record<ClassId, Texture>>;
+export interface SpriteAnimationFrames {
+  idle: Texture;
+  walkL: Texture;
+  walkR: Texture;
+  attack: Texture;
+}
+export type SpriteAnimationMap = Partial<Record<ClassId, SpriteAnimationFrames>>;
 export type LightPoolEmitter = (
   x: number,
   y: number,
@@ -33,6 +40,7 @@ interface BrawlerVisual {
   burnEmitTimer: number;
   poisonEmitTimer: number;
   regenEmitTimer: number;
+  afterimageTimer: number;
   displayHpPct: number;
   lastName: string;
   lastAmmoLabel: string;
@@ -52,6 +60,14 @@ interface BrawlerVisual {
   telegraphGfx: Graphics;
   telegraphText: Text;
   targetTelegraphGfx: Graphics;
+}
+
+interface AfterimageSlot {
+  active: boolean;
+  elapsed: number;
+  duration: number;
+  startAlpha: number;
+  sprite: Sprite;
 }
 
 interface StepDust {
@@ -87,6 +103,7 @@ const ZOMBIE_RING_HEX = 0x4ade80;
 const BOSS_RING_HEX = 0xef4444;
 const MAX_STEP_DUST = 56;
 const MAX_STATUS_MOTES = 108;
+const MAX_AFTERIMAGES = 24;
 
 const SPRITE_HEIGHT_BY_CLASS: Record<ClassId, number> = {
   brawler: 76,
@@ -131,10 +148,13 @@ export class EntityLayer {
   private readonly statusMoteGfx = new Graphics();
   private readonly statusMotePool: StatusMote[] = [];
   private statusMoteCursor = 0;
+  private readonly afterimagePool: AfterimageSlot[] = [];
+  private afterimageCursor = 0;
   private readonly activeIds = new Set<string>();
   private readonly hexPts: number[] = new Array(12).fill(0);
 
   private textures: SpriteTextureMap = {};
+  private animTextures: SpriteAnimationMap = {};
   private shadowTexture: Texture = Texture.EMPTY;
   private quality: GraphicsQuality = 'high';
   private visuals = new Map<string, BrawlerVisual>();
@@ -177,6 +197,20 @@ export class EntityLayer {
         color: 0xff7b29,
       });
     }
+
+    for (let i = 0; i < MAX_AFTERIMAGES; i++) {
+      const sprite = new Sprite(Texture.EMPTY);
+      sprite.anchor.set(0.5, 0.93);
+      sprite.visible = false;
+      this.ySortContainer.addChild(sprite);
+      this.afterimagePool.push({
+        active: false,
+        elapsed: 0,
+        duration: 0.22,
+        startAlpha: 0.42,
+        sprite,
+      });
+    }
   }
 
   public setShadowTexture(tex: Texture): void {
@@ -188,16 +222,105 @@ export class EntityLayer {
 
   public setQuality(quality: GraphicsQuality): void {
     this.quality = quality;
+    if (quality === 'low') {
+      for (let i = 0; i < MAX_AFTERIMAGES; i++) {
+        this.afterimagePool[i].active = false;
+        this.afterimagePool[i].sprite.visible = false;
+      }
+    }
   }
 
   public setTextures(textures: SpriteTextureMap): void {
     this.textures = textures;
     for (const v of this.visuals.values()) {
-      const tex = this.textures[v.classId];
+      const tex = this.animTextures[v.classId]?.idle ?? this.textures[v.classId];
       if (tex && v.sprite.texture !== tex) {
         v.sprite.texture = tex;
         v.flashSprite.texture = tex;
       }
+    }
+  }
+
+  public setAnimationTextures(anims: SpriteAnimationMap): void {
+    this.animTextures = anims;
+    for (const v of this.visuals.values()) {
+      const tex = this.animTextures[v.classId]?.idle ?? this.textures[v.classId];
+      if (tex && v.sprite.texture !== tex) {
+        v.sprite.texture = tex;
+        v.flashSprite.texture = tex;
+      }
+    }
+  }
+
+  private resolveFrameTexture(
+    classId: ClassId,
+    isMoving: boolean,
+    walkDistance: number,
+    atkTimer: number,
+    atkNorm: number
+  ): Texture {
+    const anim = this.animTextures[classId];
+    if (!anim) {
+      return this.textures[classId] ?? Texture.EMPTY;
+    }
+    if (atkTimer > 0.005) {
+      // Mech holds windup frame during initial 25% pullback, then snaps to power-cleave pose
+      if (classId === 'mech' && atkNorm > 0.75) {
+        return anim.walkR;
+      }
+      return anim.attack;
+    }
+    if (isMoving) {
+      const phase = Math.floor((walkDistance * 0.075) % 4);
+      if (phase === 0) return anim.walkL;
+      if (phase === 2) return anim.walkR;
+      return anim.idle;
+    }
+    return anim.idle;
+  }
+
+  private spawnAfterimage(
+    tex: Texture,
+    x: number,
+    y: number,
+    scaleX: number,
+    scaleY: number,
+    rot: number,
+    skewX: number,
+    tint: number,
+    startAlpha = 0.42
+  ): void {
+    if (this.quality === 'low' || tex === Texture.EMPTY) return;
+    const slot = this.afterimagePool[this.afterimageCursor];
+    this.afterimageCursor = (this.afterimageCursor + 1) % MAX_AFTERIMAGES;
+    slot.active = true;
+    slot.elapsed = 0;
+    slot.duration = 0.22;
+    slot.startAlpha = startAlpha;
+    const s = slot.sprite;
+    if (s.texture !== tex) s.texture = tex;
+    s.position.set(x, y);
+    s.scale.set(scaleX, scaleY);
+    s.rotation = rot;
+    s.skew.set(skewX, 0);
+    s.tint = tint;
+    s.alpha = startAlpha;
+    s.zIndex = Math.max(0, y - 4);
+    s.visible = true;
+  }
+
+  private updateAfterimages(dt: number): void {
+    for (let i = 0; i < MAX_AFTERIMAGES; i++) {
+      const slot = this.afterimagePool[i];
+      if (!slot.active) continue;
+      slot.elapsed += dt;
+      if (slot.elapsed >= slot.duration) {
+        slot.active = false;
+        slot.sprite.visible = false;
+        continue;
+      }
+      const t = slot.elapsed / slot.duration;
+      slot.sprite.alpha = slot.startAlpha * (1 - t);
     }
   }
 
@@ -369,6 +492,7 @@ export class EntityLayer {
     this.activeIds.clear();
     this.updateStepDust(dt);
     this.updateStatusMotes(dt);
+    this.updateAfterimages(dt);
 
     for (let i = 0; i < brawlers.length; i++) {
       const b = brawlers[i];
@@ -380,14 +504,8 @@ export class EntityLayer {
         this.visuals.set(b.id, vis);
       }
 
-      const desiredTex = this.textures[b.classId] ?? Texture.EMPTY;
       if (vis.classId !== b.classId) {
         vis.classId = b.classId;
-        vis.sprite.texture = desiredTex;
-        vis.flashSprite.texture = desiredTex;
-      } else if (desiredTex !== Texture.EMPTY && vis.sprite.texture !== desiredTex) {
-        vis.sprite.texture = desiredTex;
-        vis.flashSprite.texture = desiredTex;
       }
 
       const hiddenEnemy = b.team !== viewerTeam && !b.visibleToEnemy;
@@ -577,34 +695,65 @@ export class EntityLayer {
 
       if (atkTimer > 0) {
         if (b.classId === 'brawler') {
-          lungeMag = 14 * atkWave;
+          lungeMag = 15 * atkWave;
           attackStretchX = 1 + 0.16 * atkWave;
           attackStretchY = 1 - 0.08 * atkWave;
           attackTilt = vis.attackSwingParity * 0.22 * atkWave;
           attackSkewX = vis.attackSwingParity * 0.12 * atkWave;
         } else if (b.classId === 'mech') {
           const sweep = atkNorm > 0.65 ? -(atkNorm - 0.65) * 2.2 : (0.65 - atkNorm) * 1.54;
-          lungeMag = sweep * 11;
+          lungeMag = sweep * 12;
           attackTilt = (sweep > 0 ? 0.28 : -0.18) * (vis.facingSign || 1);
           attackStretchX = 1 + 0.14 * Math.max(0, sweep);
           attackStretchY = 1 - 0.08 * Math.max(0, sweep);
+          if (atkNorm <= 0.65 && atkNorm > 0.52 && vis.dustCooldown <= 0) {
+            this.spawnStepDust(rx + Math.cos(attackAngle) * 18, ry + Math.sin(attackAngle) * 12, 0, 0, 'mech');
+            vis.dustCooldown = 0.2;
+          }
         } else if (b.classId === 'assassin') {
-          lungeMag = 11 * atkWave;
+          lungeMag = 12 * atkWave;
           attackTilt = vis.attackSwingParity * 0.22 * atkWave;
           attackSkewX = vis.attackSwingParity * 0.14 * atkWave;
           attackStretchX = 1 + 0.15 * atkWave;
           attackStretchY = 1 - 0.08 * atkWave;
+        } else if (b.classId === 'medic') {
+          lungeMag = 6 * atkWave;
+          attackStretchX = 1 + 0.08 * atkWave;
+          attackStretchY = 1 + 0.06 * atkWave;
+          attackTilt = Math.cos(attackAngle) * 0.09 * atkWave;
+        } else if (b.classId === 'hazard') {
+          const pitch = atkNorm > 0.6 ? -(atkNorm - 0.6) * 2 : (0.6 - atkNorm) * 1.4;
+          lungeMag = pitch * 6;
+          attackTilt = (pitch > 0 ? 0.16 : -0.14) * (vis.facingSign || 1);
+          attackStretchY = 1 + 0.08 * atkWave;
+        } else if (b.classId === 'glitcher') {
+          lungeMag = 4 * atkWave;
+          walkOffsetX += Math.sin(elapsed * 95) * 2.5 * atkWave;
+          attackStretchX = 1 + 0.08 * atkWave;
         } else if (isJesterSlash) {
           lungeMag = 12 * atkWave;
           attackTilt = Math.sin(atkNorm * Math.PI * 1.35) * 0.36 * vis.attackSwingParity;
           attackStretchX = 1 + 0.16 * atkWave;
           attackStretchY = 1 - 0.06 * atkWave;
         } else {
-          lungeMag = -7.5 * atkWave;
-          attackStretchX = 1 - 0.09 * atkWave;
+          lungeMag = -8.5 * atkWave;
+          attackStretchX = 1 - 0.1 * atkWave;
           attackStretchY = 1 + 0.11 * atkWave;
-          attackTilt = Math.cos(attackAngle) * -0.11 * atkWave;
+          attackTilt = Math.cos(attackAngle) * -0.12 * atkWave;
         }
+      }
+
+      // Select animated frame texture (idle / walkL / walkR / attack)
+      const frameTex = this.resolveFrameTexture(
+        b.classId,
+        isMoving,
+        vis.walkDistance,
+        atkTimer,
+        atkNorm
+      );
+      if (frameTex !== Texture.EMPTY && vis.sprite.texture !== frameTex) {
+        vis.sprite.texture = frameTex;
+        vis.flashSprite.texture = frameTex;
       }
 
       const lungeX = Math.cos(attackAngle) * lungeMag;
@@ -621,8 +770,8 @@ export class EntityLayer {
       // Cyber-Zombie archetype scale multiplier (zero extra sprite textures!)
       const zombieScale = b.isZombie && b.zombieArchetype ? ZOMBIE_SCALE[b.zombieArchetype] : 1;
       const baseSize = (SPRITE_HEIGHT_BY_CLASS[b.classId] ?? 76) * zombieScale;
-      const texW = Math.max(1, vis.sprite.texture.width || 256);
-      const texH = Math.max(1, vis.sprite.texture.height || 256);
+      const texW = Math.max(1, vis.sprite.texture.width || 160);
+      const texH = Math.max(1, vis.sprite.texture.height || 160);
       const uniformScaleX = (baseSize / texW) * strideSquashX * attackStretchX * superPop * airScale;
       const uniformScaleY = (baseSize / texH) * strideSquashY * attackStretchY * superPop * airScale;
 
@@ -630,6 +779,32 @@ export class EntityLayer {
       const spritePosY = -walkBounce + lungeY - airHeightPx;
       const spriteRot = walkTilt + attackTilt + superSpinTilt + airTilt;
       const spriteSkew = walkSkewX + attackSkewX;
+
+      // Pooled shadow afterimage trail for Assassin dashes/attacks & high-speed boosts
+      const wantAfterimage =
+        !b.isZombie &&
+        !isStealthed &&
+        ((b.classId === 'assassin' && (isAttacking || speedSq > 26000 || (b.dashTimer ?? 0) > 0)) ||
+          b.speedBuffTimer > 0);
+      if (wantAfterimage) {
+        vis.afterimageTimer -= dt;
+        if (vis.afterimageTimer <= 0) {
+          this.spawnAfterimage(
+            vis.sprite.texture,
+            rx + spritePosX,
+            ry + spritePosY,
+            uniformScaleX * vis.facingSign,
+            uniformScaleY,
+            spriteRot,
+            spriteSkew,
+            b.classId === 'assassin' ? 0xc084fc : 0x38bdf8,
+            b.classId === 'assassin' ? 0.46 : 0.28
+          );
+          vis.afterimageTimer = b.classId === 'assassin' ? 0.045 : 0.075;
+        }
+      } else {
+        vis.afterimageTimer = 0;
+      }
 
       vis.sprite.scale.set(uniformScaleX * vis.facingSign, uniformScaleY);
       vis.sprite.skew.set(spriteSkew, 0);
@@ -805,7 +980,7 @@ export class EntityLayer {
     this.groundFxContainer.addChild(groundGfx);
 
     const bodyContainer = new Container();
-    const tex = this.textures[b.classId] ?? Texture.EMPTY;
+    const tex = this.animTextures[b.classId]?.idle ?? this.textures[b.classId] ?? Texture.EMPTY;
     const sprite = new Sprite(tex);
     sprite.anchor.set(0.5, 0.93);
     const baseSize = SPRITE_HEIGHT_BY_CLASS[b.classId] ?? 76;
@@ -894,6 +1069,7 @@ export class EntityLayer {
       burnEmitTimer: 0,
       poisonEmitTimer: 0,
       regenEmitTimer: 0,
+      afterimageTimer: 0,
       displayHpPct: 1,
       lastName: b.name,
       lastAmmoLabel: '',
@@ -1397,6 +1573,32 @@ export class EntityLayer {
       }
     }
 
+    // 3+ Kill-Streak crackling momentum aura on hot-streak brawlers
+    if (!b.isZombie && b.killStreak >= 3) {
+      const intensity = Math.min(1, 0.55 + (b.killStreak - 3) * 0.15);
+      const pulse = 0.5 + 0.5 * Math.sin(elapsed * 13 + hoverPhase);
+      const streakR = 31 * scaleMult + pulse * 3;
+      const streakCol = b.killStreak >= 5 ? 0xff3b5c : 0xff7b29;
+      g.circle(0, cy, streakR).stroke({
+        color: streakCol,
+        width: 2.0,
+        alpha: (0.45 + pulse * 0.35) * intensity * alpha,
+      });
+      for (let k = 0; k < 3; k++) {
+        const a = elapsed * 6.5 + (k * Math.PI * 2) / 3 + hoverPhase;
+        const x1 = Math.cos(a) * (streakR - 4);
+        const y1 = cy + Math.sin(a) * (streakR - 4);
+        const x2 = Math.cos(a + 0.28) * (streakR + 8);
+        const y2 = cy + Math.sin(a + 0.28) * (streakR + 8);
+        g.moveTo(x1, y1).lineTo(x2, y2).stroke({
+          color: 0xfef08a,
+          width: 1.8,
+          alpha: 0.85 * intensity * alpha,
+          cap: 'round',
+        });
+      }
+    }
+
     // Orbital Horde Cyber-Augment pips (1–4 subtle glowing nodes orbiting the hero)
     if (b.hordeAugments && b.hordeAugments.length > 0) {
       const pipCount = Math.min(4, b.hordeAugments.length);
@@ -1712,6 +1914,10 @@ export class EntityLayer {
   }
 
   public destroy(): void {
+    for (let i = 0; i < this.afterimagePool.length; i++) {
+      this.afterimagePool[i].sprite.destroy();
+    }
+    this.afterimagePool.length = 0;
     for (const vis of this.visuals.values()) {
       vis.shadowSprite.destroy();
       vis.groundGfx.destroy();

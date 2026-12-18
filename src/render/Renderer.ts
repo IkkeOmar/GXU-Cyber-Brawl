@@ -1,4 +1,4 @@
-import { Application, Assets, Container, Sprite, Texture } from 'pixi.js';
+import { Application, Assets, Container, Rectangle, Sprite, Texture } from 'pixi.js';
 import { CLASS_ORDER } from '../data/classes';
 import { MAP_ORDER, MAPS, TILE_SIZE, WORLD_HEIGHT, WORLD_WIDTH } from '../data/maps';
 import type {
@@ -16,7 +16,7 @@ import type {
 } from '../types';
 import { AimIndicator } from './AimIndicator';
 import { DebugOverlay, type PoolCountsInput } from './DebugOverlay';
-import { EntityLayer, type SpriteTextureMap } from './EntityLayer';
+import { EntityLayer, type SpriteAnimationMap, type SpriteTextureMap } from './EntityLayer';
 import { TileLayer, type TileTextureSet } from './TileLayer';
 import { VfxLayer } from './VfxLayer';
 
@@ -33,6 +33,9 @@ interface TileAssetEntry {
 
 interface AssetManifest {
   sprites?: Partial<Record<ClassId, { path: string }>>;
+  spriteSheets?: Partial<
+    Record<ClassId, { path: string; frameWidth?: number; frameHeight?: number }>
+  >;
   tiles?: Partial<Record<MapId, TileAssetEntry>> & {
     shared?: { energy_core: string };
   };
@@ -54,6 +57,17 @@ const DEFAULT_SPRITE_PATHS: Record<ClassId, string> = {
   hazard: './assets/sprites/hazard.png',
   jester: './assets/sprites/jester.png',
   glitcher: './assets/sprites/glitcher.png',
+};
+
+const DEFAULT_SHEET_PATHS: Record<ClassId, string> = {
+  brawler: './assets/sprites/brawler_sheet.png',
+  mech: './assets/sprites/mech_sheet.png',
+  medic: './assets/sprites/medic_sheet.png',
+  assassin: './assets/sprites/assassin_sheet.png',
+  hunter: './assets/sprites/hunter_sheet.png',
+  hazard: './assets/sprites/hazard_sheet.png',
+  jester: './assets/sprites/jester_sheet.png',
+  glitcher: './assets/sprites/glitcher_sheet.png',
 };
 
 function defaultTilePathsFor(mapId: MapId): TileAssetEntry {
@@ -199,6 +213,8 @@ export class GameRenderer {
   private tileLoadGeneration = 0;
 
   private spriteTextures: SpriteTextureMap = {};
+  private spriteAnimTextures: SpriteAnimationMap = {};
+  private slicedFrameTextures: Texture[] = [];
   private tileTexturesByMap: Record<MapId, TileTextureSet> = {
     cavern: createEmptyTileTextureSet(),
     void: createEmptyTileTextureSet(),
@@ -423,10 +439,17 @@ export class GameRenderer {
     }
 
     const spriteUrls: Record<ClassId, string> = { ...DEFAULT_SPRITE_PATHS };
+    const sheetUrls: Record<ClassId, string> = { ...DEFAULT_SHEET_PATHS };
     if (manifest?.sprites) {
       for (const id of CLASS_ORDER) {
         const entry = manifest.sprites[id];
         if (entry?.path) spriteUrls[id] = normalizeAssetUrl(entry.path);
+      }
+    }
+    if (manifest?.spriteSheets) {
+      for (const id of CLASS_ORDER) {
+        const entry = manifest.spriteSheets[id];
+        if (entry?.path) sheetUrls[id] = normalizeAssetUrl(entry.path);
       }
     }
 
@@ -447,7 +470,11 @@ export class GameRenderer {
     );
 
     const corePaths = Array.from(
-      new Set<string>([...Object.values(spriteUrls), this.energyCoreUrl])
+      new Set<string>([
+        ...Object.values(sheetUrls),
+        ...Object.values(spriteUrls),
+        this.energyCoreUrl,
+      ])
     );
 
     const loadedMap = new Map<string, Texture>();
@@ -461,12 +488,45 @@ export class GameRenderer {
     if (this.destroyed) return;
 
     for (const id of CLASS_ORDER) {
-      const tex = loadedMap.get(spriteUrls[id]);
-      if (tex) this.spriteTextures[id] = tex;
+      const fallbackTex = loadedMap.get(spriteUrls[id]);
+      const sheetTex = loadedMap.get(sheetUrls[id]);
+
+      if (sheetTex && sheetTex.width >= 320 && sheetTex.height >= 80) {
+        const frameW = Math.floor(sheetTex.width / 4);
+        const frameH = sheetTex.height;
+        const idle = new Texture({
+          source: sheetTex.source,
+          frame: new Rectangle(0, 0, frameW, frameH),
+        });
+        const walkL = new Texture({
+          source: sheetTex.source,
+          frame: new Rectangle(frameW, 0, frameW, frameH),
+        });
+        const walkR = new Texture({
+          source: sheetTex.source,
+          frame: new Rectangle(frameW * 2, 0, frameW, frameH),
+        });
+        const attack = new Texture({
+          source: sheetTex.source,
+          frame: new Rectangle(frameW * 3, 0, frameW, frameH),
+        });
+        this.slicedFrameTextures.push(idle, walkL, walkR, attack);
+        this.spriteAnimTextures[id] = { idle, walkL, walkR, attack };
+        this.spriteTextures[id] = idle;
+      } else if (fallbackTex) {
+        this.spriteTextures[id] = fallbackTex;
+        this.spriteAnimTextures[id] = {
+          idle: fallbackTex,
+          walkL: fallbackTex,
+          walkR: fallbackTex,
+          attack: fallbackTex,
+        };
+      }
     }
     this.energyCoreTex = loadedMap.get(this.energyCoreUrl) ?? null;
 
     this.entityLayer.setTextures(this.spriteTextures);
+    this.entityLayer.setAnimationTextures(this.spriteAnimTextures);
     await this.loadMapTileset(this.activeMapId);
     this._assetsLoaded = true;
   }
@@ -576,6 +636,9 @@ export class GameRenderer {
           break;
         case 'thorns':
           this.addTrauma(0.09, ev.x, ev.y);
+          break;
+        case 'phoenixRevive':
+          this.addTrauma(0.45, ev.x, ev.y);
           break;
         case 'supplyPickup':
           this.addTrauma(0.12, ev.x, ev.y);
@@ -716,11 +779,15 @@ export class GameRenderer {
       this.vignetteSprite.visible = showVig;
       if (showVig) {
         if (this.activeMode === 'horde') {
-          const bossPulse = snapshot.horde?.bossActive
-            ? 0.08 * Math.sin(this.animElapsed * 4.5)
+          const isHighWaveOrBoss =
+            Boolean(snapshot.horde?.bossActive) ||
+            Boolean(snapshot.horde?.endless) ||
+            (snapshot.horde?.wave ?? 0) >= 5;
+          const bossPulse = isHighWaveOrBoss
+            ? (snapshot.horde?.bossEnraged ? 0.14 : 0.09) * (0.5 + 0.5 * Math.sin(this.animElapsed * 4.5))
             : 0;
-          this.vignetteSprite.tint = snapshot.horde?.bossActive ? 0x1c050c : 0x05140c;
-          this.vignetteSprite.alpha = 0.72 + bossPulse;
+          this.vignetteSprite.tint = isHighWaveOrBoss ? 0x2a0610 : 0x05140c;
+          this.vignetteSprite.alpha = (isHighWaveOrBoss ? 0.74 : 0.68) + bossPulse;
         } else {
           this.vignetteSprite.tint = 0x030712;
           this.vignetteSprite.alpha = this.graphicsQuality === 'high' ? 0.56 : 0.44;
@@ -937,6 +1004,10 @@ export class GameRenderer {
     this.radialGlowTex?.destroy(true);
     this.contactShadowTex?.destroy(true);
     this.vignetteTex?.destroy(true);
+    for (let i = 0; i < this.slicedFrameTextures.length; i++) {
+      this.slicedFrameTextures[i].destroy(false);
+    }
+    this.slicedFrameTextures.length = 0;
     if (this.initialized) {
       this.app.destroy(true, { children: true });
       this.initialized = false;

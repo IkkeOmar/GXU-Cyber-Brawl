@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 from pathlib import Path
 
@@ -1224,6 +1225,236 @@ def upgrade_hd_assets(source_dir: Path | None = None) -> None:
     generate_pwa_icons()
 
 
+def white_key_rgba(img: Image.Image, min_component_px: int = 24) -> Image.Image:
+    """Flood-fill key solid near-white (#FFFFFF) backgrounds with clean anti-aliased edge unmixing."""
+    rgb = np.asarray(img.convert("RGB"), dtype=np.float32)
+    h, w, _ = rgb.shape
+    r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+
+    max_c = np.maximum(np.maximum(r, g), b)
+    min_c = np.minimum(np.minimum(r, g), b)
+    chroma = max_c - min_c
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+
+    # Candidate white/light-gray background pixels
+    candidate_bg = (min_c > 218.0) & (chroma < 26.0)
+    seed_mask = np.zeros((h, w), dtype=bool)
+    seed_mask[0, :] = candidate_bg[0, :]
+    seed_mask[-1, :] = candidate_bg[-1, :]
+    seed_mask[:, 0] = candidate_bg[:, 0]
+    seed_mask[:, -1] = candidate_bg[:, -1]
+
+    # Enclosed pure-white pockets (e.g. between legs/coat) also key cleanly
+    pure_pocket = (min_c > 240.0) & (chroma < 12.0)
+    bg_mask = ndimage.binary_propagation(seed_mask | pure_pocket, mask=candidate_bg)
+
+    near_bg = ndimage.binary_dilation(bg_mask, iterations=2)
+    alpha = np.ones((h, w), dtype=np.float32)
+    alpha[bg_mask] = 0.0
+
+    # Soft anti-aliased edge ramp around white border
+    fringe = near_bg & ~bg_mask & (luma > 165.0) & (chroma < 32.0)
+    alpha[fringe] = np.clip((242.0 - luma[fringe]) / 76.0, 0.0, 1.0)
+
+    # Remove tiny isolated dust specks
+    fg_bin = alpha > 0.08
+    labeled, num_features = ndimage.label(fg_bin)
+    if num_features > 1:
+        counts = np.bincount(labeled.ravel())
+        keep = counts >= min_component_px
+        keep[0] = False
+        alpha[~keep[labeled]] = 0.0
+
+    out_rgb = rgb.copy()
+    edge_band = ndimage.binary_dilation(alpha < 0.05, iterations=2) & (alpha > 0.0) & (alpha < 0.96)
+    if np.any(edge_band):
+        a_s = alpha[edge_band][:, None]
+        p_s = out_rgb[edge_band]
+        unmixed = (p_s - (1.0 - a_s) * 255.0) / np.maximum(a_s, 0.16)
+        out_rgb[edge_band] = np.clip(unmixed, 0.0, 255.0)
+
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    rgba[:, :, :3] = np.clip(np.round(out_rgb), 0, 255).astype(np.uint8)
+    rgba[:, :, 3] = np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8)
+    return Image.fromarray(rgba, mode="RGBA")
+
+
+def detect_cell_bg_mode(cell: Image.Image) -> str:
+    """Detect whether a sprite cell uses green, magenta, or white background."""
+    rgb = np.asarray(cell.convert("RGB"), dtype=np.float32)
+    h, w, _ = rgb.shape
+    border = np.concatenate([
+        rgb[:4, :, :].reshape(-1, 3),
+        rgb[-4:, :, :].reshape(-1, 3),
+        rgb[:, :4, :].reshape(-1, 3),
+        rgb[:, -4:, :].reshape(-1, 3),
+    ], axis=0)
+    mr, mg, mb = np.median(border, axis=0)
+    if mg - max(mr, mb) > 40.0 and mg > 140.0:
+        return "green"
+    if min(mr, mb) - mg > 40.0 and mr > 140.0 and mb > 140.0:
+        return "magenta"
+    if min(mr, mg, mb) > 210.0:
+        return "white"
+    return "green"
+
+
+def key_sprite_cell(cell: Image.Image, class_id: str) -> Image.Image:
+    """Chroma-key a sprite cell (auto green/magenta/white) and prune stray border specks."""
+    mode = detect_cell_bg_mode(cell)
+    if mode == "white":
+        keyed = white_key_rgba(cell, min_component_px=24)
+    elif mode == "magenta":
+        keyed = chroma_key_rgba(cell, key="magenta", strict_thresh=92.0, soft_thresh=22.0, min_component_px=24)
+    else:
+        # For Medic/Glitcher, use stricter chroma thresholds so emerald tanks/lime sparks never eat through
+        strict = 122.0 if class_id in ("medic", "glitcher") else 94.0
+        keyed = chroma_key_rgba(cell, key="green", strict_thresh=strict, soft_thresh=24.0, min_component_px=24)
+        keyed = clean_green_fringe_rgba(keyed, protect_green=(class_id in ("medic", "glitcher")))
+
+    # Prune tiny far-away stray specks while preserving floating drones/sparks
+    arr = np.asarray(keyed, dtype=np.uint8)
+    fg = arr[:, :, 3] > 20
+    labeled, num_features = ndimage.label(fg)
+    if num_features > 1:
+        counts = np.bincount(labeled.ravel())
+        counts[0] = 0
+        main_label = int(np.argmax(counts))
+        main_area = counts[main_label]
+        near_main = ndimage.binary_dilation(labeled == main_label, iterations=40)
+        for lbl in range(1, num_features + 1):
+            if lbl == main_label:
+                continue
+            comp_mask = labeled == lbl
+            if counts[lbl] < max(28, int(main_area * 0.003)) and not np.any(comp_mask & near_main):
+                arr[:, :, 3][comp_mask] = 0
+    return Image.fromarray(arr, mode="RGBA")
+
+
+def pack_action_sprite_sheet(
+    sheet_path: Path,
+    out_path: Path,
+    class_id: str,
+    frame_size: int = 160,
+    quantize_colors: int = 256,
+) -> dict[str, object]:
+    """Slice 2x2 action sheet, despill, height-normalize, bottom-center foot-align -> 640x160 strip."""
+    raw = Image.open(sheet_path).convert("RGB")
+    cells = slice_grid(raw, cols=2, rows=2, inset=6)
+    keyed_frames: list[Image.Image] = []
+    bboxes: list[tuple[int, int, int, int]] = []
+    foot_cx_fracs: list[float] = []
+
+    for cell in cells:
+        k = key_sprite_cell(cell, class_id=class_id)
+        bbox = k.getbbox()
+        if bbox is None:
+            # Fallback to existing idle sprite if a frame came out blank
+            fallback = Image.open(ASSETS_DIR / "sprites" / f"{class_id}.png").convert("RGBA")
+            k = fallback
+            bbox = k.getbbox() or (0, 0, k.width, k.height)
+        cropped = k.crop(bbox)
+        arr = np.asarray(cropped, dtype=np.float32)
+        ch, cw, _ = arr.shape
+        # Compute horizontal center of mass of bottom 22% (feet) for jitter-free alignment
+        foot_band = arr[max(0, int(ch * 0.78)):, :, 3]
+        col_weights = np.sum(foot_band, axis=0)
+        total_w = float(np.sum(col_weights))
+        if total_w > 1e-3:
+            foot_cx = float(np.sum(np.arange(cw, dtype=np.float32) * col_weights) / total_w)
+        else:
+            foot_cx = cw * 0.5
+        keyed_frames.append(cropped)
+        bboxes.append((0, 0, cw, ch))
+        foot_cx_fracs.append(foot_cx / max(1, cw))
+
+    # Height-normalize relative to Idle frame (frame 0) while keeping every pose cleanly inside 160x160
+    idle_w, idle_h = keyed_frames[0].size
+    target_h = frame_size * 0.88  # ~141px character height inside 160px cell
+    base_scale = min(target_h / max(1, idle_h), (frame_size * 0.88) / max(1, idle_w))
+    bottom_anchor_y = frame_size - 8  # Shared foot baseline y = 152 across all 4 frames
+
+    strip = Image.new("RGBA", (frame_size * 4, frame_size), (0, 0, 0, 0))
+    frame_info = []
+
+    for idx, frame in enumerate(keyed_frames):
+        fw, fh = frame.size
+        max_w = frame_size - 10
+        max_h = frame_size - 14
+        scale = min(base_scale, max_w / max(1, fw), max_h / max(1, fh))
+        nw = max(1, int(round(fw * scale)))
+        nh = max(1, int(round(fh * scale)))
+        resized = _premul_resize(frame, (nw, nh))
+
+        foot_x_in_resized = foot_cx_fracs[idx] * nw
+        cell_x0 = idx * frame_size
+        ox = int(round(cell_x0 + frame_size * 0.5 - foot_x_in_resized))
+        ox = max(cell_x0 + 3, min(cell_x0 + frame_size - nw - 3, ox))
+        oy = max(4, bottom_anchor_y - nh)
+
+        strip.alpha_composite(resized, (ox, oy))
+        frame_info.append({"x": ox, "y": oy, "w": nw, "h": nh})
+
+    save_optimized_png(strip, out_path, quantize_colors=quantize_colors)
+    return {
+        "classId": class_id,
+        "path": str(out_path),
+        "bytes": out_path.stat().st_size,
+        "frames": frame_info,
+    }
+
+
+def sync_manifest_sheets(sheet_classes: list[str]) -> None:
+    """Update public/assets/manifest.json with 640x160 sprite sheet entries."""
+    manifest_path = ASSETS_DIR / "manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["version"] = "2.1.0"
+    data["spriteSheetMeta"] = {
+        "frameWidth": 160,
+        "frameHeight": 160,
+        "frameCount": 4,
+        "layout": ["idle", "walkL", "walkR", "attack"],
+        "sheetSize": [640, 160],
+    }
+    sheets = data.get("spriteSheets", {})
+    for cls_id in sheet_classes:
+        sheets[cls_id] = {
+            "path": f"./assets/sprites/{cls_id}_sheet.png",
+            "width": 640,
+            "height": 160,
+            "frameWidth": 160,
+            "frameHeight": 160,
+            "frames": ["idle", "walkL", "walkR", "attack"],
+        }
+    data["spriteSheets"] = sheets
+    manifest_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def pack_all_action_sheets(sheets_dir: Path) -> None:
+    """Pack all available 2x2 raw sheets in sheets_dir into public/assets/sprites/<class>_sheet.png."""
+    sprites_dir = ASSETS_DIR / "sprites"
+    sprites_dir.mkdir(parents=True, exist_ok=True)
+    packed: list[str] = []
+    for cls_id in CLASS_COLORS:
+        candidates = [
+            sheets_dir / f"{cls_id}_raw.png",
+            sheets_dir / f"{cls_id}.png",
+            sheets_dir / f"{cls_id}_sheet_raw.png",
+            sheets_dir / f"{cls_id}_raw.jpg",
+            sheets_dir / f"{cls_id}_raw.webp",
+        ]
+        src = next((p for p in candidates if p.exists()), None)
+        if src is None:
+            continue
+        out_path = sprites_dir / f"{cls_id}_sheet.png"
+        info = pack_action_sprite_sheet(src, out_path, class_id=cls_id)
+        packed.append(cls_id)
+        print(f"Packed {cls_id}_sheet.png: {info['bytes'] / 1024:.1f} KB, frames={info['frames']}")
+    if packed:
+        sync_manifest_sheets(packed)
+        print(f"Synced manifest.json for {len(packed)} sprite sheets.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Process Cyber-Brawl Arena visual assets.")
     parser.add_argument("--sprites-1-4", type=Path, help="Path to 2x2 sprites 1-4 sheet")
@@ -1235,7 +1466,12 @@ def main() -> None:
     parser.add_argument("--skip-procedural-maps", action="store_true")
     parser.add_argument("--upgrade-hd", action="store_true", help="Upscale & optimize all assets to HD + PWA icons")
     parser.add_argument("--source-dir", type=Path, default=None, help="Optional backup source dir for --upgrade-hd")
+    parser.add_argument("--pack-sheets-dir", type=Path, default=None, help="Pack 2x2 raw action sheets into 640x160 strips")
     args = parser.parse_args()
+
+    if args.pack_sheets_dir:
+        pack_all_action_sheets(args.pack_sheets_dir)
+        return
 
     if args.upgrade_hd:
         upgrade_hd_assets(source_dir=args.source_dir)

@@ -808,6 +808,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
   }
 
   private initHordeMode(config: MatchConfig): void {
+    const endless = Boolean(config.hordeEndless);
     const horde: HordeState = {
       wave: 1,
       maxWaves: HORDE_MAX_WAVES,
@@ -827,9 +828,18 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       augmentChoices: [],
       augmentTimer: 0,
       selectedAugments: [],
+      endless,
     };
     this.state.horde = horde;
     this.state.redScore = 1;
+    if (config.teamSize === 1) {
+      for (let i = 0; i < this.state.brawlers.length; i++) {
+        const b = this.state.brawlers[i];
+        if (b.team === 'blue' && !b.isZombie) {
+          b.phoenixCharges = 1;
+        }
+      }
+    }
     this.prepareHordeWave(1, config);
   }
 
@@ -884,40 +894,50 @@ export class Simulation implements ISimulationEngine, AbilityContext {
 
     this.hordeSpawnQueue.length = 0;
     const teamScale =
-      config.teamSize === 1 ? 0.65 : config.teamSize === 2 ? 0.85 : 1.0;
+      config.teamSize === 1 ? 0.52 : config.teamSize === 2 ? 0.78 : 1.0;
 
     let runners = 0;
     let spitters = 0;
     let brutes = 0;
     let hasBoss = false;
 
-    switch (wave) {
-      case 1:
-        runners = Math.max(3, Math.round(4 * teamScale));
-        spitters = Math.max(1, Math.round(2 * teamScale));
-        break;
-      case 2:
-        runners = Math.max(3, Math.round(5 * teamScale));
-        spitters = Math.max(2, Math.round(3 * teamScale));
-        brutes = 1;
-        break;
-      case 3:
-        runners = Math.max(3, Math.round(5 * teamScale));
-        spitters = Math.max(2, Math.round(3 * teamScale));
-        brutes = config.difficulty === 'hard' ? 2 : 1;
-        hasBoss = true;
-        break;
-      case 4:
-        runners = Math.max(4, Math.round(6 * teamScale));
-        spitters = Math.max(2, Math.round(4 * teamScale));
-        brutes = Math.max(1, Math.round((config.difficulty === 'hard' ? 3 : 2) * teamScale));
-        break;
-      default:
-        runners = Math.max(4, Math.round(6 * teamScale));
-        spitters = Math.max(3, Math.round(4 * teamScale));
-        brutes = Math.max(2, Math.round((config.difficulty === 'hard' ? 3 : 2) * teamScale));
-        hasBoss = true;
-        break;
+    if (wave <= 5) {
+      switch (wave) {
+        case 1:
+          runners = Math.max(2, Math.round(4 * teamScale));
+          spitters = Math.max(1, Math.round(2 * teamScale));
+          break;
+        case 2:
+          runners = Math.max(2, Math.round(5 * teamScale));
+          spitters = Math.max(1, Math.round(3 * teamScale));
+          brutes = 1;
+          break;
+        case 3:
+          runners = Math.max(2, Math.round(5 * teamScale));
+          spitters = Math.max(1, Math.round(3 * teamScale));
+          brutes = config.difficulty === 'hard' && config.teamSize >= 2 ? 2 : 1;
+          hasBoss = true;
+          break;
+        case 4:
+          runners = Math.max(3, Math.round(6 * teamScale));
+          spitters = Math.max(2, Math.round(4 * teamScale));
+          brutes = Math.max(1, Math.round((config.difficulty === 'hard' ? 3 : 2) * teamScale));
+          break;
+        default:
+          runners = Math.max(3, Math.round(6 * teamScale));
+          spitters = Math.max(2, Math.round(4 * teamScale));
+          brutes = Math.max(1, Math.round((config.difficulty === 'hard' ? 3 : 2) * teamScale));
+          hasBoss = true;
+          break;
+      }
+    } else {
+      // Endless Overdrive Wave 6+
+      const extra = wave - 5;
+      const isBossWave = wave % 3 === 0;
+      runners = Math.min(12, Math.max(3, Math.round((6 + extra * 0.7) * teamScale)));
+      spitters = Math.min(8, Math.max(2, Math.round((4 + extra * 0.45) * teamScale)));
+      brutes = Math.min(5, Math.max(1, Math.round((2 + Math.floor(extra / 2)) * teamScale)));
+      hasBoss = isBossWave;
     }
 
     // Interleave archetypes so waves feel dynamic
@@ -932,8 +952,15 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     }
 
     horde.wave = wave;
-    horde.stageTitle =
-      HORDE_STAGE_TITLES[Math.min(HORDE_STAGE_TITLES.length - 1, Math.max(0, wave - 1))];
+    horde.maxWaves = horde.endless ? Math.max(HORDE_MAX_WAVES, wave) : HORDE_MAX_WAVES;
+    if (wave <= HORDE_STAGE_TITLES.length) {
+      horde.stageTitle = HORDE_STAGE_TITLES[wave - 1];
+    } else {
+      horde.stageTitle =
+        wave % 3 === 0
+          ? `ENDLESS WAVE ${wave} — APEX BOSS OVERDRIVE`
+          : `ENDLESS WAVE ${wave} — OVERDRIVE SWARM`;
+    }
     horde.totalWaveZombies = this.hordeSpawnQueue.length;
     horde.zombiesRemaining = this.hordeSpawnQueue.length;
     horde.intermissionTimer = 0;
@@ -947,7 +974,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     this.bossSlamTimer = 3.8;
 
     // Spawn the opening wave pack immediately so the arena has live zombies at wave start
-    const initialPack = Math.min(this.hordeSpawnQueue.length, 4 + config.teamSize * 2);
+    const initialPack = Math.min(this.hordeSpawnQueue.length, 3 + config.teamSize * 2);
     for (let i = 0; i < initialPack; i++) {
       const nextArch = this.hordeSpawnQueue.shift()!;
       this.spawnZombie(nextArch, wave);
@@ -962,9 +989,9 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         : config.difficulty === 'hard'
           ? 1.56
           : 1.22;
-    const teamScale =
-      config.teamSize === 1 ? 0.68 : config.teamSize === 2 ? 0.86 : 1.0;
-    const waveScale = 1 + (wave - 1) * 0.15;
+    const hpTeamScale =
+      config.teamSize === 1 ? 0.52 : config.teamSize === 2 ? 0.74 : 1.0;
+    const waveScale = Math.min(3.5, 1 + (wave - 1) * 0.15);
 
     const spawnIdx = Math.floor(Math.random() * RED_SPAWNS.length);
     const tile = RED_SPAWNS[spawnIdx];
@@ -976,27 +1003,33 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     let classId: ClassId = 'assassin';
     let gadgetId: GadgetId = 'assassin_dashfrenzy';
     let name = 'CYBER-RUNNER';
-    let hp = Math.round(1100 * diffScale * waveScale);
+    let hp = Math.round(1100 * hpTeamScale * diffScale * waveScale);
     let radius = BRAWLER_RADIUS * 0.9;
 
     if (archetype === 'spitter') {
       classId = 'medic';
       gadgetId = 'medic_redgun';
       name = 'TOXIC SPITTER';
-      hp = Math.round(1300 * diffScale * waveScale);
+      hp = Math.round(1300 * hpTeamScale * diffScale * waveScale);
       radius = BRAWLER_RADIUS;
     } else if (archetype === 'brute') {
       classId = 'mech';
       gadgetId = 'mech_taunt';
       name = 'CORRUPTED BRUTE';
-      hp = Math.round(2750 * diffScale * waveScale);
+      hp = Math.round(2750 * hpTeamScale * diffScale * waveScale);
       radius = BRAWLER_RADIUS * 1.08;
     } else if (archetype === 'boss') {
       classId = 'mech';
       gadgetId = 'mech_taunt';
-      name = wave >= HORDE_MAX_WAVES ? 'OMEGA ABOMINATION' : 'APEX CORRUPTED MECH';
-      const baseBossHp = wave >= HORDE_MAX_WAVES ? 7600 : 5400;
-      hp = Math.round(baseBossHp * teamScale * diffScale);
+      name =
+        wave > HORDE_MAX_WAVES
+          ? `OVERDRIVE TITAN MK-${wave}`
+          : wave >= HORDE_MAX_WAVES
+            ? 'OMEGA ABOMINATION'
+            : 'APEX CORRUPTED MECH';
+      const baseBossHp = wave > HORDE_MAX_WAVES ? 8400 : wave >= HORDE_MAX_WAVES ? 7600 : 5400;
+      const bossWaveScale = wave > HORDE_MAX_WAVES ? Math.min(2.4, 1 + (wave - 5) * 0.14) : 1.0;
+      hp = Math.round(baseBossHp * hpTeamScale * diffScale * bossWaveScale);
       // Keep physics collision diameter (<48px tile) passable through corridors while rendered at 1.55x scale
       radius = BRAWLER_RADIUS * 1.14;
     }
@@ -1214,6 +1247,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       isZombie: false,
       zombieArchetype: null,
       hordeAugments: [],
+      phoenixCharges: 0,
       jesterCycle: 0,
       jesterMode: pickRandomJesterMode(),
       jesterBoxState: {
@@ -2393,8 +2427,13 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       }
     }
 
-    // Trickle spawn remaining queued zombies smoothly with higher on-screen cap so waves don't stall
-    const maxConcurrent = 6 + this.state.config.teamSize * 3;
+    // Trickle spawn remaining queued zombies smoothly with team-size-fair concurrency cap
+    const maxConcurrent =
+      this.state.config.teamSize === 1
+        ? 4
+        : this.state.config.teamSize === 2
+          ? 7
+          : 15;
     if (this.hordeSpawnQueue.length > 0 && liveZombies < maxConcurrent) {
       this.hordeSpawnTimer -= dt;
       if (this.hordeSpawnTimer <= 0) {
@@ -2408,36 +2447,47 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     horde.zombiesRemaining = liveZombies + this.hordeSpawnQueue.length;
     const totalW = Math.max(1, horde.totalWaveZombies);
     const waveFrac = Math.max(0, Math.min(1, 1 - horde.zombiesRemaining / totalW));
-    horde.sectorProgress = Math.min(
-      100,
-      Math.round((((horde.wave - 1) + waveFrac) / horde.maxWaves) * 100)
-    );
+    if (horde.wave <= HORDE_MAX_WAVES) {
+      horde.sectorProgress = Math.min(
+        100,
+        Math.round((((horde.wave - 1) + waveFrac) / HORDE_MAX_WAVES) * 100)
+      );
+    } else {
+      horde.sectorProgress = Math.min(100, Math.round(waveFrac * 100));
+    }
     this.state.blueScore = horde.score;
     this.state.redScore = horde.wave;
 
     // Check wave completion
     if (horde.zombiesRemaining <= 0) {
-      if (horde.wave >= horde.maxWaves) {
+      if (!horde.endless && horde.wave >= HORDE_MAX_WAVES) {
         horde.sectorProgress = 100;
-        this.finishMatch('blue', `Cleared all ${horde.maxWaves} Cyber-Zombie Waves!`);
+        this.finishMatch('blue', `Cleared all ${HORDE_MAX_WAVES} Cyber-Zombie Waves!`);
         return;
       }
 
-      // Wave cleared! Intermission: revive downed Blue allies, heal +45% HP, refresh Overcharge Nodes
+      // Wave cleared! Intermission: revive downed Blue allies, heal +45% (+60% Solo), replenish Phoenix Core, refresh Overcharge Nodes
       horde.intermissionTimer = HORDE_INTERMISSION_SEC;
+      if (horde.endless && horde.wave >= HORDE_MAX_WAVES) {
+        this.state.matchTimeRemaining = Math.min(360, this.state.matchTimeRemaining + 75);
+      }
       this.emitEvent({
         type: 'waveClear',
         value: horde.wave,
         label: `WAVE ${horde.wave} CLEARED`,
       });
 
+      const waveHealPct = this.state.config.teamSize === 1 ? 0.62 : 0.45;
       for (let i = 0; i < brawlers.length; i++) {
         const b = brawlers[i];
-        if (b.team !== 'blue') continue;
+        if (b.team !== 'blue' || b.isZombie) continue;
+        if (this.state.config.teamSize === 1) {
+          b.phoenixCharges = 1;
+        }
         if (!b.alive) {
           this.respawnBrawler(b);
         } else {
-          const healAmt = Math.round(b.maxHp * 0.45);
+          const healAmt = Math.round(b.maxHp * waveHealPct);
           this.applyHeal(b, healAmt, b, false);
         }
       }
@@ -2447,7 +2497,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         node.respawnTimer = 0;
       }
 
-      // Between-Wave Cyber-Augment Draft (Waves 1..4)
+      // Between-Wave Cyber-Augment Draft (Waves 1..4 in Standard, every wave in Endless)
       const choices = this.pickHordeAugmentChoices();
       horde.augmentChoices = choices;
       const hasHumanPlayer = brawlers.some((b) => b.isPlayer && b.team === 'blue');
@@ -3646,7 +3696,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
         jackpotCrit = true;
       }
     }
-    // Horde zombie damage scaling so Easy/Normal/Hard feel meaningfully distinct
+    // Horde zombie damage scaling so Easy/Normal/Hard & Solo/Duo/Trio feel meaningfully fair
     if (attacker.isZombie) {
       const diffScale =
         this.state.config.difficulty === 'easy'
@@ -3654,6 +3704,12 @@ export class Simulation implements ISimulationEngine, AbilityContext {
           : this.state.config.difficulty === 'hard'
             ? 1.56
             : 1.22;
+      const teamDmgScale =
+        this.state.config.teamSize === 1
+          ? 0.55
+          : this.state.config.teamSize === 2
+            ? 0.75
+            : 1.0;
       const archMult =
         attacker.zombieArchetype === 'boss'
           ? 0.82
@@ -3662,7 +3718,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
             : attacker.zombieArchetype === 'spitter'
               ? 0.56
               : 0.48;
-      amount *= archMult * diffScale;
+      amount *= archMult * diffScale * teamDmgScale;
     }
     amount = Math.round(amount);
     if (amount <= 0) {
@@ -3700,12 +3756,12 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       }
     }
 
-    // Damage Bank: 40% damage reduction while banking, and 55% of the
+    // Damage Bank: 45% damage reduction while banking, and 55% of the
     // premitigated damage is stored for later discharge.
     if (target.gadgetId === 'mech_damagebank' && target.gadget.active) {
       const stored = amount * 0.55;
       target.gadget.charge = Math.min(3500, target.gadget.charge + stored);
-      remaining = amount * 0.6;
+      remaining = amount * 0.55;
     }
 
     if (target.shieldTimer > 0 && target.shieldHp > 0) {
@@ -3867,6 +3923,47 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     }
 
     if (target.hp <= 0) {
+      // Solo Horde Phoenix Core: consume 1 charge to prevent lethal death, EMP stun+knockback zombies, restore 65% HP + 2.5s shield
+      if (
+        this.state.config.mode === 'horde' &&
+        !target.isZombie &&
+        target.phoenixCharges > 0
+      ) {
+        target.phoenixCharges -= 1;
+        target.hp = Math.max(1, Math.round(target.maxHp * 0.65));
+        target.spawnShieldTimer = 2.5;
+        target.spawnProtectTimer = 2.5;
+        target.shieldHp = Math.max(target.shieldHp, Math.round(target.maxHp * 0.35));
+        target.shieldTimer = Math.max(target.shieldTimer, 2.5);
+        target.burnTimer = 0;
+        target.poisonTimer = 0;
+        target.stunTimer = 0;
+
+        const empRadius = 4.5 * TILE_SIZE;
+        const nearby = this.spatialGrid.queryRadius(target.x, target.y, empRadius);
+        for (let k = 0; k < nearby.length; k++) {
+          const z = nearby[k];
+          if (!z.alive || z.team === target.team || z.jumpAirTimer > 0) continue;
+          z.stunTimer = Math.max(z.stunTimer, 1.2);
+          this.applyKnockback(z, target.x, target.y, 145);
+        }
+
+        this.spawnPopup(target.x, target.y - 34, 'PHOENIX REBOOT!', 0, 'status', '#fbbf24');
+        this.spawnParticles(target.x, target.y, 32, '#fbbf24', 'ring', 320, 14, 0.52);
+        this.addScreenShake(0.45);
+        this.triggerHitStop(0.044);
+        this.emitEvent({
+          type: 'phoenixRevive',
+          x: target.x,
+          y: target.y,
+          classId: target.classId,
+          team: target.team,
+          label: 'PHOENIX REBOOT!',
+          brawlerId: target.id,
+        });
+        return { dealt: totalDealt, killed: false };
+      }
+
       this.handleBrawlerDeath(target, attacker);
       return { dealt: totalDealt, killed: true };
     }

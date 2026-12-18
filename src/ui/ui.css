@@ -2456,7 +2456,7 @@
   }
 
   .hud-minimap-wrap {
-    top: calc(max(8px, env(safe-area-inset-top)) + 158px);
+    top: calc(max(8px, env(safe-area-inset-top)) + 178px);
     left: max(8px, env(safe-area-inset-left));
     padding: 4px;
   }
@@ -2467,7 +2467,11 @@
   }
 
   .hud-callout-banner {
-    top: calc(max(8px, env(safe-area-inset-top)) + 162px);
+    top: calc(max(8px, env(safe-area-inset-top)) + 182px);
+  }
+
+  .horde-status-chips {
+    justify-content: flex-start;
   }
 }
 
@@ -2990,4 +2994,101 @@
     justify-content: flex-start;
     max-width: 200px;
   }
+}
+
+/* ===================== SPRINT 3: ENDLESS TOGGLE, PHOENIX CORE & PVE MOD BADGE ===================== */
+.horde-variant-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.horde-variant-btn {
+  padding: 5px 8px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(148, 163, 184, 0.28);
+  background: rgba(11, 18, 30, 0.84);
+  color: var(--text-secondary);
+  font-family: var(--font-display);
+  font-size: 0.62rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: all 140ms ease;
+}
+
+.horde-variant-btn:hover {
+  border-color: rgba(34, 245, 154, 0.65);
+  color: #ffffff;
+}
+
+.horde-variant-btn.is-active {
+  border-color: #22f59a;
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.25), rgba(34, 230, 255, 0.14));
+  color: #d1fae5;
+  box-shadow: 0 0 12px rgba(34, 245, 154, 0.32);
+}
+
+.horde-variant-btn.is-endless.is-active {
+  border-color: #fbbf24;
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.24), rgba(255, 59, 92, 0.18));
+  color: #fef08a;
+  box-shadow: 0 0 14px rgba(251, 191, 36, 0.38);
+}
+
+.horde-status-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  pointer-events: auto;
+}
+
+.phoenix-core-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(34, 16, 10, 0.94);
+  border: 1px solid rgba(251, 191, 36, 0.72);
+  color: #fde047;
+  font-family: var(--font-display);
+  font-size: 0.56rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  box-shadow: 0 0 12px rgba(251, 191, 36, 0.32);
+}
+
+.phoenix-core-pill.is-spent {
+  background: rgba(16, 20, 28, 0.9);
+  border-color: rgba(148, 163, 184, 0.32);
+  color: var(--text-muted);
+  box-shadow: none;
+}
+
+.horde-perk-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(10, 20, 26, 0.92);
+  border: 1px solid var(--perk-color, #22f59a);
+  color: var(--perk-color, #6ee7b7);
+  font-family: var(--font-display);
+  font-size: 0.56rem;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  cursor: help;
+}
+
+.hud-callout-banner--phoenix {
+  border-color: #ff7b29;
+  color: #fef08a;
+  background: linear-gradient(90deg, rgba(46, 16, 12, 0.96), rgba(64, 24, 10, 0.96));
+  box-shadow: 0 0 28px rgba(255, 123, 41, 0.65);
 }

@@ -187,6 +187,7 @@ function dispatchSimulationEvents(
       case 'augmentPick':
       case 'chainLightning':
       case 'thorns':
+      case 'phoenixRevive':
         if (extSynth.playAt && typeof ev.x === 'number' && typeof ev.y === 'number') {
           extSynth.playAt(ev.type, ev.x, ev.y);
         } else {
