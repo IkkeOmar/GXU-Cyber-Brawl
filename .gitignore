@@ -21,3 +21,5 @@ Thumbs.db
 
 # temporary verification builds
 dist-verify/
+e2e/visual/
+e2e/out/
