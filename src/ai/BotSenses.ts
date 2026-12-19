@@ -154,6 +154,21 @@ export class PerceptionMemory {
     return entry !== undefined && entry.visible;
   }
 
+  /**
+   * Most recently seen enemy that is currently out of sight but still inside the memory
+   * window — where the bot should go looking. Null when nothing is remembered, in which
+   * case the bot falls back to its search route.
+   */
+  public freshestRemembered(now: number): PerceivedEnemy | null {
+    let best: PerceivedEnemy | null = null;
+    for (const entry of this.entries.values()) {
+      if (entry.visible || entry.ref !== null) continue;
+      if (now - entry.lastSeenTime > this.memorySec) continue;
+      if (best === null || entry.lastSeenTime > best.lastSeenTime) best = entry;
+    }
+    return best;
+  }
+
   public update(
     match: MatchState,
     bot: BrawlerState,
@@ -319,7 +334,8 @@ export class AimErrorModel {
     if (!this.primed) return 0;
     const damped =
       this.startError * Math.exp(-this.decay * this.trackTime) * Math.cos(this.omega * this.trackTime);
-    const residual = this.floorRad * this.residualSign * (0.65 + 0.35 * Math.sin(this.residualPhase));
+    // Residual wobble stays inside 44 %..100 % of the floor, so the error never reaches zero.
+    const residual = this.floorRad * this.residualSign * (0.72 + 0.28 * Math.sin(this.residualPhase));
     return damped + residual;
   }
 

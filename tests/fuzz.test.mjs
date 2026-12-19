@@ -60,8 +60,10 @@ function checkInvariants(sim, label) {
     assert.ok(b.hp >= 0 && b.hp <= b.maxHp + 0.001, label + ': ' + b.id + ' hp ' + b.hp + '/' + b.maxHp);
     assert.ok(b.fireCooldown >= 0 && b.flashCooldown >= 0, label + ': ' + b.id + ' negative cooldown');
     assert.ok(b.ammo >= 0 && b.ammo <= b.maxAmmo + 0.001, label + ': ' + b.id + ' ammo ' + b.ammo);
-    assert.ok(b.x >= -1 && b.x <= mod.MAPS[s.mapId].width + 1, label + ': ' + b.id + ' x out of the arena ' + b.x);
-    assert.ok(b.y >= -1 && b.y <= mod.MAPS[s.mapId].height + 1, label + ': ' + b.id + ' y out of the arena ' + b.y);
+    const worldW = mod.MAPS[s.mapId].width * mod.TILE_SIZE;
+    const worldH = mod.MAPS[s.mapId].height * mod.TILE_SIZE;
+    assert.ok(b.x >= -1 && b.x <= worldW + 1, label + ': ' + b.id + ' x out of the arena ' + b.x);
+    assert.ok(b.y >= -1 && b.y <= worldH + 1, label + ': ' + b.id + ' y out of the arena ' + b.y);
   }
   for (const p of s.projectiles) {
     assert.ok(Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.vx) && Number.isFinite(p.vy), label + ': projectile NaN');

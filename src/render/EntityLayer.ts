@@ -8,6 +8,7 @@ import type {
   GameMode,
   GraphicsQuality,
   JesterBoxOutcome,
+  SimulationEvent,
   TeamId,
   ZombieArchetype,
 } from '../types';
@@ -60,6 +61,23 @@ interface BrawlerVisual {
   telegraphGfx: Graphics;
   telegraphText: Text;
   targetTelegraphGfx: Graphics;
+  /** 1 -> 0 impact squash timer (feet-anchored squash, then stretch). */
+  impactT: number;
+  /** 0..1 strength of the current impact. */
+  impactMag: number;
+  /** Remaining time of the solid white impact frame. */
+  impactFrameT: number;
+  /** 1 -> 0 directional hit lean. */
+  leanT: number;
+  /** -1..1 lean direction along the X axis (away from the attacker). */
+  leanDir: number;
+  /** True while the previous frame was flashing, for rising-edge detection. */
+  wasFlashing: boolean;
+}
+
+interface PendingImpact {
+  id: string;
+  value: number;
 }
 
 interface AfterimageSlot {
@@ -106,15 +124,22 @@ const MAX_STATUS_MOTES = 108;
 const MAX_AFTERIMAGES = 24;
 
 const SPRITE_HEIGHT_BY_CLASS: Record<ClassId, number> = {
-  brawler: 76,
-  mech: 84,
-  medic: 74,
-  assassin: 74,
-  hunter: 76,
-  hazard: 76,
-  jester: 75,
-  glitcher: 76,
+  brawler: 86,
+  mech: 95,
+  medic: 83,
+  assassin: 83,
+  hunter: 85,
+  hazard: 85,
+  jester: 84,
+  glitcher: 85,
 };
+
+/** Damage share of max HP that counts as a heavy hit (white impact frame + big squash). */
+const HEAVY_HIT_FRACTION = 0.16;
+const HEAVY_HIT_FLOOR = 40;
+const IMPACT_LIGHT_SEC = 0.22;
+const IMPACT_HEAVY_SEC = 0.3;
+const IMPACT_FRAME_SEC = 0.06;
 
 const ZOMBIE_SCALE: Record<ZombieArchetype, number> = {
   runner: 0.88,
@@ -167,6 +192,8 @@ export class EntityLayer {
   private afterimageCursor = 0;
   private readonly activeIds = new Set<string>();
   private readonly hexPts: number[] = new Array(12).fill(0);
+  private readonly pendingImpacts: PendingImpact[] = [];
+  private readonly brawlerById = new Map<string, BrawlerState>();
 
   private textures: SpriteTextureMap = {};
   private animTextures: SpriteAnimationMap = {};
@@ -225,6 +252,19 @@ export class EntityLayer {
         startAlpha: 0.42,
         sprite,
       });
+    }
+  }
+
+  /**
+   * Feed sim events in so heavy hits can trigger the white impact frame, the feet-anchored
+   * squash and the directional lean. Light hits are detected from `hitFlashTimer` instead.
+   */
+  public pushEvents(events: readonly SimulationEvent[]): void {
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (ev.type === 'hit' && ev.brawlerId) {
+        this.pendingImpacts.push({ id: ev.brawlerId, value: ev.value ?? 0 });
+      }
     }
   }
 
@@ -494,6 +534,13 @@ export class EntityLayer {
     }
   }
 
+  /** Push direction (-1..1 along X) away from whoever last damaged this brawler. */
+  private resolveLeanDir(b: BrawlerState): number {
+    const src = b.lastDamagedBy ? this.brawlerById.get(b.lastDamagedBy) : undefined;
+    if (!src) return 0;
+    return clamp((b.x - src.x) / 24, -1, 1);
+  }
+
   public update(
     brawlers: BrawlerState[],
     alpha: number,
@@ -505,6 +552,10 @@ export class EntityLayer {
     bossEnraged = false
   ): void {
     this.activeIds.clear();
+    this.brawlerById.clear();
+    for (let i = 0; i < brawlers.length; i++) {
+      this.brawlerById.set(brawlers[i].id, brawlers[i]);
+    }
     this.updateStepDust(dt);
     this.updateStatusMotes(dt);
     this.updateAfterimages(dt);
@@ -560,6 +611,42 @@ export class EntityLayer {
 
       const isStealthed = b.inBush || b.invisTimer > 0;
       const entityAlpha = isStealthed ? 0.5 : 1.0;
+
+      // Impact juice: feet-anchored squash & stretch, directional lean, white impact frame.
+      const flashing = b.hitFlashTimer > 0.005;
+      if (flashing && !vis.wasFlashing) {
+        let heavy = false;
+        for (let k = this.pendingImpacts.length - 1; k >= 0; k--) {
+          if (this.pendingImpacts[k].id === b.id) {
+            heavy = this.pendingImpacts[k].value >= Math.max(HEAVY_HIT_FLOOR, b.maxHp * HEAVY_HIT_FRACTION);
+            break;
+          }
+        }
+        vis.impactT = 1;
+        vis.impactMag = heavy ? 1 : 0.6;
+        if (heavy) vis.impactFrameT = IMPACT_FRAME_SEC;
+        vis.leanT = 1;
+        vis.leanDir = this.resolveLeanDir(b);
+      }
+      vis.wasFlashing = flashing;
+
+      const impactPhase = vis.impactT > 0 ? 1 - vis.impactT : 1;
+      const impactOsc =
+        vis.impactT > 0 ? Math.sin(impactPhase * Math.PI * 2.2) * (1 - impactPhase) * vis.impactMag : 0;
+      const impactScaleX = 1 + impactOsc * 0.26;
+      const impactScaleY = 1 - impactOsc * 0.24;
+      const leanCurve = vis.leanT * vis.leanT;
+      const leanRot = vis.leanDir * 0.18 * leanCurve;
+      const leanSkew = vis.leanDir * 0.14 * leanCurve;
+
+      if (vis.impactT > 0) {
+        vis.impactT = Math.max(
+          0,
+          vis.impactT - dt / (vis.impactMag > 0.8 ? IMPACT_HEAVY_SEC : IMPACT_LIGHT_SEC)
+        );
+      }
+      if (vis.leanT > 0) vis.leanT = Math.max(0, vis.leanT - dt / 0.26);
+      if (vis.impactFrameT > 0) vis.impactFrameT = Math.max(0, vis.impactFrameT - dt);
 
       // Facing direction with hysteresis to avoid flipping on vertical aim
       const attackAngle = b.attackAnimAngle ?? b.aimAngle;
@@ -787,13 +874,15 @@ export class EntityLayer {
       const baseSize = (SPRITE_HEIGHT_BY_CLASS[b.classId] ?? 76) * zombieScale;
       const texW = Math.max(1, vis.sprite.texture.width || 160);
       const texH = Math.max(1, vis.sprite.texture.height || 160);
-      const uniformScaleX = (baseSize / texW) * strideSquashX * attackStretchX * superPop * airScale;
-      const uniformScaleY = (baseSize / texH) * strideSquashY * attackStretchY * superPop * airScale;
+      const uniformScaleX =
+        (baseSize / texW) * strideSquashX * attackStretchX * superPop * airScale * impactScaleX;
+      const uniformScaleY =
+        (baseSize / texH) * strideSquashY * attackStretchY * superPop * airScale * impactScaleY;
 
       const spritePosX = walkOffsetX + lungeX;
       const spritePosY = -walkBounce + lungeY - airHeightPx;
-      const spriteRot = walkTilt + attackTilt + superSpinTilt + airTilt;
-      const spriteSkew = walkSkewX + attackSkewX;
+      const spriteRot = walkTilt + attackTilt + superSpinTilt + airTilt + leanRot;
+      const spriteSkew = walkSkewX + attackSkewX + leanSkew;
 
       // Pooled shadow afterimage trail for Assassin dashes/attacks & high-speed boosts
       const wantAfterimage =
@@ -827,15 +916,20 @@ export class EntityLayer {
       vis.sprite.position.set(spritePosX, spritePosY);
       vis.sprite.alpha = entityAlpha;
 
-      // Crisp pure-white hit-flash overlay (zero GPU filters!)
+      // Crisp pure-white hit-flash overlay (zero GPU filters!); heavy hits get one solid
+      // white impact frame, slightly oversized, for ~60 ms.
       const hasHitFlash = b.hitFlashTimer > 0.005;
-      vis.flashSprite.visible = hasHitFlash;
-      if (hasHitFlash) {
-        vis.flashSprite.scale.set(uniformScaleX * vis.facingSign, uniformScaleY);
+      const impactFrame = vis.impactFrameT > 0;
+      vis.flashSprite.visible = hasHitFlash || impactFrame;
+      if (hasHitFlash || impactFrame) {
+        const pop = impactFrame ? 1.06 : 1;
+        vis.flashSprite.scale.set(uniformScaleX * vis.facingSign * pop, uniformScaleY * pop);
         vis.flashSprite.skew.set(spriteSkew, 0);
         vis.flashSprite.rotation = spriteRot;
         vis.flashSprite.position.set(spritePosX, spritePosY);
-        vis.flashSprite.alpha = Math.min(0.92, (b.hitFlashTimer / 0.1) * 0.92) * entityAlpha;
+        vis.flashSprite.alpha = impactFrame
+          ? 1
+          : Math.min(0.92, (b.hitFlashTimer / 0.1) * 0.92) * entityAlpha;
       }
 
       // Status / Zombie tint composition
@@ -984,6 +1078,8 @@ export class EntityLayer {
         this.visuals.delete(id);
       }
     }
+
+    this.pendingImpacts.length = 0;
   }
 
   private createBrawlerVisual(b: BrawlerState): BrawlerVisual {
@@ -1104,6 +1200,12 @@ export class EntityLayer {
       telegraphGfx,
       telegraphText,
       targetTelegraphGfx,
+      impactT: 0,
+      impactMag: 0,
+      impactFrameT: 0,
+      leanT: 0,
+      leanDir: 0,
+      wasFlashing: false,
     };
   }
 

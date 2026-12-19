@@ -10,6 +10,7 @@ import type {
   SettingsState,
   SimulationEvent,
   SimulationSnapshot,
+  SupplyDropState,
   TeamId,
   TileType,
   Vec2,
@@ -17,11 +18,16 @@ import type {
 import { AimIndicator } from './AimIndicator';
 import { DebugOverlay, type PoolCountsInput } from './DebugOverlay';
 import { EntityLayer, type SpriteAnimationMap, type SpriteTextureMap } from './EntityLayer';
+import { OutbreakLayer } from './OutbreakLayer';
 import { TileLayer, type TileTextureSet } from './TileLayer';
 import { VfxLayer } from './VfxLayer';
 
 const TARGET_VISIBLE_TILES_W = 19;
 const TARGET_VISIBLE_TILES_H = 12;
+const DEFAULT_INTRO_SEC = 3.2;
+const FLASH_SEC = 0.07;
+const FLASH_MAX_ALPHA = 0.18;
+const KILL_ZOOM_PUNCH = 0.03;
 
 interface TileAssetEntry {
   floor: string;
@@ -188,6 +194,7 @@ export class GameRenderer {
   public readonly entityLayer: EntityLayer;
   public readonly aimIndicator: AimIndicator;
   public readonly vfxLayer: VfxLayer;
+  public readonly outbreakLayer: OutbreakLayer;
   public readonly debugOverlay: DebugOverlay;
 
   private hostElement: HTMLElement | null = null;
@@ -200,6 +207,16 @@ export class GameRenderer {
   private contactShadowTex: Texture | null = null;
   private vignetteTex: Texture | null = null;
   private vignetteSprite: Sprite | null = null;
+  private screenFlashSprite: Sprite | null = null;
+
+  // Ceremony: intro flyover, visual-only time scale, kill zoom punch, screen flash
+  private _introActive = false;
+  private introT = 1;
+  private introDuration = DEFAULT_INTRO_SEC;
+  private _timeScale = 1;
+  private zoomPunch = 0;
+  private flashPeak = 0;
+  private flashT = 0;
 
   private manifestTileUrls: Record<MapId, TileAssetEntry> = {
     cavern: defaultTilePathsFor('cavern'),
@@ -273,7 +290,38 @@ export class GameRenderer {
     this.entityLayer = new EntityLayer(this.ySortLayer);
     this.aimIndicator = new AimIndicator();
     this.vfxLayer = new VfxLayer();
+    this.outbreakLayer = new OutbreakLayer();
     this.debugOverlay = new DebugOverlay();
+  }
+
+  /** Camera flyover + wide establishing shot. Screen mapping and aim stay valid while it plays. */
+  public startIntro(opts?: { durationSec?: number }): void {
+    const d = opts?.durationSec;
+    this.introDuration =
+      typeof d === 'number' && Number.isFinite(d) && d > 0 ? clamp(d, 0.5, 12) : DEFAULT_INTRO_SEC;
+    this.introT = 0;
+    this._introActive = true;
+    this.camLeadX = 0;
+    this.camLeadY = 0;
+  }
+
+  public get introActive(): boolean {
+    return this._introActive;
+  }
+
+  public skipIntro(): void {
+    this._introActive = false;
+    this.introT = 1;
+  }
+
+  /** Visual-only slow-motion factor (1 = normal). Never touches the simulation clock. */
+  public setTimeScale(scale: number): void {
+    if (!Number.isFinite(scale)) return;
+    this._timeScale = clamp(scale, 0.05, 2);
+  }
+
+  public get timeScale(): number {
+    return this._timeScale;
   }
 
   public get canvas(): HTMLCanvasElement {
@@ -320,6 +368,10 @@ export class GameRenderer {
       this.debugOverlay.setQuality(this.graphicsQuality);
       if (this.vignetteSprite) {
         this.vignetteSprite.visible = this.graphicsQuality !== 'low';
+      }
+      if (this.screenFlashSprite && this.graphicsQuality === 'low') {
+        this.screenFlashSprite.visible = false;
+        this.flashT = 0;
       }
     }
 
@@ -380,6 +432,9 @@ export class GameRenderer {
     groundLayer.addChild(
       this.tileLayer.floorContainer,
       this.tileLayer.groundFxContainer,
+      this.outbreakLayer.groundContainer,
+      this.tileLayer.staticLightContainer,
+      this.tileLayer.fogContainer,
       this.tileLayer.lightPoolContainer,
       this.aimIndicator.container,
       this.vfxLayer.groundContainer,
@@ -391,6 +446,7 @@ export class GameRenderer {
       this.ySortLayer,
       this.vfxLayer.additiveContainer,
       this.entityLayer.overheadContainer,
+      this.outbreakLayer.overheadContainer,
       this.vfxLayer.popupContainer,
       this.debugOverlay.worldContainer
     );
@@ -401,9 +457,16 @@ export class GameRenderer {
     this.vignetteSprite.alpha = 0.65;
     this.vignetteSprite.visible = this.graphicsQuality !== 'low';
 
+    // One screen-space quad for the impact flash (Balanced / High only, alpha <= 0.18).
+    this.screenFlashSprite = new Sprite(Texture.WHITE);
+    this.screenFlashSprite.tint = 0xffffff;
+    this.screenFlashSprite.alpha = 0;
+    this.screenFlashSprite.visible = false;
+
     this.app.stage.addChild(
       this.worldContainer,
       this.vignetteSprite,
+      this.screenFlashSprite,
       this.debugOverlay.screenContainer
     );
 
@@ -591,6 +654,7 @@ export class GameRenderer {
     this.tileLayer.setTextures(this.tileTexturesByMap[mapId]);
     this.tileLayer.configureMap(mapId, grid);
     this.vfxLayer.clear();
+    this.outbreakLayer.clear();
     this.cameraInitialized = false;
     this.camLeadX = 0;
     this.camLeadY = 0;
@@ -603,9 +667,16 @@ export class GameRenderer {
     });
   }
 
+  private triggerFlash(peak: number): void {
+    if (this.graphicsQuality === 'low') return;
+    this.flashPeak = Math.min(FLASH_MAX_ALPHA, Math.max(this.flashPeak, peak));
+    this.flashT = FLASH_SEC;
+  }
+
   public pushEvents(events: SimulationEvent[]): void {
     if (!events || events.length === 0) return;
     this.vfxLayer.pushEvents(events);
+    this.entityLayer.pushEvents(events);
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
@@ -648,9 +719,37 @@ export class GameRenderer {
           break;
         case 'multikill':
           this.addTrauma(0.34, ev.x, ev.y);
+          this.zoomPunch = Math.max(this.zoomPunch, KILL_ZOOM_PUNCH * 1.5);
+          this.triggerFlash(0.12);
           break;
         case 'kill':
           this.addTrauma(0.28, ev.x, ev.y);
+          this.zoomPunch = Math.max(this.zoomPunch, KILL_ZOOM_PUNCH);
+          this.triggerFlash(0.07);
+          break;
+        case 'finalKill':
+          this.addTrauma(0.4, ev.x, ev.y);
+          this.zoomPunch = Math.max(this.zoomPunch, KILL_ZOOM_PUNCH * 1.7);
+          this.triggerFlash(FLASH_MAX_ALPHA);
+          break;
+        case 'surge':
+        case 'emp':
+          this.addTrauma(0.3, ev.x, ev.y);
+          this.triggerFlash(0.14);
+          break;
+        case 'squadWipe':
+          this.addTrauma(0.45, ev.x, ev.y);
+          this.triggerFlash(FLASH_MAX_ALPHA);
+          break;
+        case 'breachOpen':
+          this.addTrauma(0.26, ev.x, ev.y);
+          break;
+        case 'downed':
+          this.addTrauma(0.2, ev.x, ev.y);
+          break;
+        case 'revived':
+          this.addTrauma(0.12, ev.x, ev.y);
+          this.triggerFlash(0.08);
           break;
         case 'jumpPad':
           this.addTrauma(0.16, ev.x, ev.y);
@@ -740,6 +839,10 @@ export class GameRenderer {
       this.vignetteSprite.width = this.viewWidth;
       this.vignetteSprite.height = this.viewHeight;
     }
+    if (this.screenFlashSprite) {
+      this.screenFlashSprite.width = this.viewWidth;
+      this.screenFlashSprite.height = this.viewHeight;
+    }
   }
 
   /** Converts canvas-relative CSS coordinates (sx, sy) into arena world coordinates. */
@@ -766,19 +869,28 @@ export class GameRenderer {
         ? Math.max(0.0001, Math.min(0.1, dtSec))
         : Math.max(0.0001, Math.min(0.1, (now - this.lastRenderMs) / 1000));
     this.lastRenderMs = now;
-    this.animElapsed += dt;
+    // Visual-only slow motion: everything animated below runs on the scaled clock.
+    const vdt = dt * this._timeScale;
+    this.animElapsed += vdt;
 
     const clampedAlpha = clamp(alpha, 0, 1);
     const player = snapshot.player;
     const viewerTeam: TeamId = player?.team ?? 'blue';
     this.activeMode = snapshot.mode ?? 'core_grab';
 
-    // Mode-aware atmospheric edge vignette (darker bio-crimson pulse in Horde mode)
+    // Mode-aware atmospheric edge vignette + low-HP screen pulse.
+    const hpFrac = player ? clamp(player.hp / Math.max(1, player.maxHp), 0, 1) : 1;
+    const lowHp = Boolean(player && player.alive && hpFrac < 0.3);
+    const lowHpPulse = lowHp ? 0.5 + 0.5 * Math.sin(this.animElapsed * (hpFrac < 0.15 ? 11 : 7)) : 0;
+
     if (this.vignetteSprite) {
-      const showVig = this.graphicsQuality !== 'low';
+      const showVig = this.graphicsQuality !== 'low' || lowHp;
       this.vignetteSprite.visible = showVig;
       if (showVig) {
-        if (this.activeMode === 'horde') {
+        if (lowHp) {
+          this.vignetteSprite.tint = 0x4a0612;
+          this.vignetteSprite.alpha = 0.42 + lowHpPulse * 0.34;
+        } else if (this.activeMode === 'horde') {
           const isHighWaveOrBoss =
             Boolean(snapshot.horde?.bossActive) ||
             Boolean(snapshot.horde?.endless) ||
@@ -790,9 +902,25 @@ export class GameRenderer {
           this.vignetteSprite.alpha = (isHighWaveOrBoss ? 0.74 : 0.68) + bossPulse;
         } else {
           this.vignetteSprite.tint = 0x030712;
-          this.vignetteSprite.alpha = this.graphicsQuality === 'high' ? 0.56 : 0.44;
+          this.vignetteSprite.alpha = this.graphicsQuality === 'high' ? 0.6 : 0.5;
         }
       }
+    }
+
+    if (this.screenFlashSprite) {
+      if (this.flashT > 0) {
+        this.flashT = Math.max(0, this.flashT - dt);
+        this.screenFlashSprite.alpha = this.flashPeak * (this.flashT / FLASH_SEC);
+        this.screenFlashSprite.visible = this.screenFlashSprite.alpha > 0.002;
+        if (this.flashT <= 0) this.flashPeak = 0;
+      } else if (this.screenFlashSprite.visible) {
+        this.screenFlashSprite.visible = false;
+      }
+    }
+
+    // Kill zoom punch: 1.03 -> 1.0 over about a quarter of a second.
+    if (this.zoomPunch > 0) {
+      this.zoomPunch = Math.max(0, this.zoomPunch - dt * 0.12);
     }
 
     // Sync screenShake from simulation state if provided
@@ -813,7 +941,7 @@ export class GameRenderer {
       snapshot.cores,
       viewerTeam,
       this.animElapsed,
-      dt,
+      vdt,
       (x, y) => this.vfxLayer.spawnCrateBreak(x, y),
       snapshot.crateRespawns,
       liveCrateHp,
@@ -821,7 +949,7 @@ export class GameRenderer {
       snapshot.jumpPads,
       snapshot.overchargeNodes,
       snapshot.controlZone,
-      snapshot.horde?.supplyDrops
+      this.collectSupplyDrops(snapshot)
     );
 
     this.aimIndicator.update(player, clampedAlpha, input, snapshot.grid, this.animElapsed);
@@ -831,7 +959,7 @@ export class GameRenderer {
       clampedAlpha,
       viewerTeam,
       this.animElapsed,
-      dt,
+      vdt,
       this.activeMode,
       this.emitLightPool,
       Boolean(snapshot.horde?.bossEnraged)
@@ -844,16 +972,33 @@ export class GameRenderer {
       snapshot.popups,
       clampedAlpha,
       this.animElapsed,
-      dt,
+      vdt,
       snapshot.brawlers,
       viewerTeam,
       player?.classId ?? 'brawler',
       this.emitLightPool
     );
 
+    // Dead Circuit: breach barricades, buy stations, downed markers (snapshot-driven only).
+    this.outbreakLayer.update(snapshot.outbreak, snapshot.brawlers, this.animElapsed, vdt, this.emitLightPool);
+
     this.tileLayer.endLightPools();
 
     this.debugOverlay.update(snapshot, clampedAlpha, dt, poolCounts);
+  }
+
+  /**
+   * Supply drops: Horde keeps them on `horde.supplyDrops`; Dead Circuit Surge drops are read
+   * from the same list when present, or from an additive `outbreak.supplyDrops` if the
+   * simulation exposes one.
+   */
+  private collectSupplyDrops(snapshot: SimulationSnapshot): SupplyDropState[] {
+    const horde = snapshot.horde?.supplyDrops ?? [];
+    const outbreakDrops = (snapshot.outbreak as { supplyDrops?: SupplyDropState[] } | null)
+      ?.supplyDrops;
+    if (!outbreakDrops || outbreakDrops.length === 0) return horde;
+    if (horde.length === 0) return outbreakDrops;
+    return horde.concat(outbreakDrops);
   }
 
   private updateCamera(
@@ -893,7 +1038,19 @@ export class GameRenderer {
       }
     }
 
-    const targetZoom = this.baseZoom * (scoped ? 0.82 : 1) * brawlZoomMult;
+    // Intro ceremony: wide establishing shot that eases into the gameplay FOV.
+    if (this._introActive) {
+      this.introT += dt / this.introDuration;
+      if (this.introT >= 1) {
+        this.introT = 1;
+        this._introActive = false;
+      }
+    }
+    const introEase = this._introActive ? this.introT * this.introT * (3 - 2 * this.introT) : 1;
+    const introZoomMult = this._introActive ? lerp(0.6, 1, introEase) : 1;
+
+    const targetZoom =
+      this.baseZoom * (scoped ? 0.82 : 1) * brawlZoomMult * introZoomMult * (1 + this.zoomPunch);
     if (Math.abs(targetZoom - this.zoom) > 0.0001) {
       this.zoom += (targetZoom - this.zoom) * (1 - Math.exp(-5.5 * dt));
       this.worldContainer.scale.set(this.zoom, this.zoom);
@@ -939,10 +1096,18 @@ export class GameRenderer {
       }
     }
 
+    if (this._introActive) {
+      // Fly from the far end of the arena down to the player, with no aim-lead wobble.
+      targetX = lerp(WORLD_WIDTH * 0.5, targetX, introEase);
+      targetY = lerp(WORLD_HEIGHT * 0.14, targetY, introEase);
+      this.camLeadX = 0;
+      this.camLeadY = 0;
+    }
+
     const desiredCamX = targetX + this.camLeadX;
     const desiredCamY = targetY + this.camLeadY;
 
-    if (!this.cameraInitialized) {
+    if (!this.cameraInitialized || this._introActive) {
       this.camX = targetX;
       this.camY = targetY;
       this.cameraInitialized = true;
@@ -996,10 +1161,15 @@ export class GameRenderer {
     this.entityLayer.destroy();
     this.aimIndicator.destroy();
     this.vfxLayer.destroy();
+    this.outbreakLayer.destroy();
     this.debugOverlay.destroy();
     if (this.vignetteSprite) {
       this.vignetteSprite.destroy();
       this.vignetteSprite = null;
+    }
+    if (this.screenFlashSprite) {
+      this.screenFlashSprite.destroy();
+      this.screenFlashSprite = null;
     }
     this.radialGlowTex?.destroy(true);
     this.contactShadowTex?.destroy(true);

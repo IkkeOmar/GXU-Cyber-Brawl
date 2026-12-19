@@ -16,6 +16,7 @@ import {
   DIFFICULTY_PROFILES,
   type DifficultyProfile,
 } from './BehaviorTree';
+import { createSeededRng, hashString, type RngFn } from './BotSenses';
 import { Pathfinder } from './Pathfinder';
 import { SteeringSystem } from './Steering';
 
@@ -33,10 +34,10 @@ const FRONTLINE_BUCKET: readonly ClassId[] = ['mech', 'brawler', 'assassin'];
 const SUPPORT_BUCKET: readonly ClassId[] = ['medic', 'glitcher', 'jester'];
 const DAMAGE_BUCKET: readonly ClassId[] = ['hunter', 'hazard', 'jester'];
 
-function pickRandomFrom<T>(items: readonly T[], exclude: Set<T>): T | null {
+function pickRandomFrom<T>(items: readonly T[], exclude: Set<T>, rng: RngFn): T | null {
   const candidates = items.filter((item) => !exclude.has(item));
   if (candidates.length === 0) return null;
-  return candidates[Math.floor(Math.random() * candidates.length)];
+  return candidates[Math.floor(rng() * candidates.length)];
 }
 
 function getBucketIndex(classId: ClassId): number {
@@ -49,7 +50,12 @@ function getBucketIndex(classId: ClassId): number {
  * Generates Blue (allied bots alongside player) and Red (enemy bots) class lineups
  * according to `config.botComp` ('balanced' vs 'random') and `config.teamSize` (1..3).
  */
-export function buildBotTeamComps(config: MatchConfig): BotTeamComps {
+export function buildBotTeamComps(
+  config: MatchConfig,
+  rng: RngFn = createSeededRng(
+    hashString(`${config.mapId}:${config.mode}:${config.teamSize}:${config.playerClassId}:${config.botComp}`)
+  )
+): BotTeamComps {
   const { teamSize, botComp, playerClassId } = config;
   const blueBots: ClassId[] = [];
   const redBots: ClassId[] = [];
@@ -68,8 +74,8 @@ export function buildBotTeamComps(config: MatchConfig): BotTeamComps {
     for (let i = 0; i < teamSize - 1; i++) {
       const bucket = buckets[neededBuckets[i % neededBuckets.length]];
       const picked =
-        pickRandomFrom(bucket, blueUsed) ??
-        pickRandomFrom(CLASS_ORDER, blueUsed) ??
+        pickRandomFrom(bucket, blueUsed, rng) ??
+        pickRandomFrom(CLASS_ORDER, blueUsed, rng) ??
         CLASS_ORDER[i % CLASS_ORDER.length];
       blueUsed.add(picked);
       blueBots.push(picked);
@@ -86,8 +92,8 @@ export function buildBotTeamComps(config: MatchConfig): BotTeamComps {
     for (let i = 0; i < teamSize; i++) {
       const bucket = redOrder[i % redOrder.length];
       const picked =
-        pickRandomFrom(bucket, redUsed) ??
-        pickRandomFrom(CLASS_ORDER, redUsed) ??
+        pickRandomFrom(bucket, redUsed, rng) ??
+        pickRandomFrom(CLASS_ORDER, redUsed, rng) ??
         CLASS_ORDER[i % CLASS_ORDER.length];
       redUsed.add(picked);
       redBots.push(picked);
@@ -96,7 +102,7 @@ export function buildBotTeamComps(config: MatchConfig): BotTeamComps {
     const blueUsed = new Set<ClassId>([playerClassId]);
     for (let i = 0; i < teamSize - 1; i++) {
       const picked =
-        pickRandomFrom(CLASS_ORDER, blueUsed) ?? CLASS_ORDER[i % CLASS_ORDER.length];
+        pickRandomFrom(CLASS_ORDER, blueUsed, rng) ?? CLASS_ORDER[i % CLASS_ORDER.length];
       blueUsed.add(picked);
       blueBots.push(picked);
     }
@@ -104,7 +110,7 @@ export function buildBotTeamComps(config: MatchConfig): BotTeamComps {
     const redUsed = new Set<ClassId>();
     for (let i = 0; i < teamSize; i++) {
       const picked =
-        pickRandomFrom(CLASS_ORDER, redUsed) ?? CLASS_ORDER[i % CLASS_ORDER.length];
+        pickRandomFrom(CLASS_ORDER, redUsed, rng) ?? CLASS_ORDER[i % CLASS_ORDER.length];
       redUsed.add(picked);
       redBots.push(picked);
     }
@@ -131,6 +137,8 @@ function createInputState(aimAngle = -Math.PI * 0.5): InputState {
     superJustPressed: false,
     flashJustPressed: false,
     gadgetJustPressed: false,
+    interactPressed: false,
+    interactJustPressed: false,
     autoAim: false,
   };
 }
@@ -148,6 +156,8 @@ function setIdleInput(input: InputState, aimAngle: number): void {
   input.superJustPressed = false;
   input.flashJustPressed = false;
   input.gadgetJustPressed = false;
+  input.interactPressed = false;
+  input.interactJustPressed = false;
   input.autoAim = false;
 }
 
@@ -181,6 +191,10 @@ export class BotManager {
   private readonly scratchStartPos: Vec2 = { x: 0, y: 0 };
   private activeDifficulty: BotDifficulty = 'normal';
   private gridInitialized = false;
+  /** The simulation's seeded stream when the engine exposes one (always, in the real sim). */
+  private activeRng: RngFn | null = null;
+  /** Repeated unstuck manoeuvres per bot, used to flag wedged bots. */
+  private readonly unstuckWindow = new Map<string, { count: number; timer: number }>();
 
   constructor(iterationsPerCalculation = 80) {
     this.pathfinder = new Pathfinder(iterationsPerCalculation);
@@ -209,11 +223,13 @@ export class BotManager {
     this.inputs.clear();
     this.debugInfos.clear();
     this.activeBotIds.clear();
+    this.unstuckWindow.clear();
     this.gridInitialized = false;
 
     if (simOrState) {
       const state = this.unwrapState(simOrState);
       this.activeDifficulty = state.config.difficulty;
+      this.activeRng = this.resolveRng(simOrState);
       this.pathfinder.setGrid(state.grid);
       this.gridInitialized = true;
       this.ensureBotsRegistered(state);
@@ -246,6 +262,17 @@ export class BotManager {
    */
   public update(simOrState: ISimulationEngine | MatchState, dt: number): Map<string, InputState> {
     const state = this.unwrapState(simOrState);
+
+    // Randomness always comes from the simulation's seeded stream (deterministic replays).
+    const rng = this.resolveRng(simOrState);
+    if (rng !== this.activeRng) {
+      this.activeRng = rng;
+      if (rng) {
+        for (const agent of this.agents.values()) {
+          agent.setRng(rng);
+        }
+      }
+    }
 
     if (this.activeDifficulty !== state.config.difficulty) {
       this.activeDifficulty = state.config.difficulty;
@@ -304,6 +331,25 @@ export class BotManager {
         moveX = move.x;
         moveY = move.y;
 
+        // Zombie shamble: per-zombie heading wobble plus a speed below player pace.
+        if (decision.moveNoiseRad !== 0) {
+          const cos = Math.cos(decision.moveNoiseRad);
+          const sin = Math.sin(decision.moveNoiseRad);
+          const rotatedX = moveX * cos - moveY * sin;
+          moveY = moveX * sin + moveY * cos;
+          moveX = rotatedX;
+        }
+        if (decision.moveScale < 1) {
+          moveX *= decision.moveScale;
+          moveY *= decision.moveScale;
+        }
+
+        const unstuck = this.unstuckWindow.get(brawler.id);
+        if (unstuck) {
+          unstuck.timer -= dt;
+          if (unstuck.timer <= 0) unstuck.count = 0;
+        }
+
         if (this.steering.consumeNeedsRepath(brawler.id) && decision.steering.targetPos) {
           this.scratchStartPos.x = brawler.x;
           this.scratchStartPos.y = brawler.y;
@@ -313,6 +359,7 @@ export class BotManager {
             decision.steering.targetPos,
             true
           );
+          this.noteUnstuck(brawler.id, agent);
         }
       }
 
@@ -322,13 +369,18 @@ export class BotManager {
       input.aimX = Math.cos(decision.aimAngle);
       input.aimY = Math.sin(decision.aimAngle);
       input.aimAngle = decision.aimAngle;
-      input.isAiming = decision.wantAttack || decision.wantSuper || decision.wantFlash;
+      input.isAiming =
+        decision.aimLock || decision.wantAttack || decision.wantSuper || decision.wantFlash;
       input.attackPressed = decision.wantAttack;
       input.attackJustPressed = decision.wantAttack;
       input.superPressed = decision.wantSuper;
       input.superJustPressed = decision.wantSuper;
       input.flashJustPressed = decision.wantFlash;
       input.gadgetJustPressed = decision.wantGadget;
+      // Dead Circuit: hold Interact to repair a Breach Point (rising edge on the first frame).
+      const wasInteracting = input.interactPressed;
+      input.interactPressed = decision.wantInteract;
+      input.interactJustPressed = decision.wantInteract && !wasInteracting;
       input.autoAim = false;
 
       brawler.aiDebug = this.updateDebugInfo(
@@ -348,6 +400,27 @@ export class BotManager {
 
   private unwrapState(simOrState: ISimulationEngine | MatchState): MatchState {
     return 'state' in simOrState ? simOrState.state : simOrState;
+  }
+
+  /** The engine's seeded stream when one is exposed, otherwise null (per-bot seeded fallback). */
+  private resolveRng(simOrState: ISimulationEngine | MatchState): RngFn | null {
+    const candidate = (simOrState as { rng?: unknown }).rng;
+    return typeof candidate === 'function' ? (candidate as RngFn) : null;
+  }
+
+  /** Three unstuck manoeuvres inside a 3 s window mark the bot as wedged. */
+  private noteUnstuck(botId: string, agent: BotBehaviorAgent): void {
+    let record = this.unstuckWindow.get(botId);
+    if (!record) {
+      record = { count: 0, timer: 0 };
+      this.unstuckWindow.set(botId, record);
+    }
+    record.count++;
+    record.timer = 3;
+    if (record.count >= 3) {
+      agent.reportStuck(2);
+      record.count = 0;
+    }
   }
 
   private getOrCreateInput(botId: string, aimAngle: number): InputState {
@@ -376,6 +449,7 @@ export class BotManager {
         this.agents.delete(existingId);
         this.inputs.delete(existingId);
         this.debugInfos.delete(existingId);
+        this.unstuckWindow.delete(existingId);
         this.pathfinder.clearBot(existingId);
       }
     }
@@ -392,7 +466,13 @@ export class BotManager {
         bot.team === 'blue' ? blueSlot++ * 2 : redSlot++ * 2 + 1;
       if (!this.agents.has(bot.id)) {
         const btStagger = ((staggerIdx % totalBots) / totalBots) * profile.btIntervalSec;
-        const agent = new BotBehaviorAgent(bot.id, profile, this.pathfinder, btStagger);
+        const agent = new BotBehaviorAgent(
+          bot.id,
+          profile,
+          this.pathfinder,
+          btStagger,
+          this.activeRng ?? undefined
+        );
         agent.reset(bot);
         this.agents.set(bot.id, agent);
         this.pathfinder.registerBot(bot.id, staggerIdx, totalBots);

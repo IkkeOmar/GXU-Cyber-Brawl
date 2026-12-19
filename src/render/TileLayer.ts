@@ -19,10 +19,17 @@ import type {
   JumpPadState,
   MapId,
   OverchargeNodeState,
+  SupplyDropKind,
   SupplyDropState,
   TeamId,
   TileType,
 } from '../types';
+import {
+  bakeArenaOcclusion,
+  createFogTexture,
+  createWallShadeTexture,
+  staticLightPoolsFor,
+} from './ArenaBake';
 
 export interface TileTextureSet {
   floor: Texture | null;
@@ -63,8 +70,8 @@ interface AmbientMote {
 
 const MAX_LIGHT_POOLS = 64;
 const MAX_AMBIENT_MOTES = 42;
-const WALL_SHADOW_DX = 7;
-const WALL_SHADOW_DY = 10;
+const FOG_DRIFT_X = 9;
+const FOG_DRIFT_Y = 5;
 
 function parseHex(hex: string, fallback = 0x22e6ff): number {
   const n = parseInt(hex.replace('#', ''), 16);
@@ -73,6 +80,32 @@ function parseHex(hex: string, fallback = 0x22e6ff): number {
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
+}
+
+interface SupplyDropLook {
+  base: number;
+  trim: number;
+  glyph: number;
+  /** Dead Circuit Surge drops get the extra rotating ground halo. */
+  surge: boolean;
+}
+
+function supplyDropLook(kind: SupplyDropKind): SupplyDropLook {
+  switch (kind) {
+    case 'overcharge':
+      return { base: 0xfacc15, trim: 0x38bdf8, glyph: 0xfef08a, surge: false };
+    case 'full_charge':
+      return { base: 0xc084fc, trim: 0xfef08a, glyph: 0xfef08a, surge: true };
+    case 'double_salvage':
+      return { base: 0xfbbf24, trim: 0xfff7ed, glyph: 0xfde68a, surge: true };
+    case 'emp':
+      return { base: 0x38bdf8, trim: 0xe0f2fe, glyph: 0x7dd3fc, surge: true };
+    case 'overclock':
+      return { base: 0xff3b5c, trim: 0xfde047, glyph: 0xfde047, surge: true };
+    case 'medkit':
+    default:
+      return { base: 0x22f59a, trim: 0x86efac, glyph: 0xffffff, surge: false };
+  }
 }
 
 function strokeArc(
@@ -93,7 +126,9 @@ function strokeArc(
 export class TileLayer {
   public readonly floorContainer = new Container();
   public readonly groundFxContainer = new Container();
+  public readonly staticLightContainer = new Container();
   public readonly lightPoolContainer = new Container();
+  public readonly fogContainer = new Container();
   private readonly ySortContainer: Container;
 
   private readonly floorBorder = new Graphics();
@@ -111,6 +146,13 @@ export class TileLayer {
 
   private floorTiling: TilingSprite | null = null;
   private pedestalSprite: Sprite | null = null;
+  private occlusionSprite: Sprite | null = null;
+  private fogTiling: TilingSprite | null = null;
+  private wallShadeSprites: Sprite[] = [];
+  private readonly staticPoolSprites: Sprite[] = [];
+  private glowTexture: Texture = Texture.EMPTY;
+  private fogTexture: Texture = Texture.EMPTY;
+  private wallShadeTexture: Texture = Texture.EMPTY;
 
   private mapId: MapId = 'cavern';
   private quality: GraphicsQuality = 'high';
@@ -174,6 +216,23 @@ export class TileLayer {
 
   public setUtilityTextures(glowTex: Texture, shadowTex: Texture): void {
     this.shadowTexture = shadowTex;
+    this.glowTexture = glowTex;
+
+    if (this.staticPoolSprites.length === 0) {
+      for (let i = 0; i < 6; i++) {
+        const spr = new Sprite(glowTex);
+        spr.anchor.set(0.5);
+        spr.blendMode = 'add';
+        spr.visible = false;
+        this.staticLightContainer.addChild(spr);
+        this.staticPoolSprites.push(spr);
+      }
+    } else {
+      for (let i = 0; i < this.staticPoolSprites.length; i++) {
+        this.staticPoolSprites[i].texture = glowTex;
+      }
+    }
+    this.applyStaticLightPools();
 
     if (this.lightPoolSprites.length === 0) {
       for (let i = 0; i < MAX_LIGHT_POOLS; i++) {
@@ -199,10 +258,33 @@ export class TileLayer {
     this.quality = quality;
     const enablePools = quality !== 'low';
     this.lightPoolContainer.visible = enablePools;
+    // Drifting fog is a Balanced/High extra; Low stays on the baked look only.
+    this.fogContainer.visible = quality !== 'low';
+    this.applyStaticLightPools();
     if (!enablePools) {
       this.ambientGfx.clear();
       this.bushGlowGfx.clear();
       this.hideUnusedLightPools(0);
+    }
+  }
+
+  /** Static per-theme light pools: fixed sprites, so they cost nothing per frame. */
+  private applyStaticLightPools(): void {
+    const pools = staticLightPoolsFor(this.mapId);
+    const max = this.quality === 'low' ? 3 : pools.length;
+    for (let i = 0; i < this.staticPoolSprites.length; i++) {
+      const spr = this.staticPoolSprites[i];
+      const pool = i < max ? pools[i] : undefined;
+      if (!pool || this.glowTexture === Texture.EMPTY) {
+        spr.visible = false;
+        continue;
+      }
+      spr.visible = true;
+      spr.position.set(pool.x, pool.y);
+      spr.width = pool.radius * 2;
+      spr.height = pool.radius * 1.55;
+      spr.tint = pool.color;
+      spr.alpha = pool.alpha;
     }
   }
 
@@ -231,6 +313,7 @@ export class TileLayer {
     this.maxObservedCrateHp = 2200;
     const activeGrid = grid ?? MAPS[mapId].grid;
     this.rebuildStaticTiles(activeGrid);
+    this.applyStaticLightPools();
   }
 
   private applyTexturesToExisting(): void {
@@ -276,6 +359,24 @@ export class TileLayer {
     }
     this.wallSprites = [];
     this.wallCoords = [];
+
+    for (const s of this.wallShadeSprites) {
+      s.removeFromParent();
+      s.destroy();
+    }
+    this.wallShadeSprites = [];
+
+    if (this.occlusionSprite) {
+      this.occlusionSprite.removeFromParent();
+      this.occlusionSprite.texture.destroy(true);
+      this.occlusionSprite.destroy();
+      this.occlusionSprite = null;
+    }
+    if (this.fogTiling) {
+      this.fogTiling.removeFromParent();
+      this.fogTiling.destroy();
+      this.fogTiling = null;
+    }
 
     for (const s of this.crateMap.values()) {
       s.removeFromParent();
@@ -344,9 +445,35 @@ export class TileLayer {
     const fw = Math.max(1, floorTex.width || 128);
     const fh = Math.max(1, floorTex.height || 128);
     this.floorTiling.tileScale.set((TILE_SIZE * 2) / fw, (TILE_SIZE * 2) / fh);
-    this.floorTiling.tint = 0xbfc9d8;
-    this.floorTiling.alpha = 0.85;
+    // Mid-value floor: bright enough that characters and their rings pop against it.
+    this.floorTiling.tint = 0xdbe4f0;
+    this.floorTiling.alpha = 0.96;
     this.floorContainer.addChildAt(this.floorTiling, 0);
+
+    // ONE baked multiply texture for the whole arena (AO + soft cast shadows + floor variance).
+    // Drawn above the floor and below every actor, so rings, HP bars and sprites stay clean.
+    this.occlusionSprite = new Sprite(bakeArenaOcclusion(grid, this.mapId));
+    this.occlusionSprite.blendMode = 'multiply';
+    this.occlusionSprite.position.set(0, 0);
+    this.floorContainer.addChild(this.occlusionSprite);
+
+    // Drifting ground haze (Balanced / High only) — a baked tiling texture, no filters.
+    if (this.fogTexture !== Texture.EMPTY) {
+      this.fogTexture.destroy(true);
+    }
+    this.fogTexture = createFogTexture();
+    this.fogTiling = new TilingSprite({
+      texture: this.fogTexture,
+      width: WORLD_WIDTH,
+      height: WORLD_HEIGHT,
+    });
+    this.fogTiling.alpha = 0.5;
+    this.fogContainer.addChild(this.fogTiling);
+
+    if (this.wallShadeTexture !== Texture.EMPTY) {
+      this.wallShadeTexture.destroy(true);
+    }
+    this.wallShadeTexture = createWallShadeTexture(this.mapId);
 
     // Subtle cyber tile seams & perimeter border
     this.floorBorder.clear();
@@ -431,27 +558,13 @@ export class TileLayer {
           const hasRightWall = c + 1 < GRID_WIDTH && grid[r]?.[c + 1] === 1;
           const hasDownWall = r + 1 < GRID_HEIGHT && grid[r + 1]?.[c] === 1;
 
-          // Layered directional 2.5D cast shadow (top-left light -> bottom-right shadow)
-          this.wallShadowGfx
-            .roundRect(
-              x + 2,
-              y + 6,
-              TILE_SIZE + (hasRightWall ? 2 : WALL_SHADOW_DX + 2),
-              TILE_SIZE + (hasDownWall ? 2 : WALL_SHADOW_DY),
-              8
-            )
-            .fill({ color: 0x02040a, alpha: 0.34 });
-
-          // Darker contact occlusion right beneath extruded wall skirt
-          this.wallShadowGfx
-            .roundRect(
-              x + 1,
-              y + TILE_SIZE - 5,
-              TILE_SIZE + (hasRightWall ? 1 : 4),
-              11,
-              4
-            )
-            .fill({ color: 0x010307, alpha: 0.56 });
+          // Crisp contact line under the extruded wall skirt; the soft offset drop shadow
+          // and the wall-base AO are baked into the single multiply occlusion texture.
+          if (!hasDownWall) {
+            this.wallShadowGfx
+              .roundRect(x + 2, y + TILE_SIZE - 3, TILE_SIZE + (hasRightWall ? 0 : 3), 8, 4)
+              .fill({ color: 0x010307, alpha: 0.46 });
+          }
 
           // Beveled neon rim highlight along exposed top & left edges
           const hasUpWall = r > 0 && grid[r - 1]?.[c] === 1;
@@ -477,6 +590,16 @@ export class TileLayer {
           sprite.zIndex = (r + 1) * TILE_SIZE;
           this.ySortContainer.addChild(sprite);
           this.wallSprites.push(sprite);
+
+          // Fake height: brighter top face, rim highlight on the lip, darker front face.
+          const shade = new Sprite(this.wallShadeTexture);
+          shade.anchor.set(0.5, 0.9);
+          shade.position.set(x + TILE_SIZE * 0.5, (r + 1) * TILE_SIZE);
+          shade.width = TILE_SIZE * 1.1;
+          shade.height = TILE_SIZE * 1.28;
+          shade.zIndex = (r + 1) * TILE_SIZE + 0.01;
+          this.ySortContainer.addChild(shade);
+          this.wallShadeSprites.push(shade);
         } else if (tile === 2) {
           const sprite = this.createCrateSprite(c, r);
           this.crateMap.set(`${c},${r}`, sprite);
@@ -558,6 +681,11 @@ export class TileLayer {
       }
     }
 
+    // Slow drifting ground haze (two cheap tiled layers worth of motion from one sprite).
+    if (this.fogTiling) {
+      this.fogTiling.tilePosition.set(elapsed * FOG_DRIFT_X, elapsed * FOG_DRIFT_Y);
+    }
+
     const theme = MAPS[this.mapId].theme;
     const crateGlowColor = parseHex(theme.crateGlow, 0xfbbf24);
     const bushGlowColor = parseHex(theme.bushGlow, 0x22f59a);
@@ -583,10 +711,12 @@ export class TileLayer {
           const x = c * TILE_SIZE;
           const y = r * TILE_SIZE;
 
-          // Directional 2.5D cast shadow beneath crate
+          // Directional 2.5D cast shadow beneath crate (layered for a soft edge).
           this.crateShadowGfx
+            .roundRect(x - 2, y + 2, TILE_SIZE + 14, TILE_SIZE + 12, 12)
+            .fill({ color: 0x02040a, alpha: 0.18 })
             .roundRect(x + 3, y + 6, TILE_SIZE + 5, TILE_SIZE + 4, 7)
-            .fill({ color: 0x02040a, alpha: 0.36 })
+            .fill({ color: 0x02040a, alpha: 0.3 })
             .roundRect(x + 2, y + TILE_SIZE - 4, TILE_SIZE + 2, 9, 4)
             .fill({ color: 0x010307, alpha: 0.52 });
 
@@ -1032,50 +1162,111 @@ export class TileLayer {
       }
     }
 
-    // 4. Horde Supply Drops (Nano-Medkit & Overcharge pickups)
+    // 4. Supply Drops: Horde Nano-Medkit / Overcharge plus the four Dead Circuit Surge drops.
     for (let i = 0; i < supplyDrops.length; i++) {
       const drop = supplyDrops[i];
       if (!drop.active) continue;
-      const isMedkit = drop.kind === 'medkit';
-      const baseColor = isMedkit ? 0x22f59a : 0xfacc15;
-      const trimColor = isMedkit ? 0x86efac : 0x38bdf8;
+      const look = supplyDropLook(drop.kind);
       const expireBlink = drop.ttl > 0 && drop.ttl < 4 ? 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(elapsed * 20)) : 1;
       const bob = Math.sin(elapsed * 4.8 + drop.bobPhase) * 4.5;
       const pulse = 0.5 + 0.5 * Math.sin(elapsed * 6.5 + drop.bobPhase);
       const dy = drop.y - 10 + bob;
+      const isSurge = look.surge;
 
       // Ground ring + soft dark shadow
       gg.ellipse(drop.x, drop.y + 3, 14, 6.5).fill({ color: 0x04070d, alpha: 0.55 * expireBlink });
       ag.circle(drop.x, drop.y, 17 + pulse * 2.5)
-        .stroke({ color: baseColor, width: 2, alpha: (0.6 + pulse * 0.3) * expireBlink });
+        .stroke({ color: look.base, width: 2, alpha: (0.6 + pulse * 0.3) * expireBlink });
+
+      // Surge drops get a rotating ground halo so they never read as an ordinary pickup.
+      if (isSurge) {
+        const rot = elapsed * 2.4 + drop.bobPhase;
+        for (let k = 0; k < 3; k++) {
+          const a0 = rot + (k * Math.PI * 2) / 3;
+          strokeArc(ag, drop.x, drop.y, 23 + pulse * 2, a0, a0 + 1.15, {
+            color: look.trim,
+            width: 2.2,
+            alpha: 0.8 * expireBlink,
+            cap: 'round',
+          });
+        }
+      }
 
       // Floating Supply Crate Capsule
       gg.roundRect(drop.x - 11, dy - 11, 22, 22, 5)
         .fill({ color: 0x0a1324, alpha: 0.96 * expireBlink })
-        .stroke({ color: baseColor, width: 2.2, alpha: 0.95 * expireBlink });
+        .stroke({ color: look.base, width: 2.2, alpha: 0.95 * expireBlink });
 
-      if (isMedkit) {
-        ag.rect(drop.x - 2.5, dy - 6.5, 5, 13)
-          .rect(drop.x - 6.5, dy - 2.5, 13, 5)
-          .fill({ color: 0xffffff, alpha: 0.95 * expireBlink });
-      } else {
-        ag.poly([
-          drop.x + 2, dy - 7,
-          drop.x - 5, dy + 1,
-          drop.x, dy + 1,
-          drop.x - 2, dy + 7,
-          drop.x + 5, dy - 1,
-          drop.x, dy - 1,
-        ]).fill({ color: 0xfef08a, alpha: 0.96 * expireBlink });
-      }
+      this.drawSupplyGlyph(ag, drop.kind, drop.x, dy, look, elapsed, expireBlink);
 
       ag.circle(drop.x, dy, 15 + pulse * 3).stroke({
-        color: trimColor,
+        color: look.trim,
         width: 1.4,
         alpha: 0.55 * expireBlink,
       });
 
-      this.addLightPool(drop.x, drop.y, 44 + pulse * 8, baseColor, (0.28 + pulse * 0.1) * expireBlink);
+      this.addLightPool(drop.x, drop.y, 44 + pulse * 8, look.base, (0.28 + pulse * 0.1) * expireBlink);
+    }
+  }
+
+  /** One glyph per drop kind: instantly readable without any text. */
+  private drawSupplyGlyph(
+    g: Graphics,
+    kind: SupplyDropKind,
+    x: number,
+    y: number,
+    look: SupplyDropLook,
+    elapsed: number,
+    alpha: number
+  ): void {
+    switch (kind) {
+      case 'medkit':
+        g.rect(x - 2.5, y - 6.5, 5, 13)
+          .rect(x - 6.5, y - 2.5, 13, 5)
+          .fill({ color: 0xffffff, alpha: 0.95 * alpha });
+        break;
+      case 'overcharge':
+      case 'full_charge':
+        g.poly([
+          x + 2, y - 7,
+          x - 5, y + 1,
+          x, y + 1,
+          x - 2, y + 7,
+          x + 5, y - 1,
+          x, y - 1,
+        ]).fill({ color: look.glyph, alpha: 0.96 * alpha });
+        if (kind === 'full_charge') {
+          g.circle(x, y, 8.5).stroke({ color: look.trim, width: 1.5, alpha: 0.9 * alpha });
+        }
+        break;
+      case 'double_salvage':
+        // Two stacked salvage bars + a small "x2" tick.
+        g.roundRect(x - 7, y - 6, 14, 4.5, 1.5)
+          .roundRect(x - 7, y + 1.5, 14, 4.5, 1.5)
+          .fill({ color: look.glyph, alpha: 0.95 * alpha });
+        g.circle(x + 6, y - 6, 2.2).fill({ color: 0xffffff, alpha: 0.95 * alpha });
+        break;
+      case 'emp':
+        // Expanding shock ring + core dot.
+        g.circle(x, y, 3.2).fill({ color: 0xffffff, alpha: 0.96 * alpha });
+        g.circle(x, y, 6.5 + Math.sin(elapsed * 9) * 1.2).stroke({
+          color: look.glyph,
+          width: 1.8,
+          alpha: 0.92 * alpha,
+        });
+        break;
+      case 'overclock':
+        // Double chevron pointing up: "faster / hotter".
+        g.moveTo(x - 5.5, y + 1)
+          .lineTo(x, y - 4.5)
+          .lineTo(x + 5.5, y + 1)
+          .moveTo(x - 5.5, y + 6.5)
+          .lineTo(x, y + 1)
+          .lineTo(x + 5.5, y + 6.5)
+          .stroke({ color: look.glyph, width: 2.4, alpha: 0.96 * alpha, cap: 'round' });
+        break;
+      default:
+        break;
     }
   }
 
@@ -1264,5 +1455,17 @@ export class TileLayer {
       spr.destroy();
     }
     this.lightPoolSprites.length = 0;
+    for (const spr of this.staticPoolSprites) {
+      spr.destroy();
+    }
+    this.staticPoolSprites.length = 0;
+    if (this.fogTexture !== Texture.EMPTY) {
+      this.fogTexture.destroy(true);
+      this.fogTexture = Texture.EMPTY;
+    }
+    if (this.wallShadeTexture !== Texture.EMPTY) {
+      this.wallShadeTexture.destroy(true);
+      this.wallShadeTexture = Texture.EMPTY;
+    }
   }
 }

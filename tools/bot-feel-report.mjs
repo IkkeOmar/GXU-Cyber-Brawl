@@ -211,7 +211,7 @@ async function runMatch(mod, mode, seed) {
     switches: 0, dwells: [], idleCombat: 0, combatTicks: 0, stuck: 0,
     steals: 0, botKillsOnPlayerEngaged: 0, botTeamDamage: 0, playerDamage: 0,
     leash: [], downs: 0, revives: 0, reviveSec: [], bleedouts: 0, callouts: [], calloutGaps: [],
-    zStrafe: [], zLungeTells: [], zLunges: 0, encircleGap: [], encircleBoth: 0, encircleN: 0,
+    zStrafe: [], zLungeTells: [], zLunges: 0, encircleGap: [], encircleBoth: 0, encircleN: 0, playerSpeeds: [], zFlips: 0, zStrafeTicks: 0,
     zDamagePerMin: [], breachesOpened: 0, planksTorn: 0, ticks: 0,
   };
   const bot = new Map();
@@ -222,9 +222,11 @@ async function runMatch(mod, mode, seed) {
   const stuckTrack = new Map();
 
   const origDamage = sim.applyDamage.bind(sim);
-  sim.applyDamage = (attacker, target, amount, ...rest) => {
+  // Simulation.applyDamage(target, rawAmount, attacker, isSuper?, popupColorOverride?)
+  sim.applyDamage = (target, rawAmount, attacker, ...rest) => {
+    if (!target || !attacker) return origDamage(target, rawAmount, attacker, ...rest);
     const before = target.hp;
-    const res = origDamage(attacker, target, amount, ...rest);
+    const res = origDamage(target, rawAmount, attacker, ...rest);
     if (!attacker || !target) return res;
     let rec = dmg.get(target.id);
     if (!rec) { rec = { lastPlayerTick: -1e9, playerTotal: 0, lastAttacker: null }; dmg.set(target.id, rec); }
@@ -294,7 +296,10 @@ async function runMatch(mod, mode, seed) {
       prevDowned.set(b.id, b.downed);
       prevAlive.set(b.id, b.alive);
 
-      if (b.isPlayer) continue;
+      if (b.isPlayer) {
+        if (b.alive && !b.downed && (b.jumpAirTimer ?? 0) <= 0) m.playerSpeeds.push(Math.hypot(b.x - b.prevX, b.y - b.prevY) / TICK);
+        continue;
+      }
       const inp = inputs.get(b.id);
 
       if (b.isZombie) {
@@ -313,14 +318,23 @@ async function runMatch(mod, mode, seed) {
           if (z.fast >= 9) { m.zLunges++; if (z.told >= 18) m.zLungeTells.push(z.told * TICK); z.told = 0; z.fast = -30; }
           if (z.still >= 18) z.told = z.still;
         }
+        // Strafing = lateral movement while the zombie can see its prey and is close enough to
+        // attack directly. Pathing around a wall is not strafing, so those ticks are skipped.
         const prey = player && player.alive ? player : st.brawlers.find((x) => x.team === 'blue' && x.alive && !x.downed);
         if (prey && v > 20) {
           const bx = prey.x - b.x; const by = prey.y - b.y;
           const bl = Math.hypot(bx, by) || 1;
-          const mx = b.x - b.prevX; const my = b.y - b.prevY;
-          const ml = Math.hypot(mx, my) || 1;
-          const along = (mx * bx + my * by) / (ml * bl);
-          m.zStrafe.push(1 - Math.abs(along));
+          if (bl < 4 * tile && los(st.grid, b.x, b.y, prey.x, prey.y, tile)) {
+            const mx = b.x - b.prevX; const my = b.y - b.prevY;
+            const ml = Math.hypot(mx, my) || 1;
+            const along = (mx * bx + my * by) / (ml * bl);
+            const lateral = (mx * -by + my * bx) / (ml * bl);
+            m.zStrafe.push(Math.abs(lateral));
+            const sign = lateral >= 0 ? 1 : -1;
+            if (z.lastLateral !== undefined && sign !== z.lastLateral && Math.abs(lateral) > 0.5) z.flips = (z.flips || 0) + 1;
+            z.lastLateral = sign;
+            z.strafeTicks = (z.strafeTicks || 0) + 1;
+          }
         }
         continue;
       }
@@ -395,8 +409,17 @@ async function runMatch(mod, mode, seed) {
   }
 
   const minutes = (m.ticks * TICK) / 60;
-  const playerSpeed = mod.CLASSES.brawler.moveSpeed;
+  // Reference speed: the median speed the scripted player actually moves at, so the ratio is
+  // "how fast is a zombie next to a moving player", not a comparison of class stat blocks.
+  m.playerSpeeds.sort((a, c) => a - c);
+  const playerSpeed = m.playerSpeeds[Math.floor(m.playerSpeeds.length / 2)] || mod.CLASSES.brawler.moveSpeed;
   const zRatios = [];
+  let flips = 0;
+  let strafeTicks = 0;
+  for (const z of zTrack.values()) {
+    flips += z.flips || 0;
+    strafeTicks += z.strafeTicks || 0;
+  }
   for (const z of zTrack.values()) {
     z.speeds.sort((a, c) => a - c);
     const med = z.speeds[Math.floor(z.speeds.length / 2)] || 0;
@@ -421,6 +444,7 @@ async function runMatch(mod, mode, seed) {
     calloutsPerMin: m.callouts.length / Math.max(0.1, minutes),
     calloutGapMin: m.calloutGaps.length ? Math.min(...m.calloutGaps) : null,
     zombieSpeedRatio: stats(zRatios), zombieStrafe: stats(m.zStrafe).mean,
+    zombieLateralFlipsPerSec: strafeTicks ? flips / (strafeTicks * TICK) : 0, playerSpeed,
     lungeTells: stats(m.zLungeTells), lunges: m.zLunges,
     encircleGap: stats(m.encircleGap), encircleBothFrac: m.encircleN ? m.encircleBoth / m.encircleN : 0,
     zombieDamagePerMin: stats(m.zDamagePerMin),

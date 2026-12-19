@@ -18,3 +18,6 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+
+# temporary verification builds
+dist-verify/

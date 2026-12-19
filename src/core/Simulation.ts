@@ -170,6 +170,18 @@ const OUTBREAK_SURGE_KINDS: readonly SurgeKind[] = [
 ];
 const JESTER_MODES: readonly JesterMode[] = ['shotgun', 'gun', 'slash'];
 
+/** Average player move speed across the eight classes, in px/s. */
+const ZOMBIE_REF_SPEED = 182;
+/** Zombie shamble speed as a fraction of an average player. Research target: 60–75%. */
+const ZOMBIE_SPEED_RATIO: Record<ZombieArchetype, number> = {
+  runner: 0.68,
+  spitter: 0.55,
+  brute: 0.5,
+  boss: 0.58,
+};
+/** Multiplier during the short lunge burst that follows the 0.6–0.8 s tell. */
+const ZOMBIE_LUNGE_SPEED_MULT = 1.75;
+
 interface OutbreakStationDef {
   kind: OutbreakStationKind;
   label: string;
@@ -2061,16 +2073,16 @@ export class Simulation implements ISimulationEngine, AbilityContext {
       if (kin > 0) speedMult *= 1 + 0.15 * kin;
     }
     if (b.isZombie) {
-      if (b.zombieArchetype === 'runner') {
-        speedMult *= this.frenzyZombieIds.has(b.id) ? OUTBREAK_FRENZY_SPEED_MULT : 1.08;
-      }
-      else if (b.zombieArchetype === 'spitter') speedMult *= 0.92;
-      else if (b.zombieArchetype === 'brute') speedMult *= 0.86;
-      else if (b.zombieArchetype === 'boss') {
-        // Boss <50% HP frenzy phase (+22% speed)
-        const enraged = b.hp < b.maxHp * 0.5;
-        speedMult *= enraged ? 1.12 : 0.92;
-      }
+      // Zombies shamble: their speed is set against an average player, not against the class
+      // whose sprite they borrow (a runner uses the Assassin sprite, which is the fastest class).
+      const arch = b.zombieArchetype ?? 'runner';
+      let ratio = ZOMBIE_SPEED_RATIO[arch];
+      if (arch === 'runner' && this.frenzyZombieIds.has(b.id)) ratio *= OUTBREAK_FRENZY_SPEED_MULT;
+      // Boss <50% HP frenzy phase (+12% speed).
+      if (arch === 'boss' && b.hp < b.maxHp * 0.5) ratio *= 1.12;
+      // Telegraphed lunge burst (the AI marks the burst phase with this intent), or any speed buff.
+      if (b.aiDebug?.intent === 'zombie_lunge_burst' || b.speedBuffTimer > 0) ratio *= ZOMBIE_LUNGE_SPEED_MULT;
+      speedMult *= (ratio * ZOMBIE_REF_SPEED) / def.moveSpeed;
     }
     const slowPenalty = this.getZoneSlowAt(b);
     speedMult *= 1 - slowPenalty;
@@ -3000,7 +3012,7 @@ export class Simulation implements ISimulationEngine, AbilityContext {
     });
   }
 
-  private spawnOutbreakZombie(archetype: ZombieArchetype, breach: BreachPointState): void {
+  private spawnOutbreakZombie(archetype: ZombieArchetype, breach: BreachPointState): BrawlerState {
     const config = this.state.config;
     const o = this.state.outbreak;
     const round = o ? o.round : 1;

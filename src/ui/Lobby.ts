@@ -60,8 +60,12 @@ const MODE_TOOLTIPS: Record<GameMode, { title: string; desc: string }> = {
     desc: 'King of the Hill: hold the central Cyber Control zone uncontested to capture 0→100%. Contested zones pause; 99% contested triggers Overtime!',
   },
   horde: {
-    title: 'Cyber Horde (PvE)',
-    desc: 'Co-op PvE Zombies: your Blue squad defends against 5 escalating waves of Corrupted Cyber-Zombies and Apex Bosses on Waves 3 & 5!',
+    title: 'Cyber Horde (PvE mission)',
+    desc: 'A round-limited mission with a goal: clear 5 escalating waves (Apex Bosses on Waves 3 & 5) and stabilize the sector to 100%. Want endless survival with Salvage, Breach Points and revives instead? Play Dead Circuit.',
+  },
+  outbreak: {
+    title: 'Dead Circuit (PvE survival)',
+    desc: 'Endless survival rounds, not a mission: earn squad Salvage, hold the barricaded Breach Points, buy Rig Mods at stations, revive downed teammates and ride the Surge drops until the squad wipes. Cyber Horde is the 5-wave mission; Dead Circuit never ends.',
   },
 };
 
@@ -735,20 +739,29 @@ export class Lobby {
     mapFrame.append(this.mapPreviewImgEl, this.mapBadgesEl, mapMetaOverlay);
     mapCard.append(mapPills, mapFrame);
 
-    // 3. Mode Card (4 modes: Core Grab, Bounty, Cyber Control, Cyber Horde PvE)
+    // 3. Mode Card (5 modes: Core Grab, Bounty, Cyber Control, Cyber Horde PvE, Dead Circuit PvE)
     const modeCard = this.createConfigCard('GAME MODE', './assets/icons/mode.svg');
     const modePills = document.createElement('div');
     modePills.className = 'pill-group pill-group--modes';
-    const modes: Array<{ id: GameMode; label: string; tag: string; pve?: boolean }> = [
+    const modes: Array<{
+      id: GameMode;
+      label: string;
+      tag: string;
+      pve?: boolean;
+      wide?: boolean;
+    }> = [
       { id: 'core_grab', label: 'Core Grab', tag: 'EXTRACTION' },
       { id: 'bounty', label: 'Bounty', tag: 'STAR HUNT' },
       { id: 'control', label: 'Cyber Control', tag: 'KING OF THE HILL' },
-      { id: 'horde', label: 'Cyber Horde', tag: 'CO-OP PVE WAVES', pve: true },
+      { id: 'horde', label: 'Cyber Horde', tag: 'PVE MISSION • 5 WAVES', pve: true },
+      { id: 'outbreak', label: 'Dead Circuit', tag: 'PVE SURVIVAL • ENDLESS ROUNDS', pve: true, wide: true },
     ];
     for (const m of modes) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'pill-btn mode-pill-btn';
+      btn.className = m.wide
+        ? 'pill-btn mode-pill-btn mode-pill-btn--wide'
+        : 'pill-btn mode-pill-btn';
       btn.innerHTML = m.pve
         ? `<span class="mode-pill-title">${m.label}<span class="mode-pve-tag">PvE</span></span><span class="mode-identity-tag">${m.tag}</span>`
         : `<span class="mode-pill-title">${m.label}</span><span class="mode-identity-tag">${m.tag}</span>`;
@@ -1015,7 +1028,7 @@ export class Lobby {
       this.careerPillEl.innerHTML = `<span class="career-pill__tag">CAREER</span><span class="career-pill__stat">0 MATCHES</span>`;
       this.careerPillEl.dataset.tooltipTitle = 'Career Record';
       this.careerPillEl.dataset.tooltip =
-        'Play your first match to track Wins, K/D/A, Horde Best Wave, Damage, Healing, and MVP awards.';
+        'Play your first match to track Wins, K/D/A, Horde Best Wave, Dead Circuit Best Round, Damage, Healing, and MVP awards.';
     } else {
       const hordeNote =
         stats.bestEndlessWave > 0
@@ -1023,9 +1036,11 @@ export class Lobby {
           : stats.bestHordeWave > 0
             ? ` • W${stats.bestHordeWave}`
             : '';
-      this.careerPillEl.innerHTML = `<span class="career-pill__tag">CAREER</span><span class="career-pill__stat">${stats.wins}W-${stats.losses}L (${winPct}%) • ${stats.mvpCount} MVP${hordeNote}</span>`;
+      const circuitNote =
+        stats.bestOutbreakRound > 0 ? ` • CIRCUIT R${stats.bestOutbreakRound}` : '';
+      this.careerPillEl.innerHTML = `<span class="career-pill__tag">CAREER</span><span class="career-pill__stat">${stats.wins}W-${stats.losses}L (${winPct}%) • ${stats.mvpCount} MVP${hordeNote}${circuitNote}</span>`;
       this.careerPillEl.dataset.tooltipTitle = `Career Stats (${stats.matchesPlayed} Matches)`;
-      this.careerPillEl.dataset.tooltip = `K/D/A: ${stats.kills}/${stats.deaths}/${stats.assists} • Best Streak: ${stats.bestStreak} • Main: ${favName} • Horde Best: Wave ${stats.bestHordeWave} (${stats.bestHordeScore} pts) • Endless Best: W${stats.bestEndlessWave} • DMG: ${stats.totalDamage.toLocaleString()}`;
+      this.careerPillEl.dataset.tooltip = `K/D/A: ${stats.kills}/${stats.deaths}/${stats.assists} • Best Streak: ${stats.bestStreak} • Main: ${favName} • Horde Best: Wave ${stats.bestHordeWave} (${stats.bestHordeScore} pts) • Endless Best: W${stats.bestEndlessWave} • Dead Circuit Best: Round ${stats.bestOutbreakRound} • DMG: ${stats.totalDamage.toLocaleString()}`;
     }
   }
 

@@ -202,6 +202,7 @@ export class Hud {
   private mvpSpotlightEl!: HTMLDivElement;
   private matchEndTableBodyEl!: HTMLTableSectionElement;
   private careerSummaryEl!: HTMLDivElement;
+  private outbreakSummaryEl!: HTMLDivElement;
 
   // Diff caches to avoid DOM churn every frame
   private lastBlueLabelText = 'BLUE';
@@ -264,7 +265,9 @@ export class Hud {
   private lastInteractBtnVisible: boolean | null = null;
   private lastCountdownPop = false;
   private outbreakBannerUntil = 0;
+  private outbreakBannerKind: 'clear' | 'start' = 'start';
   private lastOutbreakRound = 0;
+  private matchEndHold = false;
   private lastOutbreakIntermission = false;
   private lastOutbreakWiped = false;
   private lastBreachedIds = '';
@@ -363,6 +366,14 @@ export class Hud {
       this.letterboxHintEl.textContent = hint;
     }
     this.letterboxHintEl.classList.toggle('hidden', hint.length === 0);
+  }
+
+  /**
+   * Keeps the post-match overlay hidden while the final-kill slow motion plays.
+   * The overlay renders on the first update() after the hold is released.
+   */
+  public setMatchEndHold(hold: boolean): void {
+    this.matchEndHold = hold;
   }
 
   public setPaused(paused: boolean): void {
@@ -553,7 +564,7 @@ export class Hud {
 
     // 8. Match End Overlay
     if (snapshot.phase === 'gameover') {
-      if (!this.gameOverRendered) {
+      if (!this.gameOverRendered && !this.matchEndHold) {
         this.gameOverRendered = true;
         this.pauseOverlayEl.classList.add('hidden');
         this.settingsModal.close();
@@ -586,7 +597,9 @@ export class Hud {
     this.lastInteractBtnVisible = null;
     this.lastCountdownPop = false;
     this.outbreakBannerUntil = 0;
+    this.outbreakBannerKind = 'start';
     this.lastOutbreakRound = 0;
+    this.matchEndHold = false;
     this.lastOutbreakIntermission = false;
     this.lastOutbreakWiped = false;
     this.lastBreachedIds = '';
@@ -1281,20 +1294,29 @@ export class Hud {
     return row;
   }
 
+  /**
+   * Center banner: squad wipe > round cleared > round-type start banner.
+   * The start banner is the text fallback for the announcer (voice lines stop at round 10).
+   */
   private updateOutbreakBanner(o: OutbreakState): void {
     const now = performance.now();
+    const roundStarted =
+      o.round > 0 && o.round !== this.lastOutbreakRound && o.intermissionTimer <= 0;
+    const intermissionStarted =
+      o.intermissionTimer > 0 && !this.lastOutbreakIntermission && o.round > 0;
+
     if (o.squadWiped && !this.lastOutbreakWiped) {
       this.outbreakBannerUntil = now + 4000;
-    } else if (
-      o.intermissionTimer > 0 &&
-      !this.lastOutbreakIntermission &&
-      o.round > 0 &&
-      !o.squadWiped
-    ) {
+    } else if (intermissionStarted && !o.squadWiped) {
+      this.outbreakBannerKind = 'clear';
       this.outbreakBannerUntil = now + 2200;
+    } else if (roundStarted && !o.squadWiped) {
+      this.outbreakBannerKind = 'start';
+      this.outbreakBannerUntil = now + 2400;
     }
     this.lastOutbreakWiped = o.squadWiped;
     this.lastOutbreakIntermission = o.intermissionTimer > 0;
+    this.lastOutbreakRound = o.round;
 
     let text = '';
     let mod = '';
@@ -1302,8 +1324,21 @@ export class Hud {
       text = '☠ SQUAD WIPED';
       mod = 'is-wipe';
     } else if (now < this.outbreakBannerUntil) {
-      text = `✔ ROUND ${o.round} CLEARED`;
-      mod = 'is-clear';
+      if (this.outbreakBannerKind === 'clear') {
+        text = `✔ ROUND ${o.round} CLEARED`;
+        mod = 'is-clear';
+      } else {
+        const typeLabel =
+          o.roundType === 'frenzy' ? '⚡ FRENZY' : o.roundType === 'boss' ? '☠ BOSS' : '';
+        const title = o.roundTitle ? ` — ${o.roundTitle.toUpperCase()}` : '';
+        text = `${typeLabel ? `${typeLabel} ` : ''}ROUND ${o.round}${title}`;
+        mod =
+          o.roundType === 'frenzy'
+            ? 'is-frenzy'
+            : o.roundType === 'boss'
+              ? 'is-boss'
+              : 'is-start';
+      }
     }
 
     const key = `${text}|${mod}`;
@@ -1323,6 +1358,56 @@ export class Hud {
     el.dataset.countTo = String(to);
     el.dataset.countCompact = compact ? '1' : '0';
     el.textContent = '0';
+  }
+
+  /** A number that counts up from 0 when the post-match overlay opens. */
+  private createCounterSpan(value: number, compact = false): HTMLSpanElement {
+    const span = document.createElement('span');
+    span.className = 'stat-counter';
+    this.markCounter(span, value, compact);
+    return span;
+  }
+
+  /** Appends counter spans for numbers and literal text nodes for strings. */
+  private appendCounterParts(
+    parent: HTMLElement,
+    parts: Array<number | string>,
+    compact = false
+  ): void {
+    for (const part of parts) {
+      parent.appendChild(
+        typeof part === 'number'
+          ? this.createCounterSpan(part, compact)
+          : document.createTextNode(part)
+      );
+    }
+  }
+
+  private createLabeledCell(
+    chipClass: string,
+    valClass: string,
+    lblClass: string,
+    parts: Array<number | string>,
+    label: string,
+    compact = false
+  ): HTMLDivElement {
+    const chip = document.createElement('div');
+    chip.className = chipClass;
+    const val = document.createElement('span');
+    val.className = valClass;
+    this.appendCounterParts(val, parts, compact);
+    const lbl = document.createElement('span');
+    lbl.className = lblClass;
+    lbl.textContent = label;
+    chip.append(val, lbl);
+    return chip;
+  }
+
+  private createCounterTd(value: number, compact = false): HTMLTableCellElement {
+    const td = document.createElement('td');
+    td.className = 'num';
+    td.appendChild(this.createCounterSpan(value, compact));
+    return td;
   }
 
   private startCounters(): void {
@@ -1672,11 +1757,31 @@ export class Hud {
 
       const right = document.createElement('div');
       right.className = 'mvp-spotlight__stats';
-      right.innerHTML = `
-        <div class="mvp-stat-chip"><span class="mvp-stat-chip__val">${mvp.kills}/${mvp.deaths}/${mvp.assists}</span><span class="mvp-stat-chip__lbl">K/D/A</span></div>
-        <div class="mvp-stat-chip"><span class="mvp-stat-chip__val">${formatCompactNum(mvp.damageDealt)}</span><span class="mvp-stat-chip__lbl">Damage</span></div>
-        <div class="mvp-stat-chip"><span class="mvp-stat-chip__val">${formatCompactNum(mvp.healingDone)}</span><span class="mvp-stat-chip__lbl">Healing</span></div>
-      `;
+      right.append(
+        this.createLabeledCell(
+          'mvp-stat-chip',
+          'mvp-stat-chip__val',
+          'mvp-stat-chip__lbl',
+          [mvp.kills, '/', mvp.deaths, '/', mvp.assists],
+          'K/D/A'
+        ),
+        this.createLabeledCell(
+          'mvp-stat-chip',
+          'mvp-stat-chip__val',
+          'mvp-stat-chip__lbl',
+          [mvp.damageDealt],
+          'Damage',
+          true
+        ),
+        this.createLabeledCell(
+          'mvp-stat-chip',
+          'mvp-stat-chip__val',
+          'mvp-stat-chip__lbl',
+          [mvp.healingDone],
+          'Healing',
+          true
+        )
+      );
 
       this.mvpSpotlightEl.append(left, right);
     }
@@ -1728,31 +1833,15 @@ export class Hud {
       }
       nameTd.appendChild(cellWrap);
 
-      const killsTd = document.createElement('td');
-      killsTd.className = 'num';
-      killsTd.textContent = String(b.kills);
-
-      const deathsTd = document.createElement('td');
-      deathsTd.className = 'num';
-      deathsTd.textContent = String(b.deaths);
-
-      const assistsTd = document.createElement('td');
-      assistsTd.className = 'num';
-      assistsTd.textContent = String(b.assists);
-
-      const dmgTd = document.createElement('td');
-      dmgTd.className = 'num';
-      dmgTd.textContent = formatCompactNum(b.damageDealt);
-
-      const healTd = document.createElement('td');
-      healTd.className = 'num';
-      healTd.textContent = formatCompactNum(b.healingDone);
-
-      const objTd = document.createElement('td');
-      objTd.className = 'num';
-      objTd.textContent = String(Math.round(b.objectiveScore));
-
-      tr.append(nameTd, killsTd, deathsTd, assistsTd, dmgTd, healTd, objTd);
+      tr.append(
+        nameTd,
+        this.createCounterTd(b.kills),
+        this.createCounterTd(b.deaths),
+        this.createCounterTd(b.assists),
+        this.createCounterTd(b.damageDealt, true),
+        this.createCounterTd(b.healingDone, true),
+        this.createCounterTd(Math.round(b.objectiveScore))
+      );
       this.matchEndTableBodyEl.appendChild(tr);
     }
 
@@ -1780,6 +1869,8 @@ export class Hud {
           hordeScore: snapshot.mode === 'horde' ? snapshot.horde?.score : undefined,
           hordeEndless: snapshot.mode === 'horde' ? Boolean(snapshot.horde?.endless) : false,
           hordeCleared,
+          outbreakRound:
+            snapshot.mode === 'outbreak' ? snapshot.outbreak?.round : undefined,
           difficulty,
         })
       : prevCareer;
@@ -1811,20 +1902,60 @@ export class Hud {
       career.matchesPlayed > 0
         ? Math.round((career.wins / career.matchesPlayed) * 100)
         : 0;
-    const fourthCell =
-      snapshot.mode === 'horde' && (snapshot.horde?.endless || career.bestEndlessWave > 0)
-        ? `<div class="career-summary-cell"><span class="career-summary-cell__val">W${career.bestEndlessWave}</span><span class="career-summary-cell__lbl">Best Endless</span></div>`
-        : snapshot.mode === 'horde' || career.bestHordeWave > 0
-          ? `<div class="career-summary-cell"><span class="career-summary-cell__val">W${career.bestHordeWave} (${career.bestHordeScore})</span><span class="career-summary-cell__lbl">Best Horde</span></div>`
-          : `<div class="career-summary-cell"><span class="career-summary-cell__val">${career.bestStreak}</span><span class="career-summary-cell__lbl">Best Streak</span></div>`;
-    this.careerSummaryEl.innerHTML = `
-      <div class="career-summary-cell"><span class="career-summary-cell__val">${career.wins}W - ${career.losses}L</span><span class="career-summary-cell__lbl">Career (${winPct}%)</span></div>
-      <div class="career-summary-cell"><span class="career-summary-cell__val">${career.kills}/${career.deaths}/${career.assists}</span><span class="career-summary-cell__lbl">Career K/D/A</span></div>
-      <div class="career-summary-cell"><span class="career-summary-cell__val">${career.mvpCount}</span><span class="career-summary-cell__lbl">Total MVPs</span></div>
-      ${fourthCell}
-    `;
+    const summaryCell = (
+      parts: Array<number | string>,
+      label: string,
+      compact = false
+    ): HTMLDivElement =>
+      this.createLabeledCell(
+        'career-summary-cell',
+        'career-summary-cell__val',
+        'career-summary-cell__lbl',
+        parts,
+        label,
+        compact
+      );
 
+    const isOutbreak = snapshot.mode === 'outbreak';
+    const isHordeMode = snapshot.mode === 'horde';
+    const fourthCell = isOutbreak || (!isHordeMode && career.bestOutbreakRound > 0)
+      ? summaryCell(['R', career.bestOutbreakRound], 'Best Circuit Round')
+      : isHordeMode && (snapshot.horde?.endless || career.bestEndlessWave > 0)
+        ? summaryCell(['W', career.bestEndlessWave], 'Best Endless')
+        : isHordeMode || career.bestHordeWave > 0
+          ? summaryCell(['W', career.bestHordeWave, ' (', career.bestHordeScore, ')'], 'Best Horde')
+          : summaryCell([career.bestStreak], 'Best Streak');
+
+    this.careerSummaryEl.innerHTML = '';
+    this.careerSummaryEl.append(
+      summaryCell([career.wins, 'W - ', career.losses, 'L'], `Career (${winPct}%)`),
+      summaryCell([career.kills, '/', career.deaths, '/', career.assists], 'Career K/D/A'),
+      summaryCell([career.mvpCount], 'Total MVPs'),
+      fourthCell
+    );
+
+    // Dead Circuit run summary (rounds, Salvage, downs, revives)
+    const outbreak = isOutbreak ? snapshot.outbreak : null;
+    this.outbreakSummaryEl.innerHTML = '';
+    this.outbreakSummaryEl.classList.toggle('hidden', !outbreak);
+    if (outbreak) {
+      if (outbreak.round > prevCareer.bestOutbreakRound && outbreak.round > 0) {
+        const badge = document.createElement('span');
+        badge.className = 'outbreak-run-summary__badge';
+        badge.textContent = '★ NEW BEST ROUND';
+        this.outbreakSummaryEl.appendChild(badge);
+      }
+      this.outbreakSummaryEl.append(
+        summaryCell([outbreak.round], 'Round Reached'),
+        summaryCell([outbreak.salvageEarned], 'Salvage Earned', true),
+        summaryCell([outbreak.downsThisRun], 'Downs'),
+        summaryCell([outbreak.revivesThisRun], 'Revives')
+      );
+    }
+
+    this.matchEndOverlayEl.classList.add('is-entering');
     this.matchEndOverlayEl.classList.remove('hidden');
+    this.startCounters();
   }
 
   private buildDom(): void {
@@ -2430,6 +2561,9 @@ export class Hud {
     this.careerSummaryEl = document.createElement('div');
     this.careerSummaryEl.className = 'career-summary-strip';
 
+    this.outbreakSummaryEl = document.createElement('div');
+    this.outbreakSummaryEl.className = 'outbreak-run-summary hidden';
+
     const actions = document.createElement('div');
     actions.className = 'match-end-actions';
 
@@ -2462,6 +2596,7 @@ export class Hud {
       this.masteryUnlockBannerEl,
       this.mvpSpotlightEl,
       tableWrap,
+      this.outbreakSummaryEl,
       this.careerSummaryEl,
       actions,
       shortcutHint

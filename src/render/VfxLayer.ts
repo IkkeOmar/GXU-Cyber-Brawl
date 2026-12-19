@@ -25,7 +25,9 @@ interface TransientEffect {
     | 'chain_lightning'
     | 'thorns'
     | 'augment_pick'
-    | 'phoenix_revive';
+    | 'phoenix_revive'
+    | 'kill_ring'
+    | 'impact_frame';
   x: number;
   y: number;
   targetX: number;
@@ -275,8 +277,51 @@ export class VfxLayer {
         case 'crate_respawn':
           this.spawnTransient('flash', x, y, 0x67e8f9, 44, 0.36);
           break;
+        case 'surge':
+          this.spawnTransient('augment_pick', x, y, 0xc084fc, 150, 0.56);
+          break;
+        case 'emp':
+          this.spawnTransient('slam', x, y, 0x38bdf8, 320, 0.7);
+          this.spawnTransient('chain_lightning', x, y, 0x38bdf8, 32, 0.3, 0, x + 90, y - 40);
+          break;
+        case 'breachOpen':
+          this.spawnTransient('slam', x, y, 0xff3b5c, 140, 0.5);
+          break;
+        case 'breachTear':
+          this.spawnTransient('shard_burst', x, y, 0xfbbf24, 58, 0.34);
+          break;
+        case 'breachRepair':
+          this.spawnTransient('flash', x, y, 0x86efac, 46, 0.32);
+          break;
+        case 'downed':
+          this.spawnTransient('slam', x, y, 0xff3b5c, 120, 0.5);
+          break;
+        case 'revived':
+          this.spawnTransient('burst', x, y, 0x22f59a, 132, 0.52);
+          break;
+        case 'bleedout':
+          this.spawnTransient('shard_burst', x, y, 0x64748b, 96, 0.5);
+          break;
+        case 'buy':
+          this.spawnTransient('augment_pick', x, y, 0xfacc15, 96, 0.44);
+          break;
+        case 'buyFail':
+          this.spawnTransient('ring', x, y, 0xff3b5c, 46, 0.28);
+          break;
+        case 'roundStart':
+        case 'specialRound':
+          this.spawnTransient('ring', x, y, ev.type === 'specialRound' ? 0xff3b5c : 0x4ade80, 180, 0.6);
+          break;
+        case 'roundClear':
+          this.spawnTransient('burst', x, y, 0x22f59a, 170, 0.6);
+          break;
+        case 'squadWipe':
+          this.spawnTransient('slam', x, y, 0xff2b4a, 240, 0.7);
+          break;
         case 'kill':
           this.spawnTransient('shard_burst', x, y, ev.team === 'blue' ? 0x22e6ff : 0xff3b5c, 98, 0.48);
+          this.spawnTransient('impact_frame', x, y, 0xffffff, 30, 0.07);
+          this.spawnTransient('kill_ring', x, y, ev.team === 'blue' ? 0x22e6ff : 0xff3b5c, 132, 0.46);
           break;
         default:
           break;
@@ -1054,7 +1099,26 @@ export class VfxLayer {
       const easeOut = 1 - inv * inv;
       const r = fx.maxRadius * (0.2 + 0.8 * easeOut);
 
-      if (fx.kind === 'shard_burst') {
+      if (fx.kind === 'impact_frame') {
+        g.circle(fx.x, fx.y, fx.maxRadius).fill({ color: 0xffffff, alpha: 0.95 * inv });
+        g.circle(fx.x, fx.y, fx.maxRadius * 1.5).stroke({
+          color: 0xffffff,
+          width: 5 * inv,
+          alpha: 0.9 * inv,
+        });
+      } else if (fx.kind === 'kill_ring') {
+        g.ellipse(fx.x, fx.y + 2, r, r * 0.56).stroke({
+          color: fx.color,
+          width: 5 * inv + 1,
+          alpha: 0.95 * inv,
+        });
+        g.ellipse(fx.x, fx.y + 2, r * 0.62, r * 0.35).stroke({
+          color: 0xffffff,
+          width: 2.4 * inv,
+          alpha: 0.85 * inv,
+        });
+        g.ellipse(fx.x, fx.y + 2, r * 0.9, r * 0.5).fill({ color: fx.color, alpha: 0.12 * inv });
+      } else if (fx.kind === 'shard_burst') {
         // Dramatic neon shard death / multikill finisher burst
         g.circle(fx.x, fx.y, r).fill({ color: fx.color, alpha: 0.2 * inv });
         g.circle(fx.x, fx.y, r).stroke({ color: fx.color, width: 4.5 * inv + 1, alpha: 0.95 * inv });
@@ -1219,7 +1283,9 @@ export class VfxLayer {
       }
 
       const t = p.duration > 0 ? Math.min(1, p.elapsed / p.duration) : 0;
-      const scalePop = t < 0.16 ? 0.75 + (t / 0.16) * 0.48 : 1.23 - t * 0.25;
+      const peak = p.kind === 'crit' ? 1.75 : p.kind === 'damage' ? 1.5 : 1.3;
+      const scalePop =
+        t < 0.14 ? 0.6 + (t / 0.14) * (peak - 0.6) : peak - (t - 0.14) * ((peak - 1) / 0.86);
       const alpha = t > 0.65 ? Math.max(0, 1 - (t - 0.65) / 0.35) : 1;
 
       txt.visible = true;
