@@ -63,7 +63,7 @@ async function main() {
   await mkdir(OUT, { recursive: true });
   const server = await serve(DIST);
   const base = 'http://127.0.0.1:' + server.address().port;
-  const browser = await chromium.launch({ headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+  const browser = await chromium.launch({ headless: true, args: ['--disable-gpu', '--enable-unsafe-swiftshader'] });
   const index = [];
   for (const mode of MODES) {
     for (const preset of PRESETS) {
@@ -71,7 +71,7 @@ async function main() {
       const errors = [];
       page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
       page.on('pageerror', (e) => errors.push('PAGEERROR ' + e.message));
-      await page.goto(base + '/?test=1', { waitUntil: 'load' });
+      await page.goto(base + '/?test=1', { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('canvas[data-ready="1"]', { timeout: 30000 });
       await page.evaluate((q) => window.__game.setQuality(q), preset);
       await page.evaluate((cfg) => window.__game.startMatch(cfg), CONFIG[mode]);
@@ -85,8 +85,8 @@ async function main() {
         elapsed = t;
         await page.waitForTimeout(400); // let two frames present
         const name = mode + '-' + preset + '-t' + t;
-        const canvas = await page.$('canvas');
-        if (canvas) await canvas.screenshot({ path: join(OUT, name + '-canvas.png') });
+        // Page screenshots only: element screenshots of the WebGL canvas time out under
+        // software compositing (the page capture path works, the element one does not).
         await page.screenshot({ path: join(OUT, name + '-page.png') });
         const snap = await page.evaluate(() => {
           const s = window.__game.snapshot();

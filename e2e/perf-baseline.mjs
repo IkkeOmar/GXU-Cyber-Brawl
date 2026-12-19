@@ -81,7 +81,7 @@ async function main() {
   const { chromium } = require('playwright');
   const server = await serve(DIST);
   const base = 'http://127.0.0.1:' + server.address().port;
-  const browser = await chromium.launch({ headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'] });
+  const browser = await chromium.launch({ headless: true, args: ['--disable-gpu', '--enable-unsafe-swiftshader', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'] });
   const out = { when: new Date().toISOString(), dist: DIST, note: 'headless Chromium, SwiftShader software GL, 1280x720', perf: {} };
   for (const [mode, label] of [['core_grab', null], ['horde', 'Cyber Horde']]) {
     const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });

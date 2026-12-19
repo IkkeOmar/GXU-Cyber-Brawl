@@ -84,7 +84,7 @@ async function bootGame(page, base, scenario) {
     if (m.type() === 'error') errors.push(m.text());
   });
   page.on('pageerror', (e) => errors.push('PAGEERROR ' + e.message));
-  await page.goto(base + '/?test=1', { waitUntil: 'load' });
+  await page.goto(base + '/?test=1', { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('canvas[data-ready="1"]', { timeout: 30000 }).catch(() => {});
   const ready = await page.evaluate(() => Boolean(window.__game && window.__game.ready));
   check(scenario, 'test hook present (window.__game.ready)', ready);
@@ -164,7 +164,7 @@ async function main() {
   const base = 'http://127.0.0.1:' + server.address().port;
   const browser = await chromium.launch({
     headless: true,
-    args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'],
+    args: ['--disable-gpu', '--enable-unsafe-swiftshader', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'],
   });
 
   const want = (name) => !ONLY || ONLY.includes(name);
